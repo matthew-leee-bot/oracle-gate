@@ -260,11 +260,13 @@ def _concrete_input_tokens(case: dict[str, Any]) -> list[tuple[str, str]]:
         if text and not _global_exempt(leaf):
             tokens.append((text, "input"))
     scenario = case.get("twin_scenario")
-    if isinstance(scenario, dict):
-        for _path, leaf in _iter_json_leaves(scenario.get("params")):
-            text = _normalize_token(leaf)
-            if text and not _global_exempt(leaf):
-                tokens.append((text, "twin_param"))
+    scenarios = scenario if isinstance(scenario, list) else ([scenario] if isinstance(scenario, dict) else [])
+    for item in scenarios:
+        if isinstance(item, dict):
+            for _path, leaf in _iter_json_leaves(item.get("params")):
+                text = _normalize_token(leaf)
+                if text and not _global_exempt(leaf):
+                    tokens.append((text, "twin_param"))
     return tokens
 
 

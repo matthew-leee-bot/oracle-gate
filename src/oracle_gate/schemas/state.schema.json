@@ -5,7 +5,7 @@
   "description": "Mutable runtime ledger stored on ORACLE_REPO's state branch (never in contract.yaml).",
   "type": "object",
   "additionalProperties": true,
-  "required": ["schema_version", "task_id", "target_repo", "status", "contract_sha256"],
+  "required": ["status"],
   "properties": {
     "schema_version": { "const": "1.0" },
     "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },

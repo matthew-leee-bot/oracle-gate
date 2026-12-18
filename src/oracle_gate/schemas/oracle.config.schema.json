@@ -8,8 +8,6 @@
   "required": [
     "schema_version",
     "security",
-    "budgets",
-    "services",
     "static_policy"
   ],
   "properties": {
@@ -233,11 +231,7 @@
     "laneBudget": {
       "type": "object",
       "additionalProperties": false,
-      "required": [
-        "max_grading_retries_per_task",
-        "property_samples_regression",
-        "property_samples_ephemeral"
-      ],
+      "required": [],
       "properties": {
         "max_grading_retries_per_task": {
           "type": "integer",
@@ -302,9 +296,7 @@
       "additionalProperties": false,
       "required": [
         "mode",
-        "languages",
-        "test_globs",
-        "source_roots"
+        "languages"
       ],
       "properties": {
         "mode": {

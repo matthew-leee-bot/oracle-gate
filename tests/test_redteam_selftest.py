@@ -244,3 +244,76 @@ def test_selftest_rejects_duplicate_case_ids(tmp_path):
     payload = run_redteam_selftest(cases, out)
     verdicts = [entry["verdict"] for entry in payload["cases"]]
     assert verdicts == ["RED"]
+
+
+def test_selftest_minimal_harness_shapes_and_dict_red_proof(tmp_path):
+    """Minimal SPEC-compliant harness inputs (omitting optional defaults) work cleanly."""
+    from oracle_gate.yaml_io import dump_json, sha256_bytes
+
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+    case_dir = cases / "minimal-contract-green"
+    case_dir.mkdir(parents=True)
+
+    minimal_contract = {
+        "contract_version": "1.0",
+        "task_id": "TASK-MIN-001",
+        "target_repo": "opaque/target",
+        "lane": "standard",
+        "change_type": "bugfix",
+        "public_packet_sha256": "opaque-packet-token",
+        "public_packet": {
+            "acceptance_criteria": [
+                {
+                    "id": "AC-1",
+                    "ac_kind": "change",
+                    "description": "Reject invalid threshold input.",
+                }
+            ]
+        },
+        "private_oracle_a": {
+            "concrete_cases": [
+                {
+                    "id": "CASE-1",
+                    "ac_id": "AC-1",
+                    "category": "threshold_check",
+                    "invariant": "reject_bad_threshold",
+                    "seam": "cli",
+                    "input": {"argv": ["--n", "42"]},
+                    "expect": {"exit_code": {"eq": 2}},
+                }
+            ]
+        },
+    }
+    contract_bytes = dump_yaml(minimal_contract).encode("utf-8")
+    (case_dir / "contract.yaml").write_bytes(contract_bytes)
+    (case_dir / "state.json").write_text(
+        dump_json(
+            {
+                "status": "active",
+                "contract_sha256": sha256_bytes(contract_bytes),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Dict-shaped red_proof mapping case_id -> outcome string
+    (case_dir / "red_proof.yaml").write_text(
+        dump_yaml({"cases": {"CASE-1": "BEHAVIORAL_ASSERTION_FAILURE"}, "regressions": {}}),
+        encoding="utf-8",
+    )
+    write_manifest(
+        case_dir,
+        "minimal-contract-green",
+        "contract_validate",
+        {
+            "contract": "contract.yaml",
+            "state": "state.json",
+            "red_proof": "red_proof.yaml",
+        },
+    )
+
+    payload = run_redteam_selftest(cases, out)
+    assert payload == {
+        "schema_version": "1.0",
+        "cases": [{"case_id": "minimal-contract-green", "verdict": "GREEN"}],
+    }

@@ -661,25 +661,60 @@ def _normalize_observation(
     return HARNESS, raw
 
 
+def _coerce_observation_entries(value: Any, *, oracle_hint: str | None = None) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                entry = dict(item)
+                if oracle_hint and "oracle" not in entry:
+                    entry["oracle"] = oracle_hint
+                items.append(entry)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(item, dict):
+                entry = dict(item)
+                entry.setdefault("case_id", str(key))
+            else:
+                entry = {"case_id": str(key), "result": item}
+            if oracle_hint and "oracle" not in entry:
+                entry["oracle"] = oracle_hint
+            items.append(entry)
+    return items
+
+
 def _observations(red_proof: Any) -> list[dict[str, Any]]:
     if isinstance(red_proof, list):
-        return [item for item in red_proof if isinstance(item, dict)]
+        return _coerce_observation_entries(red_proof)
     if not isinstance(red_proof, dict):
         return []
-    for key in ("observations", "cases", "results", "rows"):
-        value = red_proof.get(key)
-        if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)]
-    return []
+    for key in ("observations", "cases", "case_results", "results", "outcomes", "rows"):
+        if key in red_proof and red_proof[key] is not None:
+            entries = _coerce_observation_entries(red_proof[key])
+            if entries or isinstance(red_proof[key], (list, dict)):
+                return entries
+    # Support per-oracle grouped observations (private_oracle_a / private_oracle_b).
+    grouped: list[dict[str, Any]] = []
+    for oracle_key in ("private_oracle_a", "private_oracle_b"):
+        if oracle_key in red_proof and red_proof[oracle_key] is not None:
+            grouped.extend(
+                _coerce_observation_entries(red_proof[oracle_key], oracle_hint=oracle_key)
+            )
+    return grouped
 
 
 def _regressions(red_proof: Any) -> list[dict[str, Any]]:
     if not isinstance(red_proof, dict):
         return []
     value = red_proof.get("regressions")
-    if not isinstance(value, list):
-        return []
-    return [item if isinstance(item, dict) else {"result": item} for item in value]
+    if isinstance(value, list):
+        return [item if isinstance(item, dict) else {"result": item} for item in value]
+    if isinstance(value, dict):
+        return [
+            dict(item, id=str(key)) if isinstance(item, dict) else {"id": str(key), "result": item}
+            for key, item in value.items()
+        ]
+    return []
 
 
 def evaluate_red_proof(contract: dict[str, Any], red_proof: Any) -> dict[str, Any]:
@@ -768,9 +803,17 @@ def evaluate_red_proof(contract: dict[str, Any], red_proof: Any) -> dict[str, An
                 )
             )
 
-        if meta and meta.get("oracle") == "private_oracle_b":
+        if (meta and meta.get("oracle") == "private_oracle_b") or (
+            isinstance(observation.get("oracle"), str)
+            and observation["oracle"].strip().lower() in {"private_oracle_b", "oracle_b", "b"}
+        ):
             oracle_b_observed += 1
-        normalized_observations.append((normalized, meta))
+        effective_meta = meta
+        if effective_meta is None and isinstance(observation.get("oracle"), str):
+            norm_oracle = observation["oracle"].strip().lower()
+            if norm_oracle in {"private_oracle_b", "oracle_b", "b"}:
+                effective_meta = {"oracle": "private_oracle_b"}
+        normalized_observations.append((normalized, effective_meta))
 
         observed_by_ac.setdefault(ac_id, []).append((normalized, raw or "", meta))
 

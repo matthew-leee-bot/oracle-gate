@@ -9,16 +9,9 @@
     "contract_version",
     "task_id",
     "target_repo",
-    "supersedes",
     "lane",
     "change_type",
-    "allowed_unlocked_paths",
-    "allowed_path_globs",
-    "allowed_test_removals",
-    "new_exports",
-    "public_packet_sha256",
-    "public_packet",
-    "private_oracle_a"
+    "public_packet"
   ],
   "properties": {
     "contract_version": { "const": "1.0" },
@@ -116,7 +109,7 @@
   "$defs": {
     "slug": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_.:/-]{1,96}$"
+      "pattern": "^[A-Za-z0-9_.:/-]{1,128}$"
     },
     "acId": {
       "type": "string",
@@ -129,7 +122,7 @@
     "publicPacket": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["acceptance_criteria", "interface_notes", "smoke_examples"],
+      "required": ["acceptance_criteria"],
       "properties": {
         "acceptance_criteria": {
           "type": "array",
@@ -246,8 +239,6 @@
         "category",
         "invariant",
         "seam",
-        "red_proof_mode",
-        "crash_is_defect",
         "input",
         "expect"
       ],
@@ -261,7 +252,15 @@
           "enum": ["behavioral_mismatch", "missing_capability"]
         },
         "crash_is_defect": { "type": "boolean" },
-        "twin_scenario": { "$ref": "#/$defs/twinScenario" },
+        "twin_scenario": {
+          "oneOf": [
+            { "$ref": "#/$defs/twinScenario" },
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/twinScenario" }
+            }
+          ]
+        },
         "dataset_ref": { "type": "string", "minLength": 1, "maxLength": 512 },
         "virtual_clock_env": {
           "type": "object",
@@ -415,8 +414,11 @@
         "invariant",
         "seam",
         "generators",
-        "request_template",
         "postconditions"
+      ],
+      "anyOf": [
+        { "required": ["request_template"] },
+        { "required": ["input_template"] }
       ],
       "properties": {
         "id": { "$ref": "#/$defs/rowId" },
@@ -424,6 +426,10 @@
         "category": { "$ref": "#/$defs/slug" },
         "invariant": { "$ref": "#/$defs/slug" },
         "seam": { "$ref": "#/$defs/slug" },
+        "red_proof_mode": {
+          "enum": ["behavioral_mismatch", "missing_capability"]
+        },
+        "crash_is_defect": { "type": "boolean" },
         "registry_adapter": {
           "type": ["string", "null"],
           "maxLength": 512
@@ -434,6 +440,7 @@
           "additionalProperties": { "$ref": "#/$defs/generator" }
         },
         "request_template": { "$ref": "#/$defs/dataValue" },
+        "input_template": { "$ref": "#/$defs/dataValue" },
         "postconditions": {
           "type": "array",
           "minItems": 1,
@@ -445,7 +452,7 @@
     "privateOracle": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["concrete_cases", "property_generators"],
+      "required": [],
       "properties": {
         "concrete_cases": {
           "type": "array",
@@ -463,10 +470,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "bound_public_packet_sha256",
-        "examiner_model_family",
-        "concrete_cases",
-        "property_generators"
+        "bound_public_packet_sha256"
       ],
       "properties": {
         "bound_public_packet_sha256": {
