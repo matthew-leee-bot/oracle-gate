@@ -67,7 +67,7 @@ def _print_violations(result: dict[str, Any], as_json: bool) -> None:
 def _write_text(path: str | pathlib.Path, text: str) -> pathlib.Path:
     target = pathlib.Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
+    target.write_text(text, encoding="utf-8", newline="\n")
     return target
 
 
@@ -448,6 +448,12 @@ def new_contract_command(
 @click.option("--state", "state_path", default=None)
 @click.option("--red-proof", "red_proof_path", default=None)
 @click.option("--opaque-hashes", is_flag=True, default=False)
+@click.option(
+    "--require-active",
+    is_flag=True,
+    default=False,
+    help="Require active PR-grading lifecycle state (Stage 7 Job R semantics).",
+)
 @click.option("--json", "as_json", is_flag=True, default=False)
 def validate_contract_command(
     contract_path: str,
@@ -455,6 +461,7 @@ def validate_contract_command(
     state_path: str | None,
     red_proof_path: str | None,
     opaque_hashes: bool,
+    require_active: bool,
     as_json: bool,
 ) -> None:
     """Run schema, budget, privacy, non-vacuity and state binding checks."""
@@ -477,6 +484,7 @@ def validate_contract_command(
         contract_bytes=contract_bytes,
         red_proof=red_proof,
         opaque_hashes=opaque_hashes,
+        require_active=require_active,
     )
     _print_violations(result, as_json)
     if not result["passed"]:

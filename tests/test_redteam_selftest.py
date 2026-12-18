@@ -317,3 +317,60 @@ def test_selftest_minimal_harness_shapes_and_dict_red_proof(tmp_path):
         "schema_version": "1.0",
         "cases": [{"case_id": "minimal-contract-green", "verdict": "GREEN"}],
     }
+
+
+def test_selftest_high_risk_draft_passes_contract_validate_but_fails_static_gate(tmp_path):
+    from support import with_oracle_b
+
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+
+    # 1. Stage 3 contract_validate on a valid high-risk draft (target_issue_number=None) -> GREEN
+    c_dir = cases / "hr-draft-validate"
+    c_dir.mkdir(parents=True)
+    contract = with_oracle_b(build_contract())
+    c_path, s_path, _ = write_contract_files(
+        c_dir, contract, status="draft", target_issue_number=None
+    )
+    (c_dir / "red_proof.yaml").write_text(
+        dump_yaml(red_proof(contract)), encoding="utf-8", newline="\n"
+    )
+    write_manifest(
+        c_dir,
+        "hr-draft-validate",
+        "contract_validate",
+        {
+            "contract": c_path.name,
+            "state": s_path.name,
+            "red_proof": "red_proof.yaml",
+        },
+    )
+
+    # 2. Stage 7 static_gate on the same draft state -> RED
+    s_dir = cases / "hr-draft-static"
+    repo, base_sha = static_gate_repo(s_dir / "repo")
+    repo.write("src/core.py", "VALUE = 2\n")
+    repo.write("tests/test_core.py", "def test_value():\n    assert 2 == 2\n")
+    head_sha = repo.commit("valid code change")
+    sc_path, ss_path, _ = write_contract_files(
+        s_dir, contract, status="draft", target_issue_number=None
+    )
+    write_manifest(
+        s_dir,
+        "hr-draft-static",
+        "static_gate",
+        {
+            "repo": "repo",
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "contract": sc_path.name,
+            "state": ss_path.name,
+        },
+    )
+
+    payload = run_redteam_selftest(cases, out)
+    verdicts = {entry["case_id"]: entry["verdict"] for entry in payload["cases"]}
+    assert verdicts == {
+        "hr-draft-validate": "GREEN",
+        "hr-draft-static": "RED",
+    }

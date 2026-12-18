@@ -238,7 +238,15 @@ def evaluate_static_gate_offline(
             )
             for error in state_schema["errors"]
         )
-        if state.get("status") != "active":
+        if state.get("status") == "pending_phase_b":
+            violations.append(
+                violation(
+                    "CONTRACT_INCOMPLETE",
+                    "state.status is 'pending_phase_b', Phase B is incomplete",
+                    "/status",
+                )
+            )
+        elif state.get("status") != "active":
             violations.append(
                 violation(
                     "CONTRACT_NOT_ACTIVE",
@@ -254,6 +262,7 @@ def evaluate_static_gate_offline(
             state=state,
             contract_bytes=contract_bytes,
             opaque_hashes=opaque_hashes,
+            require_active=True,
         )
         violations.extend(contract_validation["violations"])
 

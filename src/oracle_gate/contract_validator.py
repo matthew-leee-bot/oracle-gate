@@ -316,6 +316,8 @@ def _validate_hash_and_phase_b(
     contract: dict[str, Any],
     state: dict[str, Any] | None,
     opaque_hashes: bool,
+    *,
+    require_active: bool = False,
 ) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
     packet_hash = contract.get("public_packet_sha256")
@@ -373,7 +375,7 @@ def _validate_hash_and_phase_b(
             )
         )
 
-    if state is not None:
+    if state is not None and (require_active or state.get("status") == "active"):
         issue = state.get("target_issue_number")
         if issue is None:
             violations.append(
@@ -390,6 +392,8 @@ def _validate_state(
     contract: dict[str, Any],
     state: dict[str, Any] | None,
     contract_bytes: bytes | None,
+    *,
+    require_active: bool = False,
 ) -> list[dict[str, Any]]:
     if state is None:
         return []
@@ -414,14 +418,27 @@ def _validate_state(
                 "/status",
             )
         )
-    elif status != "active":
-        violations.append(
-            violation(
-                "CONTRACT_NOT_ACTIVE",
-                f"state lifecycle status {status!r} is not gradeable (expected 'active')",
-                "/status",
+    elif require_active:
+        if status != "active":
+            violations.append(
+                violation(
+                    "CONTRACT_NOT_ACTIVE",
+                    f"state lifecycle status {status!r} is not gradeable (expected 'active')",
+                    "/status",
+                )
             )
-        )
+    else:
+        # Stage 3 draft pre-flight / Red Proof allows 'draft' and 'active',
+        # while still rejecting terminal ('consumed', 'superseded', 'tainted')
+        # or unknown lifecycle states.
+        if status not in {"draft", "active"}:
+            violations.append(
+                violation(
+                    "CONTRACT_NOT_ACTIVE",
+                    f"state lifecycle status {status!r} is terminal or invalid for pre-flight validation",
+                    "/status",
+                )
+            )
 
     if isinstance(state.get("task_id"), str) and state.get("task_id") != contract.get(
         "task_id"
@@ -482,8 +499,16 @@ def validate_contract(
     contract_bytes: bytes | None = None,
     red_proof: Any | None = None,
     opaque_hashes: bool = False,
+    require_active: bool = False,
 ) -> dict[str, Any]:
     """Run the complete offline contract validation pipeline.
+
+    ``require_active=False`` (default) runs Stage 3 draft pre-flight / Red-Proof
+    validation, allowing ``state.status == "draft"`` and ``target_issue_number: null``
+    while still rejecting terminal states (``consumed``, ``superseded``, ``tainted``)
+    and ``pending_phase_b``.  ``require_active=True`` enforces Stage 7 ``Job R``
+    active PR grading rules (requiring ``status == "active"`` and bound
+    ``target_issue_number`` on ``high-risk`` contracts).
 
     ``opaque_hashes=True`` (the red-team harness mode) treats
     ``public_packet_sha256`` as an opaque binding value: equality between
@@ -520,8 +545,20 @@ def validate_contract(
     results.append(gate_result(_validate_ids(contract)))
     results.append(gate_result(_validate_non_vacuity(contract)))
     results.append(gate_result(lint_contract_privacy(contract)))
-    results.append(gate_result(_validate_hash_and_phase_b(contract, state, opaque_hashes)))
-    results.append(gate_result(_validate_state(contract, state, contract_bytes)))
+    results.append(
+        gate_result(
+            _validate_hash_and_phase_b(
+                contract, state, opaque_hashes, require_active=require_active
+            )
+        )
+    )
+    results.append(
+        gate_result(
+            _validate_state(
+                contract, state, contract_bytes, require_active=require_active
+            )
+        )
+    )
 
     if red_proof is not None:
         results.append(evaluate_red_proof(contract, red_proof))

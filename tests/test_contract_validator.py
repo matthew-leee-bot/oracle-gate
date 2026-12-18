@@ -18,7 +18,15 @@ from support import (
 )
 
 
-def run(contract, *, config=None, state=None, proof="default", opaque=True):
+def run(
+    contract,
+    *,
+    config=None,
+    state=None,
+    proof="default",
+    opaque=True,
+    require_active=False,
+):
     if state is None:
         state = contract_state(contract)
     if proof == "default":
@@ -30,6 +38,7 @@ def run(contract, *, config=None, state=None, proof="default", opaque=True):
         contract_bytes=dump_yaml(contract).encode("utf-8"),
         red_proof=proof,
         opaque_hashes=opaque,
+        require_active=require_active,
     )
 
 
@@ -172,19 +181,93 @@ def test_duplicate_and_unknown_ids_are_rejected():
     assert "UNKNOWN_AC_REFERENCE" in codes(result)
 
 
-@pytest.mark.parametrize("status", ["consumed", "superseded", "tainted", "draft"])
-def test_inactive_states_are_rejected(status: str):
+@pytest.mark.parametrize("status", ["consumed", "superseded", "tainted"])
+def test_terminal_states_are_rejected_even_in_draft_preflight(status: str):
     contract = build_contract()
     state = contract_state(contract, status=status)
-    result = run(contract, state=state)
+    result = run(contract, state=state, require_active=False)
+    assert "CONTRACT_NOT_ACTIVE" in codes(result)
+
+
+@pytest.mark.parametrize("status", ["consumed", "superseded", "tainted", "draft"])
+def test_inactive_states_are_rejected_when_require_active(status: str):
+    contract = build_contract()
+    state = contract_state(contract, status=status)
+    result = run(contract, state=state, require_active=True)
     assert "CONTRACT_NOT_ACTIVE" in codes(result)
 
 
 def test_pending_phase_b_is_incomplete():
     contract = build_contract()
     state = contract_state(contract, status="pending_phase_b")
-    result = run(contract, state=state)
-    assert "CONTRACT_INCOMPLETE" in codes(result)
+    assert "CONTRACT_INCOMPLETE" in codes(run(contract, state=state, require_active=False))
+    assert "CONTRACT_INCOMPLETE" in codes(run(contract, state=state, require_active=True))
+
+
+def test_stage3_draft_high_risk_passes_preflight_but_stage7_job_r_rejects(tmp_path):
+    from oracle_gate.static_gate_offline import evaluate_static_gate_offline
+    from support import static_gate_repo, write_contract_files
+
+    contract = with_oracle_b(build_contract())
+    draft_state = contract_state(contract, status="draft", target_issue_number=None)
+    draft_state["bound_pr_number"] = None
+
+    # Stage 3 pre-flight / Red Proof (require_active=False): valid high-risk draft passes
+    preflight = run(contract, state=draft_state, require_active=False)
+    assert preflight["passed"], preflight["violations"]
+
+    # Draft pre-flight STILL enforces contract_sha256, bindings, privacy, and non-vacuity
+    bad_hash = validate_contract(
+        contract,
+        state=draft_state,
+        contract_bytes=b"tampered",
+        red_proof=red_proof(contract),
+        opaque_hashes=True,
+        require_active=False,
+    )
+    assert "CONTRACT_HASH_MISMATCH" in codes(bad_hash)
+
+    bad_binding = copy.deepcopy(draft_state)
+    bad_binding["task_id"] = "TASK-WRONG"
+    assert "CONTRACT_BINDING_MISMATCH" in codes(
+        run(contract, state=bad_binding, require_active=False)
+    )
+
+    bad_schema = copy.deepcopy(draft_state)
+    bad_schema["contract_sha256"] = "not-hex"
+    assert "STATE_SCHEMA_INVALID" in codes(
+        run(contract, state=bad_schema, require_active=False)
+    )
+
+    # Stage 7 PR grading (require_active=True): rejects draft AND missing target_issue_number
+    grading = run(contract, state=draft_state, require_active=True)
+    assert not grading["passed"]
+    assert "CONTRACT_NOT_ACTIVE" in codes(grading)
+    assert "CONTRACT_INCOMPLETE" in codes(grading)
+
+    # Job R (evaluate_static_gate_offline) passes require_active=True and rejects draft & pending_phase_b
+    repo, base_sha = static_gate_repo(tmp_path / "repo")
+    repo.write("src/core.py", "VALUE = 2\n")
+    repo.write("tests/test_core.py", "def test_value():\n    assert 2 == 2\n")
+    head_sha = repo.commit("valid change")
+
+    c_path, s_draft_path, _ = write_contract_files(
+        tmp_path / "draft", contract, status="draft", target_issue_number=None
+    )
+    res_draft = evaluate_static_gate_offline(
+        repo.path, base_sha, head_sha, c_path, s_draft_path, opaque_hashes=True
+    )
+    assert not res_draft["passed"]
+    assert "CONTRACT_NOT_ACTIVE" in codes(res_draft)
+
+    c_path_pb, s_pb_path, _ = write_contract_files(
+        tmp_path / "pending", contract, status="pending_phase_b", target_issue_number=None
+    )
+    res_pb = evaluate_static_gate_offline(
+        repo.path, base_sha, head_sha, c_path_pb, s_pb_path, opaque_hashes=True
+    )
+    assert not res_pb["passed"]
+    assert "CONTRACT_INCOMPLETE" in codes(res_pb)
 
 
 def test_state_contract_hash_and_binding_checks():

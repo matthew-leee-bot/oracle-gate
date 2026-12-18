@@ -177,6 +177,7 @@ def _run_contract_validate(case_dir: pathlib.Path, inputs: dict[str, Any]) -> bo
         contract_bytes=contract_bytes,
         red_proof=red_proof,
         opaque_hashes=True,
+        require_active=False,
     )
     return bool(result.get("passed"))
 

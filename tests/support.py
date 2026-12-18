@@ -377,15 +377,16 @@ def write_contract_files(
     status: str = "active",
     target_issue_number: int | None = 7,
 ) -> tuple[pathlib.Path, pathlib.Path, dict[str, Any]]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     contract_path = tmp_path / "contract.yaml"
     text = dump_yaml(contract)
-    contract_path.write_text(text, encoding="utf-8")
+    contract_path.write_text(text, encoding="utf-8", newline="\n")
     state = contract_state(
         contract, status=status, target_issue_number=target_issue_number
     )
     state["contract_sha256"] = sha256_bytes(text.encode("utf-8"))
     state_path = tmp_path / "state.yaml"
-    state_path.write_text(dump_yaml(state), encoding="utf-8")
+    state_path.write_text(dump_yaml(state), encoding="utf-8", newline="\n")
     return contract_path, state_path, state
 
 
@@ -414,7 +415,7 @@ class GitRepo:
         if isinstance(content, bytes):
             target.write_bytes(content)
         else:
-            target.write_text(content, encoding="utf-8")
+            target.write_text(content, encoding="utf-8", newline="\n")
         return target
 
     def commit(self, message: str = "commit") -> str:
