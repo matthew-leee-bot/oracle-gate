@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/state.schema.json",
+  "title": "oracle-gate state-branch ledger and CAS lease",
+  "description": "Mutable runtime ledger stored on ORACLE_REPO's state branch (never in contract.yaml).",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["status"],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "target_repo": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "status": {
+      "enum": ["draft", "pending_phase_b", "active", "consumed", "superseded", "tainted"]
+    },
+    "contract_sha256": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{64}$"
+    },
+    "public_packet_sha256": { "type": "string", "maxLength": 128 },
+    "target_issue_number": { "type": ["integer", "null"], "minimum": 1 },
+    "bound_pr_number": { "type": ["integer", "null"], "minimum": 1 },
+    "bound_pr_author": { "type": ["string", "null"], "maxLength": 256 },
+    "lease": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "lease_run_id",
+            "head_sha",
+            "acquired_at",
+            "lease_expires_at",
+            "fencing_token"
+          ],
+          "properties": {
+            "lease_run_id": { "type": ["string", "integer"] },
+            "head_sha": { "type": "string", "minLength": 7, "maxLength": 64 },
+            "acquired_at": { "type": "string", "minLength": 1 },
+            "lease_expires_at": { "type": "string", "minLength": 1 },
+            "fencing_token": { "type": ["string", "integer"] }
+          }
+        }
+      ]
+    },
+    "retries_used": { "type": "integer", "minimum": 0 },
+    "free_regrades_used": { "type": "integer", "minimum": 0 },
+    "audit_remediation_attempts_used": { "type": "integer", "minimum": 0 },
+    "dispute_consumed": { "type": "boolean" },
+    "last_verdict": { "type": ["string", "null"], "maxLength": 64 },
+    "last_audit_status": {
+      "type": ["string", "null"],
+      "maxLength": 64
+    },
+    "audited_head_sha": { "type": ["string", "null"], "maxLength": 64 },
+    "last_graded_base_sha": { "type": ["string", "null"], "maxLength": 64 },
+    "last_graded_tree_sha": { "type": ["string", "null"], "maxLength": 64 },
+    "last_content_id": { "type": ["string", "null"], "maxLength": 256 },
+    "regressions_sha": { "type": ["string", "null"], "maxLength": 64 },
+    "engine_lock_sha": { "type": ["string", "null"], "maxLength": 64 },
+    "ephemeral_seeds": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": ["string", "integer", "null"] }
+    },
+    "ledger_events": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "amendments": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "reset_events": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "unlock_events": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "superseded_by": { "type": ["string", "null"], "maxLength": 128 },
+    "consumed_merge_sha": { "type": ["string", "null"], "maxLength": 64 },
+    "consumed_at": { "type": ["string", "null"], "maxLength": 64 },
+    "taint_reason": { "type": ["string", "null"], "maxLength": 2000 },
+    "owner_login": { "type": ["string", "null"], "maxLength": 256 }
+  }
+}

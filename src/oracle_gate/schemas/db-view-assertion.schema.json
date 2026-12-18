@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/db-view-assertion.schema.json",
+  "title": "DB view assertion",
+  "description": "Declarative read-only assertion against an oracle_views.* view. All WHERE values compile to parameterized SQL binds.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["service", "view"],
+  "anyOf": [
+    { "required": ["expect_rows"] },
+    { "required": ["expect_row_count"] }
+  ],
+  "properties": {
+    "service": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 96
+    },
+    "view": {
+      "type": "string",
+      "pattern": "^oracle_views\\.[a-z_][a-z0-9_]*$"
+    },
+    "where": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z_][a-z0-9_]*$" },
+      "additionalProperties": { "$ref": "#/$defs/matcher" }
+    },
+    "expect_rows": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": { "pattern": "^[a-z_][a-z0-9_]*$" },
+        "additionalProperties": { "$ref": "#/$defs/matcher" }
+      }
+    },
+    "expect_row_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "order_by": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z_][a-z0-9_]*([ ]+(asc|desc|ASC|DESC))?$"
+      }
+    }
+  },
+  "$defs": {
+    "matcher": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "eq": {},
+        "neq": {},
+        "lt": {},
+        "lte": {},
+        "gt": {},
+        "gte": {},
+        "approx": {},
+        "in": { "type": "array" },
+        "not_in": { "type": "array" },
+        "contains": {},
+        "matches_schema": { "type": "object" },
+        "len_eq": { "type": "integer", "minimum": 0 },
+        "len_gte": { "type": "integer", "minimum": 0 },
+        "sum_eq": {},
+        "monotonic_non_decreasing": { "type": "boolean" },
+        "all": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/matcher" }
+        },
+        "any": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/matcher" }
+        },
+        "not": { "$ref": "#/$defs/matcher" }
+      }
+    }
+  }
+}

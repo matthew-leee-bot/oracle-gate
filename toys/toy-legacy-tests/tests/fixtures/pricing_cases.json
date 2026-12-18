@@ -1,0 +1,5 @@
+[
+  {"subtotal_cents": 4000, "discount_cents": 0, "tax_cents": 320, "total_cents": 4320},
+  {"subtotal_cents": 6000, "discount_cents": 300, "tax_cents": 456, "total_cents": 6156},
+  {"subtotal_cents": 12000, "discount_cents": 1200, "tax_cents": 864, "total_cents": 11664}
+]

@@ -1,0 +1,139 @@
+contract_version: "1.0"
+task_id: "TASK-TOY-HTTP-001"
+target_repo: "example/toy-http"
+supersedes: []
+lane: "standard"
+change_type: "bugfix"
+allowed_unlocked_paths: []
+allowed_path_globs: []
+allowed_test_removals: []
+new_exports: []
+public_packet_sha256: "24001086b1d70c8a92fb066931fa5be7710c4c7a67f434baa7639e3e10053001"
+public_packet:
+  acceptance_criteria:
+    - id: "AC-1"
+      ac_kind: "change"
+      description: "Report healthy as false when the observed error ratio exceeds the public threshold once the minimum sample floor is met."
+    - id: "AC-2"
+      ac_kind: "preserve"
+      description: "Preserve healthy as true while the sample count is below the cold-start floor, regardless of errors."
+    - id: "AC-3"
+      ac_kind: "preserve"
+      description: "Preserve the documented fee calculation and the health endpoint response for valid evaluations."
+  interface_notes: "POST /v1/evaluate returns JSON { id: string, healthy: bool, fee_cents: int }. GET /healthz returns 200 with status ok. Public bounds: cold-start floor samples < 10 yields healthy true; otherwise healthy true iff errors/samples <= 0.25; fee_cents is round(qty * 5). Invalid payloads return 400. Unknown paths return 404."
+  smoke_examples:
+    - ac_id: "AC-1"
+      input: { method: "POST", path: "/v1/evaluate", body: { samples: 100, errors: 95, qty: 10 } }
+      expect_summary: "HTTP 200 with healthy=false"
+    - ac_id: "AC-2"
+      input: { method: "POST", path: "/v1/evaluate", body: { samples: 4, errors: 4, qty: 2 } }
+      expect_summary: "HTTP 200 with healthy=true"
+private_oracle_a:
+  concrete_cases:
+    - id: "CASE-A01"
+      ac_id: "AC-1"
+      category: "threshold_breach"
+      invariant: "trip_unhealthy_above_error_ratio_floor"
+      seam: "api"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        method: "POST"
+        path: "/v1/evaluate"
+        body: { samples: 40, errors: 30, qty: 27 }
+      expect:
+        response.status:
+          eq: 200
+        response.json.$.healthy:
+          eq: false
+        response.json.$.fee_cents:
+          eq: 135
+    - id: "CASE-A02"
+      ac_id: "AC-2"
+      category: "cold_start_floor"
+      invariant: "below_floor_healthy_regardless_of_errors"
+      seam: "api"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        method: "POST"
+        path: "/v1/evaluate"
+        body: { samples: 6, errors: 6, qty: 21 }
+      expect:
+        response.status:
+          eq: 200
+        response.json.$.healthy:
+          eq: true
+        response.json.$.fee_cents:
+          eq: 105
+    - id: "CASE-A03"
+      ac_id: "AC-3"
+      category: "fee_conservation"
+      invariant: "fee_equals_round_qty_times_five"
+      seam: "api"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        method: "POST"
+        path: "/v1/evaluate"
+        body: { samples: 32, errors: 4, qty: 18 }
+      expect:
+        response.status:
+          eq: 200
+        response.json.$.healthy:
+          eq: true
+        response.json.$.fee_cents:
+          eq: 90
+  property_generators:
+    - id: "PROP-A01"
+      ac_id: "AC-1"
+      category: "threshold_breach_property"
+      invariant: "unhealthy_iff_ratio_above_threshold_at_or_above_floor"
+      seam: "api"
+      registry_adapter: null
+      generators:
+        samples: { type: "int_range", min: 20, max: 80 }
+        errors: { type: "int_range", min: 0, max_ref: "samples" }
+        qty: { type: "int_range", min: 1, max: 60 }
+      request_template:
+        method: "POST"
+        path: "/v1/evaluate"
+        body: { samples: "$gen.samples", errors: "$gen.errors", qty: "$gen.qty" }
+      postconditions:
+        - { lhs: "$response.status", op: "eq", rhs: 200 }
+        - { lhs: "$response.json.$.fee_cents", op: "eq", rhs: { expr: "round(qty * 5, 0)" } }
+    - id: "PROP-A02"
+      ac_id: "AC-2"
+      category: "cold_start_property"
+      invariant: "below_floor_always_healthy"
+      seam: "api"
+      registry_adapter: null
+      generators:
+        samples: { type: "int_range", min: 0, max: 9 }
+        errors: { type: "int_range", min: 0, max_ref: "samples" }
+        qty: { type: "int_range", min: 1, max: 60 }
+      request_template:
+        method: "POST"
+        path: "/v1/evaluate"
+        body: { samples: "$gen.samples", errors: "$gen.errors", qty: "$gen.qty" }
+      postconditions:
+        - { lhs: "$response.status", op: "eq", rhs: 200 }
+        - { lhs: "$response.json.$.healthy", op: "eq", rhs: true }
+        - { lhs: "$response.json.$.fee_cents", op: "eq", rhs: { expr: "round(qty * 5, 0)" } }
+    - id: "PROP-A03"
+      ac_id: "AC-3"
+      category: "fee_conservation_property"
+      invariant: "fee_equals_round_qty_times_five"
+      seam: "api"
+      registry_adapter: null
+      generators:
+        samples: { type: "int_range", min: 20, max: 80 }
+        errors: { type: "int_range", min: 0, max_ref: "samples" }
+        qty: { type: "int_range", min: 1, max: 60 }
+      request_template:
+        method: "POST"
+        path: "/v1/evaluate"
+        body: { samples: "$gen.samples", errors: "$gen.errors", qty: "$gen.qty" }
+      postconditions:
+        - { lhs: "$response.status", op: "eq", rhs: 200 }
+        - { lhs: "$response.json.$.fee_cents", op: "eq", rhs: { expr: "round(qty * 5, 0)" } }

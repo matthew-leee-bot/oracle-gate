@@ -1,0 +1,146 @@
+contract_version: "1.0"
+task_id: "TASK-TOY-CLI-001"
+target_repo: "example/toy-cli"
+supersedes: []
+lane: "standard"
+change_type: "bugfix"
+allowed_unlocked_paths: []
+allowed_path_globs: []
+allowed_test_removals: []
+new_exports: []
+public_packet_sha256: "47453d57d9b6571f7475c7d815d964612fabba36bf64b79a613430903c204fea"
+public_packet:
+  acceptance_criteria:
+    - id: "AC-1"
+      ac_kind: "change"
+      description: "Report healthy as false when the observed error ratio exceeds the public threshold once the minimum sample floor is met."
+    - id: "AC-2"
+      ac_kind: "preserve"
+      description: "Preserve healthy as true while the sample count is below the cold-start floor, regardless of errors."
+    - id: "AC-3"
+      ac_kind: "preserve"
+      description: "Preserve deterministic fee calculation, error ratio, and virtual-clock evaluated_at output for valid evaluations."
+  interface_notes: "CLI evaluate outputs JSON { healthy: bool, error_ratio: float, fee_cents: int, evaluated_at: string, rows_processed: int }. Public bounds: cold-start floor samples < 10 yields healthy true; otherwise healthy true iff errors/samples <= 0.25; error_ratio is errors/samples (0.0 when samples is 0); fee_cents is round(qty * price_cents * 0.05). evaluated_at comes from --clock or VIRTUAL_CLOCK_ISO. Exit 0 on valid input and exit 2 on invalid args. Dataset CSV header is samples,errors,qty,price_cents."
+  smoke_examples:
+    - ac_id: "AC-1"
+      input:
+        argv: ["evaluate", "--samples", "100", "--errors", "95", "--qty", "10", "--price-cents", "1000"]
+      expect_summary: "exit 0 with healthy=false"
+    - ac_id: "AC-2"
+      input:
+        argv: ["evaluate", "--samples", "4", "--errors", "4", "--qty", "2", "--price-cents", "800"]
+      expect_summary: "exit 0 with healthy=true"
+private_oracle_a:
+  concrete_cases:
+    - id: "CASE-A01"
+      ac_id: "AC-1"
+      category: "threshold_breach"
+      invariant: "trip_unhealthy_above_error_ratio_floor"
+      seam: "cli"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        argv: ["evaluate", "--samples", "40", "--errors", "30", "--qty", "40", "--price-cents", "1250", "--clock", "2026-06-07T08:09:10Z"]
+      expect:
+        exit_code:
+          eq: 0
+        stdout.json.$.healthy:
+          eq: false
+        stdout.json.$.error_ratio:
+          eq: 0.75
+        stdout.json.$.fee_cents:
+          eq: 2500
+        stdout.json.$.rows_processed:
+          eq: 1
+    - id: "CASE-A02"
+      ac_id: "AC-2"
+      category: "cold_start_floor"
+      invariant: "below_floor_healthy_regardless_of_errors"
+      seam: "cli"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        argv: ["evaluate", "--samples", "6", "--errors", "6", "--qty", "21", "--price-cents", "1500"]
+      expect:
+        exit_code:
+          eq: 0
+        stdout.json.$.healthy:
+          eq: true
+        stdout.json.$.error_ratio:
+          eq: 1.0
+        stdout.json.$.fee_cents:
+          eq: 1575
+        stdout.json.$.rows_processed:
+          eq: 1
+    - id: "CASE-A03"
+      ac_id: "AC-3"
+      category: "fee_and_virtual_clock"
+      invariant: "deterministic_fee_and_clock_output"
+      seam: "cli"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        argv: ["evaluate", "--samples", "32", "--errors", "4", "--qty", "24", "--price-cents", "1750", "--clock", "2026-11-12T13:14:15Z"]
+      expect:
+        exit_code:
+          eq: 0
+        stdout.json.$.healthy:
+          eq: true
+        stdout.json.$.fee_cents:
+          eq: 2100
+        stdout.json.$.evaluated_at:
+          eq: "2026-11-12T13:14:15Z"
+        stdout.json.$.rows_processed:
+          eq: 1
+  property_generators:
+    - id: "PROP-A01"
+      ac_id: "AC-1"
+      category: "threshold_breach_property"
+      invariant: "unhealthy_iff_ratio_above_threshold_at_or_above_floor"
+      seam: "cli"
+      registry_adapter: null
+      generators:
+        samples: { type: "int_range", min: 20, max: 80 }
+        errors: { type: "int_range", min: 0, max_ref: "samples" }
+        qty: { type: "int_range", min: 1, max: 60 }
+        price_cents: { type: "int_range", min: 500, max: 3000 }
+      request_template:
+        argv: ["evaluate", "--samples", "$gen.samples", "--errors", "$gen.errors", "--qty", "$gen.qty", "--price-cents", "$gen.price_cents"]
+      postconditions:
+        - { lhs: "$stdout.exit_code", op: "eq", rhs: 0 }
+        - { lhs: "$stdout.json.$.fee_cents", op: "eq", rhs: { expr: "round(qty * price_cents * 0.05, 0)" } }
+        - { lhs: "$stdout.json.$.rows_processed", op: "eq", rhs: 1 }
+    - id: "PROP-A02"
+      ac_id: "AC-2"
+      category: "cold_start_property"
+      invariant: "below_floor_always_healthy"
+      seam: "cli"
+      registry_adapter: null
+      generators:
+        samples: { type: "int_range", min: 0, max: 9 }
+        errors: { type: "int_range", min: 0, max_ref: "samples" }
+        qty: { type: "int_range", min: 1, max: 60 }
+        price_cents: { type: "int_range", min: 500, max: 3000 }
+      request_template:
+        argv: ["evaluate", "--samples", "$gen.samples", "--errors", "$gen.errors", "--qty", "$gen.qty", "--price-cents", "$gen.price_cents"]
+      postconditions:
+        - { lhs: "$stdout.exit_code", op: "eq", rhs: 0 }
+        - { lhs: "$stdout.json.$.healthy", op: "eq", rhs: true }
+        - { lhs: "$stdout.json.$.rows_processed", op: "eq", rhs: 1 }
+    - id: "PROP-A03"
+      ac_id: "AC-3"
+      category: "fee_conservation_property"
+      invariant: "fee_equals_round_qty_times_price_times_rate"
+      seam: "cli"
+      registry_adapter: null
+      generators:
+        samples: { type: "int_range", min: 20, max: 80 }
+        errors: { type: "int_range", min: 0, max_ref: "samples" }
+        qty: { type: "int_range", min: 1, max: 60 }
+        price_cents: { type: "int_range", min: 500, max: 3000 }
+      request_template:
+        argv: ["evaluate", "--samples", "$gen.samples", "--errors", "$gen.errors", "--qty", "$gen.qty", "--price-cents", "$gen.price_cents"]
+      postconditions:
+        - { lhs: "$stdout.exit_code", op: "eq", rhs: 0 }
+        - { lhs: "$stdout.json.$.fee_cents", op: "eq", rhs: { expr: "round(qty * price_cents * 0.05, 0)" } }
+        - { lhs: "$stdout.json.$.error_ratio", op: "gte", rhs: 0 }

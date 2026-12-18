@@ -1,0 +1,282 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/case-file.schema.json",
+  "title": "Summary-First Private Evidence Case File",
+  "description": "Owner-only 1-screen decision card backed by 14-day private artifacts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "generated_at",
+    "verdict_banner",
+    "ac_evidence_table",
+    "dependency_diff_alert",
+    "audit_and_dispute_panel",
+    "whitebox_hygiene",
+    "ephemeral_seeds",
+    "artifact_links"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "verdict_banner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "unaudited",
+        "warnings"
+      ],
+      "properties": {
+        "verdict": {
+          "enum": [
+            "PASS",
+            "FAIL"
+          ]
+        },
+        "unaudited": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 4000
+        }
+      }
+    },
+    "ac_evidence_table": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "rows",
+            "examiner_b_only_failures"
+          ],
+          "properties": {
+            "rows": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "$ref": "#/$defs/acEvidenceRow"
+              }
+            },
+            "examiner_b_only_failures": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "$ref": "#/$defs/acEvidenceRow"
+          }
+        }
+      ]
+    },
+    "dependency_diff_alert": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "added",
+            "removed",
+            "changed"
+          ],
+          "properties": {
+            "added": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            },
+            "removed": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            },
+            "changed": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 512
+              }
+            },
+            "notes": {
+              "type": "string",
+              "maxLength": 4000
+            }
+          }
+        },
+        {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "maxLength": 512
+          }
+        },
+        {
+          "type": "string",
+          "maxLength": 4000
+        }
+      ]
+    },
+    "audit_and_dispute_panel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "audit_status",
+        "audited_head_sha",
+        "dispute_text_fenced",
+        "untrusted"
+      ],
+      "properties": {
+        "audit_status": {
+          "enum": [
+            "CLEAN",
+            "FINDINGS_OPEN",
+            "ADVISORY_DISPUTED",
+            "ADVISORY_ESCALATED",
+            "STALE_AUDIT",
+            "AUDIT_UNAVAILABLE",
+            "NOT_RUN"
+          ]
+        },
+        "audited_head_sha": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "finding_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "dispute_text_fenced": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "untrusted": {
+          "const": true
+        }
+      }
+    },
+    "whitebox_hygiene": {
+      "type": "object"
+    },
+    "ephemeral_seeds": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "integer",
+          "null"
+        ]
+      }
+    },
+    "artifact_links": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "url",
+          "retention_days"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "url": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "retention_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 90
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "acEvidenceRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ac_id",
+        "ac_kind",
+        "status",
+        "evidence_count"
+      ],
+      "properties": {
+        "ac_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ac_kind": {
+          "enum": [
+            "change",
+            "preserve"
+          ]
+        },
+        "status": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNOBSERVED"
+          ]
+        },
+        "evidence_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "examiner_b_only": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
