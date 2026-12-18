@@ -1,0 +1,495 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/contract.schema.json",
+  "title": "Version-immutable oracle-gate contract",
+  "description": "Pure-data, version-immutable contract.yaml. All mutable runtime fields live on the state branch and are rejected here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "task_id",
+    "target_repo",
+    "supersedes",
+    "lane",
+    "change_type",
+    "allowed_unlocked_paths",
+    "allowed_path_globs",
+    "allowed_test_removals",
+    "new_exports",
+    "public_packet_sha256",
+    "public_packet",
+    "private_oracle_a"
+  ],
+  "properties": {
+    "contract_version": { "const": "1.0" },
+    "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "target_repo": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "supersedes": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+    },
+    "lane": { "enum": ["fast", "standard", "high-risk"] },
+    "change_type": {
+      "enum": ["feature", "bugfix", "refactor", "docs_only", "bootstrap"]
+    },
+    "allowed_unlocked_paths": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "allowed_path_globs": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "allowed_test_removals": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "new_exports": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "oneOf": [
+          { "type": "string", "minLength": 1, "maxLength": 256 },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "maxLength": 256 },
+              "kind": { "type": "string", "minLength": 1, "maxLength": 64 }
+            }
+          }
+        ]
+      }
+    },
+    "public_packet_sha256": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 128
+    },
+    "public_packet": { "$ref": "#/$defs/publicPacket" },
+    "private_oracle_a": { "$ref": "#/$defs/privateOracle" },
+    "private_oracle_b": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/privateOracleB" }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "lane": { "const": "fast" } },
+        "required": ["lane"]
+      },
+      "then": {
+        "properties": { "change_type": { "const": "docs_only" } }
+      }
+    },
+    {
+      "if": {
+        "properties": { "lane": { "const": "standard" } },
+        "required": ["lane"]
+      },
+      "then": {
+        "properties": {
+          "change_type": { "enum": ["feature", "bugfix", "refactor", "bootstrap"] }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "lane": { "const": "high-risk" } },
+        "required": ["lane"]
+      },
+      "then": {
+        "properties": {
+          "change_type": { "enum": ["feature", "bugfix", "refactor"] }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:/-]{1,96}$"
+    },
+    "acId": {
+      "type": "string",
+      "pattern": "^AC-[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$"
+    },
+    "rowId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$"
+    },
+    "publicPacket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["acceptance_criteria", "interface_notes", "smoke_examples"],
+      "properties": {
+        "acceptance_criteria": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "ac_kind", "description"],
+            "properties": {
+              "id": { "$ref": "#/$defs/acId" },
+              "ac_kind": { "enum": ["change", "preserve"] },
+              "description": { "type": "string", "minLength": 1, "maxLength": 4000 }
+            }
+          }
+        },
+        "interface_notes": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "smoke_examples": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ac_id", "input", "expect_summary"],
+            "properties": {
+              "ac_id": { "$ref": "#/$defs/acId" },
+              "input": { "$ref": "#/$defs/dataValue" },
+              "expect_summary": { "type": "string", "minLength": 1, "maxLength": 2000 }
+            }
+          }
+        }
+      }
+    },
+    "dataValue": {
+      "type": ["object", "array", "string", "number", "integer", "boolean", "null"]
+    },
+    "matcher": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "eq": {},
+        "neq": {},
+        "lt": {},
+        "lte": {},
+        "gt": {},
+        "gte": {},
+        "approx": {},
+        "in": { "type": "array" },
+        "not_in": { "type": "array" },
+        "contains": {},
+        "matches_schema": { "type": "object" },
+        "len_eq": { "type": "integer", "minimum": 0 },
+        "len_gte": { "type": "integer", "minimum": 0 },
+        "sum_eq": {},
+        "monotonic_non_decreasing": { "type": "boolean" },
+        "all": { "type": "array", "items": { "$ref": "#/$defs/matcher" } },
+        "any": { "type": "array", "items": { "$ref": "#/$defs/matcher" } },
+        "not": { "$ref": "#/$defs/matcher" }
+      }
+    },
+    "expectBlock": {
+      "type": "object",
+      "properties": {
+        "db_views": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {
+            "$ref": "https://oracle-gate.dev/schemas/db-view-assertion.schema.json"
+          }
+        },
+        "twin_assertions": {
+          "type": "array",
+          "maxItems": 25,
+          "items": { "$ref": "#/$defs/twinAssertion" }
+        }
+      },
+      "additionalProperties": { "$ref": "#/$defs/matcher" }
+    },
+    "twinAssertion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["twin", "endpoint_id", "min_calls"],
+      "properties": {
+        "twin": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "endpoint_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "min_calls": { "type": "integer", "minimum": 0 },
+        "max_calls": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "twinScenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["twin", "registry_scenario"],
+      "properties": {
+        "twin": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "registry_scenario": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "integer", "boolean", "null"]
+          }
+        }
+      }
+    },
+    "concreteCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "ac_id",
+        "category",
+        "invariant",
+        "seam",
+        "red_proof_mode",
+        "crash_is_defect",
+        "input",
+        "expect"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/rowId" },
+        "ac_id": { "$ref": "#/$defs/acId" },
+        "category": { "$ref": "#/$defs/slug" },
+        "invariant": { "$ref": "#/$defs/slug" },
+        "seam": { "$ref": "#/$defs/slug" },
+        "red_proof_mode": {
+          "enum": ["behavioral_mismatch", "missing_capability"]
+        },
+        "crash_is_defect": { "type": "boolean" },
+        "twin_scenario": { "$ref": "#/$defs/twinScenario" },
+        "dataset_ref": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "virtual_clock_env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "replay_mode_args": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "input": { "$ref": "#/$defs/dataValue" },
+        "expect": { "$ref": "#/$defs/expectBlock" }
+      }
+    },
+    "generator": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "min"],
+          "anyOf": [{ "required": ["max"] }, { "required": ["max_ref"] }],
+          "properties": {
+            "type": { "const": "int_range" },
+            "min": { "type": "integer" },
+            "max": { "type": "integer" },
+            "max_ref": { "type": "string", "minLength": 1, "maxLength": 128 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "min", "max"],
+          "properties": {
+            "type": { "const": "float_range" },
+            "min": { "type": "number" },
+            "max": { "type": "number" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "min", "max", "scale"],
+          "properties": {
+            "type": { "const": "decimal_range" },
+            "min": { "type": ["string", "number"] },
+            "max": { "type": ["string", "number"] },
+            "scale": { "type": "integer", "minimum": 0, "maximum": 12 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "values"],
+          "properties": {
+            "type": { "const": "enum" },
+            "values": { "type": "array", "minItems": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "pattern"],
+          "properties": {
+            "type": { "const": "string_pattern" },
+            "pattern": { "type": "string", "minLength": 1, "maxLength": 512 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "min", "max"],
+          "properties": {
+            "type": { "const": "timestamp_range" },
+            "min": { "type": "string" },
+            "max": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "items"],
+          "properties": {
+            "type": { "const": "list_of" },
+            "items": { "$ref": "#/$defs/generator" },
+            "min_items": { "type": "integer", "minimum": 0 },
+            "max_items": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "items"],
+          "properties": {
+            "type": { "const": "sequence_of" },
+            "items": { "$ref": "#/$defs/generator" },
+            "min_items": { "type": "integer", "minimum": 0 },
+            "max_items": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "ref"],
+          "properties": {
+            "type": { "const": "dataset_ref" },
+            "ref": { "type": "string", "minLength": 1, "maxLength": 512 }
+          }
+        }
+      ]
+    },
+    "postcondition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lhs", "op"],
+      "properties": {
+        "lhs": { "type": "string", "minLength": 1, "maxLength": 512 },
+        "op": {
+          "enum": [
+            "eq",
+            "neq",
+            "lt",
+            "lte",
+            "gt",
+            "gte",
+            "approx",
+            "in",
+            "not_in",
+            "contains",
+            "matches_schema",
+            "pixel_delta_gte",
+            "non_blank_entropy_gte",
+            "len_eq",
+            "len_gte",
+            "sum_eq",
+            "monotonic_non_decreasing",
+            "all",
+            "any",
+            "not"
+          ]
+        },
+        "rhs": { "$ref": "#/$defs/dataValue" },
+        "tol": { "type": "number", "minimum": 0 }
+      }
+    },
+    "propertyGenerator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "ac_id",
+        "category",
+        "invariant",
+        "seam",
+        "generators",
+        "request_template",
+        "postconditions"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/rowId" },
+        "ac_id": { "$ref": "#/$defs/acId" },
+        "category": { "$ref": "#/$defs/slug" },
+        "invariant": { "$ref": "#/$defs/slug" },
+        "seam": { "$ref": "#/$defs/slug" },
+        "registry_adapter": {
+          "type": ["string", "null"],
+          "maxLength": 512
+        },
+        "generators": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/generator" }
+        },
+        "request_template": { "$ref": "#/$defs/dataValue" },
+        "postconditions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "items": { "$ref": "#/$defs/postcondition" }
+        }
+      }
+    },
+    "privateOracle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["concrete_cases", "property_generators"],
+      "properties": {
+        "concrete_cases": {
+          "type": "array",
+          "maxItems": 25,
+          "items": { "$ref": "#/$defs/concreteCase" }
+        },
+        "property_generators": {
+          "type": "array",
+          "maxItems": 25,
+          "items": { "$ref": "#/$defs/propertyGenerator" }
+        }
+      }
+    },
+    "privateOracleB": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "bound_public_packet_sha256",
+        "examiner_model_family",
+        "concrete_cases",
+        "property_generators"
+      ],
+      "properties": {
+        "bound_public_packet_sha256": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "examiner_model_family": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "concrete_cases": {
+          "type": "array",
+          "maxItems": 25,
+          "items": { "$ref": "#/$defs/concreteCase" }
+        },
+        "property_generators": {
+          "type": "array",
+          "maxItems": 25,
+          "items": { "$ref": "#/$defs/propertyGenerator" }
+        }
+      }
+    }
+  }
+}

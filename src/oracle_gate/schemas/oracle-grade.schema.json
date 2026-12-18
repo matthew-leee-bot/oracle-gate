@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/oracle-grade.schema.json",
+  "title": "Public oracle-grade Check Run",
+  "description": "Strict allowlist-only public Check Run. No inputs, expected/actual values, diffs, stdout/stderr, bodies, DB rows, stack traces or AI auditor fields.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "lane",
+    "change_type",
+    "verdict",
+    "graded_head_sha",
+    "retry_budget",
+    "summary",
+    "failures"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "task_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:/-]{1,128}$"
+    },
+    "lane": { "enum": ["fast", "standard", "high-risk"] },
+    "change_type": {
+      "enum": ["feature", "bugfix", "refactor", "docs_only", "bootstrap"]
+    },
+    "verdict": { "enum": ["PASS", "FAIL"] },
+    "graded_head_sha": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{40}([a-fA-F0-9]{24})?$"
+    },
+    "retry_budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["used", "max", "remaining", "refunded"],
+      "properties": {
+        "used": { "type": "integer", "minimum": 0 },
+        "max": { "type": "integer", "minimum": 0 },
+        "remaining": { "type": "integer", "minimum": 0 },
+        "refunded": { "type": "boolean" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_cases", "passed", "failed", "errored"],
+      "properties": {
+        "total_cases": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "errored": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "failures": {
+      "type": "array",
+      "maxItems": 10000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "ac_id",
+          "category",
+          "invariant",
+          "seam",
+          "failure_class",
+          "source"
+        ],
+        "properties": {
+          "ac_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:/-]{1,128}$"
+          },
+          "category": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:/-]{1,128}$"
+          },
+          "invariant": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:/-]{1,128}$"
+          },
+          "seam": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.:/-]{1,128}$"
+          },
+          "failure_class": {
+            "enum": [
+              "BEHAVIORAL_ASSERTION_FAILURE",
+              "MISSING_CAPABILITY",
+              "HARNESS_OR_STARTUP_FAILURE",
+              "SUT_STARTUP_TIMEOUT",
+              "SUT_CRASH_SIGNAL",
+              "SUT_NON_JSON_OUTPUT",
+              "SUT_READINESS_FAILED",
+              "CASE_TIMEOUT",
+              "ARCHIVE_TREE_MISMATCH",
+              "DB_VIEW_TAMPERED",
+              "SUT_BUILD_FAILED",
+              "SUT_BUILD_TIMEOUT",
+              "PROPERTY_GENERATOR_FAILURE",
+              "SANITIZER_LEAK_GUARD_TRIPPED"
+            ]
+          },
+          "source": {
+            "enum": ["concrete", "property", "concrete_or_property"]
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "verdict": { "const": "PASS" }
+        },
+        "required": ["verdict"]
+      },
+      "then": {
+        "properties": {
+          "failures": { "maxItems": 0 },
+          "summary": {
+            "properties": {
+              "failed": { "const": 0 },
+              "errored": { "const": 0 }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

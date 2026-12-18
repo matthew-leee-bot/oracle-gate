@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/oracle-release.schema.json",
+  "title": "Post-merge oracle-release / oracle-owner-bypass attestation",
+  "type": "object",
+  "additionalProperties": false,
+  "anyOf": [
+    { "required": ["check_name"] },
+    { "required": ["name"] }
+  ],
+  "required": [
+    "schema_version",
+    "target_repo",
+    "main_sha",
+    "tree_sha",
+    "conclusion",
+    "external_id",
+    "task_id",
+    "contract_sha256",
+    "graded_head_sha",
+    "merged_pr_number",
+    "owner_bypass",
+    "bypass_reason",
+    "actor",
+    "failure_reason",
+    "regressions_promoted",
+    "superseded_tasks",
+    "stamped_at"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "check_name": { "enum": ["oracle-release", "oracle-owner-bypass"] },
+    "name": { "enum": ["oracle-release", "oracle-owner-bypass"] },
+    "target_repo": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "main_sha": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{40}([a-fA-F0-9]{24})?$"
+    },
+    "tree_sha": {
+      "type": ["string", "null"],
+      "pattern": "^[a-fA-F0-9]{40}([a-fA-F0-9]{24})?$"
+    },
+    "conclusion": { "enum": ["success", "failure"] },
+    "external_id": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "task_id": { "type": ["string", "null"], "maxLength": 128 },
+    "contract_sha256": { "type": ["string", "null"], "maxLength": 128 },
+    "graded_head_sha": {
+      "type": ["string", "null"],
+      "pattern": "^([a-fA-F0-9]{40}([a-fA-F0-9]{24})?)?$"
+    },
+    "merged_pr_number": { "type": ["integer", "null"], "minimum": 1 },
+    "owner_bypass": { "type": "boolean" },
+    "bypass_reason": { "type": ["string", "null"], "maxLength": 4000 },
+    "actor": { "type": ["string", "null"], "maxLength": 256 },
+    "failure_reason": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "enum": [
+            "TREE_MISMATCH",
+            "MISSING_ORACLE_GRADE",
+            "GRADE_CONTRACT_MISMATCH",
+            "MERGED_PR_MISMATCH",
+            "CONTRACT_NOT_ACTIVE",
+            "STATE_NOT_FOUND",
+            "CHECK_RUN_MISSING",
+            "UNKNOWN"
+          ]
+        }
+      ]
+    },
+    "regressions_promoted": { "type": "boolean" },
+    "superseded_tasks": {
+      "type": "array",
+      "maxItems": 100,
+      "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+    },
+    "stamped_at": { "type": "string", "format": "date-time" }
+  }
+}

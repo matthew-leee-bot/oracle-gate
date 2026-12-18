@@ -1,0 +1,94 @@
+schema_version: "1.0"
+
+security:
+  profile: "lean"
+  locked_paths:
+    - "config/production/**"
+  fast_lane_allowlist:
+    - "docs/**/*.md"
+    - "docs/**/*.txt"
+    - "README.md"
+    - "LICENSE"
+  container_hardening:
+    non_root_user: null
+    read_only_rootfs: false
+    cap_drop_all: false
+    writable_tmpfs: ["/tmp:256m"]
+  resource_limits:
+    memory: "2g"
+    cpus: "2.0"
+    pids: 256
+    build_memory: "4g"
+    build_cpus: "2.0"
+    build_pids: 512
+
+budgets:
+  max_acceptance_criteria: 5
+  max_contract_rows_per_examiner: 12
+  max_public_smoke_examples: 2
+  max_free_regrades_per_task: 3
+  max_audit_remediation_rounds: 1
+  max_sut_build_seconds: 600
+  max_grade_seconds: 300
+  max_case_timeout_seconds: 30
+  sanitizer_max_slug_chars: 96
+  by_lane:
+    standard:
+      max_grading_retries_per_task: 3
+      property_samples_regression: 32
+      property_samples_ephemeral: 32
+    high-risk:
+      max_grading_retries_per_task: 2
+      property_samples_regression: 64
+      property_samples_ephemeral: 64
+
+services:
+  - name: "cli"
+    dockerfile: "Dockerfile"
+    context: "."
+    target_stage: "runtime"
+    allowed_build_args: []
+
+static_policy:
+  mode: "strict"
+  languages: ["python"]
+  test_globs: ["tests/**", "**/*_test.*", "**/*.test.*", "**/*.spec.*"]
+  holdout_only_test_paths: []
+  source_roots: ["src/**"]
+  allowed_boundary_mocks: ["clock", "http_client_interface"]
+  allow_source_file_reads_in_tests: false
+  rules:
+    no_internal_mocking: true
+    no_test_skipping: true
+    no_vacuous_assertions: true
+    no_test_deletion_or_weakening: true
+    no_test_runner_tampering: true
+
+unit_tests:
+  service: "cli"
+  target_stage: "test"
+  command: ["pytest", "-q", "tests"]
+  junit_arg_template: "--junitxml={path}"
+  require_tests_on_feature_bugfix: true
+  reverse_classical_enabled: true
+  mutation_gate:
+    enabled: false
+    tool: "mutmut"
+    scope_globs: ["src/**"]
+    min_diff_kill_ratio: 0.80
+
+runtime_seams:
+  - name: "cli"
+    type: "cli"
+    service: "cli"
+    container_cmd: ["python3", "-m", "toy_cli.cli", "evaluate"]
+    virtual_clock_env: "VIRTUAL_CLOCK_ISO"
+    replay_mode_args: ["--clock"]
+
+auditor:
+  builder_model_family: "deepseek"
+  multimodal_screenshots: false
+
+deploy_gate:
+  enabled: true
+  require_oracle_release_app_id: true

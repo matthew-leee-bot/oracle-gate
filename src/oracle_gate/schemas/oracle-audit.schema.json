@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/oracle-audit.schema.json",
+  "title": "Separate non-required oracle-audit Check Run",
+  "description": "Advisory post-green audit Check Run. Never merge-blocking.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "task_id",
+    "audited_head_sha",
+    "status",
+    "remediation_round",
+    "max_remediation_rounds",
+    "unaudited_banner",
+    "checked_surfaces",
+    "verified_findings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "task_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "audited_head_sha": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{40}([a-fA-F0-9]{24})?$"
+    },
+    "status": {
+      "enum": [
+        "CLEAN",
+        "FINDINGS_OPEN",
+        "ADVISORY_DISPUTED",
+        "ADVISORY_ESCALATED",
+        "STALE_AUDIT",
+        "AUDIT_UNAVAILABLE"
+      ]
+    },
+    "remediation_round": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "max_remediation_rounds": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "unaudited_banner": {
+      "type": [
+        "boolean",
+        "string"
+      ]
+    },
+    "checked_surfaces": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      }
+    },
+    "verified_findings": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "dispute": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/dispute"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "severity": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "file": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "file_path": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "line_start": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "line_end": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "snippet": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "snippet_sha256": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "ac_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "audited_head_sha": {
+          "type": "string",
+          "maxLength": 64
+        }
+      }
+    },
+    "dispute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "finding_id"
+      ],
+      "properties": {
+        "finding_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "user": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "comment_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "created_at": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "untrusted": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

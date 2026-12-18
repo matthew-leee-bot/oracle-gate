@@ -1,0 +1,683 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/oracle.config.schema.json",
+  "title": "Per-repository oracle-gate configuration",
+  "description": "oracle.config.yaml, loaded strictly from the graded base SHA.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "security",
+    "budgets",
+    "services",
+    "static_policy"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "security": {
+      "$ref": "#/$defs/security"
+    },
+    "budgets": {
+      "$ref": "#/$defs/budgets"
+    },
+    "services": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/service"
+      }
+    },
+    "static_policy": {
+      "$ref": "#/$defs/staticPolicy"
+    },
+    "unit_tests": {
+      "$ref": "#/$defs/unitTests"
+    },
+    "runtime_seams": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/runtimeSeam"
+      }
+    },
+    "digital_twins": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/digitalTwin"
+      }
+    },
+    "auditor": {
+      "$ref": "#/$defs/auditor"
+    },
+    "deploy_gate": {
+      "$ref": "#/$defs/deployGate"
+    }
+  },
+  "$defs": {
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile"
+      ],
+      "properties": {
+        "profile": {
+          "enum": [
+            "lean",
+            "strict"
+          ]
+        },
+        "locked_paths": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "fast_lane_allowlist": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "container_hardening": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "non_root_user": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "pattern": "^[A-Za-z0-9_.-]+(:[A-Za-z0-9_.-]+)?$"
+            },
+            "read_only_rootfs": {
+              "type": "boolean"
+            },
+            "cap_drop_all": {
+              "type": "boolean"
+            },
+            "writable_tmpfs": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            }
+          }
+        },
+        "resource_limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "memory": {
+              "type": "string",
+              "pattern": "^[0-9]+([kmgKMG])?$"
+            },
+            "cpus": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+(\\.[0-9]+)?$"
+                },
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            "pids": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            },
+            "build_memory": {
+              "type": "string",
+              "pattern": "^[0-9]+([kmgKMG])?$"
+            },
+            "build_cpus": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[0-9]+(\\.[0-9]+)?$"
+                },
+                {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              ]
+            },
+            "build_pids": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000
+            }
+          }
+        }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "max_acceptance_criteria": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "max_contract_rows_per_examiner": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 25
+        },
+        "max_public_smoke_examples": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "max_free_regrades_per_task": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "max_audit_remediation_rounds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "max_sut_build_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 1800
+        },
+        "max_grade_seconds": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 1200
+        },
+        "max_case_timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "sanitizer_max_slug_chars": {
+          "type": "integer",
+          "minimum": 32,
+          "maximum": 128
+        },
+        "by_lane": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "standard": {
+              "$ref": "#/$defs/laneBudget"
+            },
+            "high-risk": {
+              "$ref": "#/$defs/laneBudget"
+            }
+          }
+        }
+      }
+    },
+    "laneBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_grading_retries_per_task",
+        "property_samples_regression",
+        "property_samples_ephemeral"
+      ],
+      "properties": {
+        "max_grading_retries_per_task": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "property_samples_regression": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 512
+        },
+        "property_samples_ephemeral": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 512
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "dockerfile",
+        "context"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "dockerfile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "target_stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "allowed_build_args": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    },
+    "staticPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "languages",
+        "test_globs",
+        "source_roots"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "ratchet",
+            "strict"
+          ]
+        },
+        "languages": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "enum": [
+              "python",
+              "typescript",
+              "javascript",
+              "rust",
+              "go"
+            ]
+          }
+        },
+        "test_globs": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "holdout_only_test_paths": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "source_roots": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "allowed_boundary_mocks": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "allow_source_file_reads_in_tests": {
+          "type": "boolean"
+        },
+        "rules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "no_internal_mocking": {
+              "type": "boolean"
+            },
+            "no_test_skipping": {
+              "type": "boolean"
+            },
+            "no_vacuous_assertions": {
+              "type": "boolean"
+            },
+            "no_test_deletion_or_weakening": {
+              "type": "boolean"
+            },
+            "no_test_runner_tampering": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "unitTests": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "service"
+      ],
+      "properties": {
+        "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "target_stage": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 128
+        },
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "junit_arg_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "require_tests_on_feature_bugfix": {
+          "type": "boolean"
+        },
+        "reverse_classical_enabled": {
+          "type": "boolean"
+        },
+        "mutation_gate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "tool"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "tool": {
+              "enum": [
+                "mutmut",
+                "cargo-mutants",
+                "stryker"
+              ]
+            },
+            "scope_globs": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            },
+            "min_diff_kill_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "blocking": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "runtimeSeam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "type",
+        "service"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "type": {
+          "enum": [
+            "cli",
+            "http",
+            "browser",
+            "library"
+          ]
+        },
+        "service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "container_cmd": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "readiness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "expect_status"
+          ],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "expect_status": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 599
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 600
+            }
+          }
+        },
+        "env_from_twins": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "virtual_clock_env": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "replay_mode_args": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "exports_allowlist": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "ephemeral_services": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/ephemeralService"
+          }
+        }
+      }
+    },
+    "ephemeralService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "image"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "init_scripts_in_oracle": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "readonly_views_in_oracle": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "sut_requires_superuser": {
+          "type": "boolean"
+        }
+      }
+    },
+    "digitalTwin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "registry_model",
+        "vendor_schema"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "registry_model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "vendor_schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "data_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "control_transport": {
+          "const": "uds"
+        },
+        "weekly_drift_check": {
+          "type": "boolean"
+        }
+      }
+    },
+    "auditor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "builder_model_family": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "multimodal_screenshots": {
+          "type": "boolean"
+        }
+      }
+    },
+    "deployGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "require_oracle_release_app_id": {
+          "type": "boolean"
+        },
+        "allow_owner_bypass": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

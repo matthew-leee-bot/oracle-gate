@@ -1,0 +1,96 @@
+contract_version: "1.0"
+task_id: "TASK-TOY-LEGACY-001"
+target_repo: "example/toy-legacy-tests"
+supersedes: []
+lane: "standard"
+change_type: "refactor"
+allowed_unlocked_paths: []
+allowed_path_globs: []
+allowed_test_removals: []
+new_exports: []
+public_packet_sha256: "ef9ff59290e334be4bd11e814d78771c5159ee120b2232107d5e1219e93e1a97"
+public_packet:
+  acceptance_criteria:
+    - id: "AC-1"
+      ac_kind: "preserve"
+      description: "Preserve pricing below the mid discount tier: no discount, tax on the full subtotal, and total equal to subtotal plus tax."
+    - id: "AC-2"
+      ac_kind: "preserve"
+      description: "Preserve tiered discounts and tax composition at and above the mid and high discount tiers."
+  interface_notes: "CLI outputs JSON { subtotal_cents: int, discount_cents: int, tax_cents: int, total_cents: int }. Public bounds: discount is 0% below the mid tier, 5% at or above the mid tier, and 10% at or above the high tier; tax is round(discounted_subtotal * 0.08); total is discounted subtotal plus tax, where discounted subtotal is subtotal minus discount."
+  smoke_examples:
+    - ac_id: "AC-1"
+      input:
+        argv: ["--subtotal-cents", "4000"]
+      expect_summary: "exit 0 with total_cents 4320"
+    - ac_id: "AC-2"
+      input:
+        argv: ["--subtotal-cents", "6000"]
+      expect_summary: "exit 0 with total_cents 6156"
+private_oracle_a:
+  concrete_cases:
+    - id: "CASE-A01"
+      ac_id: "AC-1"
+      category: "below_mid_tier_preserved"
+      invariant: "no_discount_tax_and_total_composition"
+      seam: "legacy"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        argv: ["--subtotal-cents", "2700"]
+      expect:
+        exit_code:
+          eq: 0
+        stdout.json.$.discount_cents:
+          eq: 0
+        stdout.json.$.tax_cents:
+          eq: 216
+        stdout.json.$.total_cents:
+          eq: 2916
+    - id: "CASE-A02"
+      ac_id: "AC-2"
+      category: "high_tier_preserved"
+      invariant: "high_tier_discount_tax_and_total_composition"
+      seam: "legacy"
+      red_proof_mode: "behavioral_mismatch"
+      crash_is_defect: false
+      input:
+        argv: ["--subtotal-cents", "21000"]
+      expect:
+        exit_code:
+          eq: 0
+        stdout.json.$.discount_cents:
+          eq: 2100
+        stdout.json.$.tax_cents:
+          eq: 1512
+        stdout.json.$.total_cents:
+          eq: 20412
+  property_generators:
+    - id: "PROP-A01"
+      ac_id: "AC-1"
+      category: "below_mid_tier_property"
+      invariant: "below_mid_tier_total_is_subtotal_plus_tax"
+      seam: "legacy"
+      registry_adapter: null
+      generators:
+        subtotal_cents: { type: "int_range", min: 1100, max: 4600 }
+      request_template:
+        argv: ["--subtotal-cents", "$gen.subtotal_cents"]
+      postconditions:
+        - { lhs: "$stdout.exit_code", op: "eq", rhs: 0 }
+        - { lhs: "$stdout.json.$.discount_cents", op: "eq", rhs: 0 }
+        - { lhs: "$stdout.json.$.total_cents", op: "eq", rhs: { expr: "subtotal_cents + round(subtotal_cents * 0.08, 0)" } }
+    - id: "PROP-A02"
+      ac_id: "AC-2"
+      category: "high_tier_property"
+      invariant: "high_tier_total_composition"
+      seam: "legacy"
+      registry_adapter: null
+      generators:
+        subtotal_cents: { type: "int_range", min: 26000, max: 48000 }
+      request_template:
+        argv: ["--subtotal-cents", "$gen.subtotal_cents"]
+      postconditions:
+        - { lhs: "$stdout.exit_code", op: "eq", rhs: 0 }
+        - { lhs: "$stdout.json.$.discount_cents", op: "eq", rhs: { expr: "round(subtotal_cents * 0.10, 0)" } }
+        - { lhs: "$stdout.json.$.total_cents", op: "eq", rhs: { expr: "subtotal_cents - round(subtotal_cents * 0.10, 0) + round((subtotal_cents - round(subtotal_cents * 0.10, 0)) * 0.08, 0)" } }
