@@ -224,7 +224,9 @@ def test_deleting_unsupported_test_script_does_not_fail_static_gate(tmp_path):
     (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
     (repo / "tests").mkdir()
     (repo / "tests" / "legacy.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    (repo / "tests" / "test_app.py").write_text("def test_x():\n    assert 1 == 1\n", encoding="utf-8")
+    (repo / "tests" / "test_app.py").write_text(
+        "from src.app import x\n\ndef test_x():\n    assert x == 1\n", encoding="utf-8"
+    )
     git("add", ".")
     git("commit", "-m", "base")
     base_sha = git("rev-parse", "HEAD").stdout.strip()
@@ -232,7 +234,9 @@ def test_deleting_unsupported_test_script_does_not_fail_static_gate(tmp_path):
     # PR deletes tests/legacy.sh and updates src/app.py + tests/test_app.py
     (repo / "tests" / "legacy.sh").unlink()
     (repo / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
-    (repo / "tests" / "test_app.py").write_text("def test_x():\n    assert 2 == 2\n", encoding="utf-8")
+    (repo / "tests" / "test_app.py").write_text(
+        "from src.app import x\n\ndef test_x():\n    assert x == 2\n", encoding="utf-8"
+    )
     git("add", "-A")
     git("commit", "-m", "remove shell script")
     head_sha = git("rev-parse", "HEAD").stdout.strip()

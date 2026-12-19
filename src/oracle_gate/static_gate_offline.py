@@ -11,10 +11,6 @@ import pathlib
 from typing import Any
 
 from .capabilities import check_unsupported_capabilities
-from .constants import (
-    NON_EXECUTABLE_FIXTURE_EXTENSIONS,
-    UNSUPPORTED_EXECUTABLE_EXTENSIONS,
-)
 from .contract_validator import validate_contract
 from .locked_paths import (
     LockedPathError,
@@ -27,11 +23,11 @@ from .locked_paths import (
     effective_locked_paths,
     fast_lane_violations,
     git_show,
-    head_tree_files,
     is_ancestor,
 )
 from .results import gate_result, merge_results, violation
 from .schemas import validate_schema
+from .treesitter_gate import evaluate_treesitter_static_gate
 from .yaml_io import (
     StrictLoadError,
     decode_text,
@@ -80,60 +76,6 @@ def _load_config_from_base(
         for error in schema_result["errors"]
     ]
     return config, (config if schema_result["valid"] else None), schema_violations
-
-
-def _unsupported_test_language_violations(
-    repo_dir: str | pathlib.Path,
-    base_sha: str,
-    head_sha: str,
-    config: dict[str, Any] | None,
-    changed: list[str],
-) -> list[dict[str, Any]]:
-    static_policy = config.get("static_policy") if isinstance(config, dict) else None
-    if not isinstance(static_policy, dict):
-        return []
-    test_globs = [
-        glob for glob in static_policy.get("test_globs") or [] if isinstance(glob, str)
-    ]
-    if not test_globs:
-        return []
-    holdout_globs = [
-        glob
-        for glob in static_policy.get("holdout_only_test_paths") or []
-        if isinstance(glob, str)
-    ]
-    test_spec = compile_pathspec(test_globs)
-    holdout_spec = compile_pathspec(holdout_globs)
-    non_executable = {ext.lower() for ext in NON_EXECUTABLE_FIXTURE_EXTENSIONS}
-    unsupported = {ext.lower() for ext in UNSUPPORTED_EXECUTABLE_EXTENSIONS}
-
-    present = head_tree_files(repo_dir, head_sha)
-    candidates: list[str] = []
-    seen: set[str] = set()
-    for path in present:
-        if path in seen:
-            continue
-        seen.add(path)
-        candidates.append(path)
-
-    violations: list[dict[str, Any]] = []
-    for path in candidates:
-        if not test_spec.match_file(path):
-            continue
-        if holdout_spec.match_file(path):
-            continue
-        suffix = pathlib.PurePosixPath(path).suffix.lower()
-        if suffix in non_executable:
-            continue
-        if suffix in unsupported:
-            violations.append(
-                violation(
-                    "UNSUPPORTED_TEST_LANGUAGE",
-                    f"test path {path!r} uses executable extension {suffix!r} with no v1.0 language pack",
-                    path,
-                )
-            )
-    return violations
 
 
 def _missing_unit_tests_violations(
@@ -321,20 +263,40 @@ def evaluate_static_gate_offline(
             changed_paths=changed,
         )
 
-    # ---- Steps 7-8: language support + zero-test bypass lock ----------------
-    try:
-        violations.extend(
-            _unsupported_test_language_violations(
-                repo_dir, base_sha, head_sha, base_config, changed
+    # ---- Steps 7-8: Authoritative Tree-sitter Static Policy Gate + zero-test lock --
+    is_valid_fast_lane = (
+        isinstance(contract, dict)
+        and contract.get("lane") == "fast"
+        and contract.get("change_type") == "docs_only"
+        and not any(
+            v.get("code") in {"FAST_LANE_PATH_VIOLATION", "LOCKED_PATH_VIOLATION"}
+            for v in violations
+        )
+    )
+    if not is_valid_fast_lane:
+        try:
+            ts_result = evaluate_treesitter_static_gate(
+                repo_dir,
+                base_sha,
+                head_sha,
+                base_config,
+                contract if isinstance(contract, dict) else None,
             )
-        )
-        violations.extend(
-            _missing_unit_tests_violations(base_config, contract, diff_entries)
-        )
-    except LockedPathError as exc:
-        violations.append(
-            violation("CONFIG_SCHEMA_INVALID", f"invalid static_policy glob: {exc}")
-        )
+            violations.extend(ts_result["violations"])
+            violations.extend(
+                _missing_unit_tests_violations(base_config, contract, diff_entries)
+            )
+        except LockedPathError as exc:
+            violations.append(
+                violation("CONFIG_SCHEMA_INVALID", f"invalid static_policy glob: {exc}")
+            )
+        except GitCommandError as exc:
+            violations.append(
+                violation(
+                    "GIT_ERROR",
+                    f"trusted git/static check failed: {exc.stderr.strip()[:400]}",
+                )
+            )
 
     return gate_result(
         merge_results(gate_result(violations))["violations"],

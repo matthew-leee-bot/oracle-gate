@@ -317,7 +317,10 @@ def test_contract_allowed_path_globs_are_enforced(tmp_path):
 def test_state_integrity_and_missing_base_config(tmp_path):
     repo, base = static_gate_repo(tmp_path / "repo")
     repo.write("src/core.py", "VALUE = 8\n")
-    repo.write("tests/test_new.py", "def test_new():\n    assert True\n")
+    repo.write(
+        "tests/test_new.py",
+        "from src.core import VALUE\n\ndef test_new():\n    assert VALUE == 8\n",
+    )
     repo.commit("feature")
     contract_path, state_path, _ = write_contract_files(tmp_path, build_contract())
     result = evaluate_static_gate_offline(

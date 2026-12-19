@@ -57,8 +57,12 @@ def test_pyproject_is_repo_agnostic_and_declares_required_surface():
     assert "jsonschema>=4.19" in text
     assert "click>=8.1" in text
     assert "pathspec>=0.12" in text
+    assert "tree-sitter>=0.25.0" in text
+    assert "tree-sitter-python>=0.23.0" in text
+    assert "tree-sitter-typescript>=0.23.0" in text
+    assert "tree-sitter-javascript>=0.23.0" in text
     assert 'oracle-gate = "oracle_gate.cli:main"' in text
-    assert 'oracle_gate = ["schemas/*.json"]' in text
+    assert 'oracle_gate = ["schemas/*.json", "queries/*.scm"]' in text
 
 
 def test_dockerfile_obeys_container_contract():
