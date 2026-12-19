@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://oracle-gate.dev/schemas/engine-lock.schema.json",
+  "title": "Owner-promoted oracle-gate engine.lock pin",
+  "description": "Pinned oracle-gate commit SHA and optional container image digest stored in ORACLE_REPO/engine.lock (SPEC.md §7.1(2)).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "engine_repo",
+    "status",
+    "pinned_sha"
+  ],
+  "properties": {
+    "schema_version": {
+      "oneOf": [
+        { "type": "integer", "const": 1 },
+        { "type": "string", "enum": ["1", "1.0"] }
+      ]
+    },
+    "engine_repo": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["promoted", "unpromoted", "bootstrap", "pending", "revoked"]
+    },
+    "pinned_sha": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^[0-9a-fA-F]{40}$" }
+      ]
+    },
+    "pinned_image_digest": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      ]
+    },
+    "promoted_by": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "minLength": 1, "maxLength": 128 }
+      ]
+    },
+    "promoted_at": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "format": "date-time" }
+      ]
+    },
+    "milestone": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "minLength": 1, "maxLength": 64 }
+      ]
+    },
+    "redteam_run_id": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "minLength": 1, "maxLength": 128 }
+      ]
+    },
+    "notes": {
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "maxLength": 2000 }
+      ]
+    }
+  }
+}

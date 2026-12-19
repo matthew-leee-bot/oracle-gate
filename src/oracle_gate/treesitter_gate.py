@@ -98,12 +98,14 @@ class DiffFilePair:
 # ---------------------------------------------------------------------------
 
 
-def tree_blob_modes(repo_dir: str | pathlib.Path, sha: str) -> dict[str, str]:
-    """Return ``{normalized_path: git_mode}`` for every blob in ``sha``."""
+def tree_entries(
+    repo_dir: str | pathlib.Path, sha: str
+) -> dict[str, tuple[str, str]]:
+    """Return ``{normalized_path: (git_mode, object_type)}`` for every entry in ``sha``."""
 
     ref = _validate_git_ref(sha, "sha")
     completed = run_git(repo_dir, ["ls-tree", "-r", "-z", "--full-tree", ref])
-    modes: dict[str, str] = {}
+    entries: dict[str, tuple[str, str]] = {}
     for record in completed.stdout.split(b"\x00"):
         if not record:
             continue
@@ -112,9 +114,18 @@ def tree_blob_modes(repo_dir: str | pathlib.Path, sha: str) -> dict[str, str]:
             mode, obj_type, _oid = meta.decode("ascii").split(" ")
         except ValueError as exc:
             raise GitCommandError(["ls-tree"], 1, "malformed ls-tree -z output") from exc
-        if obj_type == "blob":
-            modes[normalize_repo_path(_decode_path(raw_path))] = mode
-    return modes
+        entries[normalize_repo_path(_decode_path(raw_path))] = (mode, obj_type)
+    return entries
+
+
+def tree_blob_modes(repo_dir: str | pathlib.Path, sha: str) -> dict[str, str]:
+    """Return ``{normalized_path: git_mode}`` for every blob in ``sha``."""
+
+    return {
+        path: mode
+        for path, (mode, obj_type) in tree_entries(repo_dir, sha).items()
+        if obj_type == "blob"
+    }
 
 
 def diff_with_renames(
@@ -310,7 +321,16 @@ def check_unsupported_test_languages(
             is_exec_script = mode == "100755"
             if not is_exec_script:
                 blob = git_show(repo_dir, head_sha, path)
-                if blob is not None and blob.startswith(b"#!"):
+                if blob is None:
+                    violations.append(
+                        violation(
+                            "AST_PARSE_ERROR",
+                            f"test path {path!r} at {head_sha} could not be read from Git",
+                            path,
+                        )
+                    )
+                    continue
+                if blob.startswith(b"#!"):
                     is_exec_script = True
             if is_exec_script:
                 violations.append(
@@ -558,9 +578,14 @@ def evaluate_treesitter_static_gate(
     rules = RuleToggles.from_config(config)
     allowed_removals = _normalize_allowed_removals(contract)
 
-    base_modes = tree_blob_modes(repo_dir, base_sha)
-    head_modes = tree_blob_modes(repo_dir, head_sha)
-    all_repo_paths: Iterable[str] = set(base_modes) | set(head_modes)
+    base_entries = tree_entries(repo_dir, base_sha)
+    head_entries = tree_entries(repo_dir, head_sha)
+    head_blob_modes = {
+        path: entry_mode
+        for path, (entry_mode, obj_type) in head_entries.items()
+        if obj_type == "blob"
+    }
+    all_repo_paths: Iterable[str] = set(base_entries) | set(head_entries)
     source_index = SourceRootIndex(
         source_roots,
         allowed_boundary_mocks,
@@ -570,10 +595,29 @@ def evaluate_treesitter_static_gate(
 
     violations: list[dict[str, Any]] = []
 
-    # 1. Fail-closed UNSUPPORTED_TEST_LANGUAGE across head_sha test files.
+    # 1. Fail-closed on non-blob / gitlink (mode 160000) test entries in head_sha.
+    #    Gitlinks cannot be parsed from Git blob objects and MUST NOT be silently skipped.
+    gitlink_test_paths: set[str] = set()
+    for path, (entry_mode, obj_type) in sorted(head_entries.items()):
+        if not effective_test_spec.match_file(path):
+            continue
+        if entry_mode == "160000" or obj_type != "blob":
+            gitlink_test_paths.add(path)
+            violations.append(
+                violation(
+                    "AST_PARSE_ERROR",
+                    (
+                        f"test path {path!r} is a non-blob Git entry "
+                        f"(mode={entry_mode}, type={obj_type}) and cannot be parsed from Git blobs"
+                    ),
+                    path,
+                )
+            )
+
+    # 2. Fail-closed UNSUPPORTED_TEST_LANGUAGE across head_sha test blobs.
     violations.extend(
         check_unsupported_test_languages(
-            repo_dir, head_sha, config, head_modes=head_modes
+            repo_dir, head_sha, config, head_modes=head_blob_modes
         )
     )
 
@@ -596,12 +640,19 @@ def evaluate_treesitter_static_gate(
     if mode == "strict":
         # Strict mode: EVERY violation or AST_PARSE_ERROR anywhere in ANY test file fails.
         head_analyses: dict[str, FileAnalysis] = {}
-        for path in sorted(head_modes):
+        for path in sorted(head_blob_modes):
             pack_name = _pack_for_test_file(path)
             if pack_name is None:
                 continue
             blob = git_show(repo_dir, head_sha, path)
             if blob is None:
+                violations.append(
+                    violation(
+                        "AST_PARSE_ERROR",
+                        f"test blob {path!r} at {head_sha} could not be read from Git",
+                        path,
+                    )
+                )
                 continue
             analysis = analyze_blob(pack_name, path, path, blob, source_index, rules)
             head_analyses[path] = analysis
@@ -614,8 +665,18 @@ def evaluate_treesitter_static_gate(
                 base_pack = _pack_for_test_file(pair.old_path)
                 if base_pack is None or pair.old_path is None:
                     continue
+                base_entry = base_entries.get(pair.old_path)
+                if base_entry is not None and base_entry[1] != "blob":
+                    continue
                 base_blob = git_show(repo_dir, base_sha, pair.old_path)
                 if base_blob is None:
+                    violations.append(
+                        violation(
+                            "AST_PARSE_ERROR",
+                            f"baseline test blob {pair.old_path!r} at {base_sha} could not be read from Git",
+                            pair.old_path,
+                        )
+                    )
                     continue
                 canonical = pair.new_path or pair.old_path
                 base_analysis = analyze_blob(
@@ -645,20 +706,42 @@ def evaluate_treesitter_static_gate(
         canonical = pair.new_path if pair.new_path is not None else (pair.old_path or "")
         base_analysis: FileAnalysis | None = None
         if base_pack is not None and pair.old_path is not None:
-            base_blob = git_show(repo_dir, base_sha, pair.old_path)
-            if base_blob is not None:
-                base_analysis = analyze_blob(
-                    base_pack, pair.old_path, canonical, base_blob, source_index, rules
-                )
+            base_entry = base_entries.get(pair.old_path)
+            if base_entry is None or base_entry[1] == "blob":
+                base_blob = git_show(repo_dir, base_sha, pair.old_path)
+                if base_blob is None:
+                    violations.append(
+                        violation(
+                            "AST_PARSE_ERROR",
+                            f"baseline test blob {pair.old_path!r} at {base_sha} could not be read from Git",
+                            pair.old_path,
+                        )
+                    )
+                else:
+                    base_analysis = analyze_blob(
+                        base_pack, pair.old_path, canonical, base_blob, source_index, rules
+                    )
 
         head_analysis: FileAnalysis | None = None
         head_blob: bytes | None = None
         if head_pack is not None and pair.new_path is not None:
-            head_blob = git_show(repo_dir, head_sha, pair.new_path)
-            if head_blob is not None:
-                head_analysis = analyze_blob(
-                    head_pack, pair.new_path, canonical, head_blob, source_index, rules
-                )
+            if pair.new_path in gitlink_test_paths:
+                # Already failed closed above as a non-blob/gitlink entry.
+                pass
+            else:
+                head_blob = git_show(repo_dir, head_sha, pair.new_path)
+                if head_blob is None:
+                    violations.append(
+                        violation(
+                            "AST_PARSE_ERROR",
+                            f"test blob {pair.new_path!r} at {head_sha} could not be read from Git",
+                            pair.new_path,
+                        )
+                    )
+                else:
+                    head_analysis = analyze_blob(
+                        head_pack, pair.new_path, canonical, head_blob, source_index, rules
+                    )
 
         violations.extend(
             _evaluate_ratchet_pair(

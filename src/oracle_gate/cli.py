@@ -15,6 +15,7 @@ from .capabilities import check_unsupported_capabilities
 from .constants import VALID_LANE_CHANGE_TYPES
 from .contract_validator import validate_contract
 from .deploy import create_bless_deploy_attestation, run_deploy_check
+from .engine_lock import EngineLockError, is_valid_pinned_sha, load_engine_lock
 from .locked_paths import GitCommandError, LockedPathError, git_show
 from .projector import (
     project_public_packet,
@@ -205,7 +206,7 @@ jobs:
           python-version: "3.12"
       - name: Advisory static policy pre-filter
         run: |
-          python -m pip install --no-cache-dir "oracle-gate @ git+https://github.com/${{ github.repository_owner }}/oracle-gate@__ENGINE_SHA__"
+          python -m pip install --no-cache-dir "oracle-gate @ git+https://github.com/__ENGINE_REPO__@__ENGINE_SHA__"
           oracle-gate static-gate --repo . --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
 """
 
@@ -331,27 +332,72 @@ def cli() -> None:
     default=None,
     help="Pinned public oracle-gate commit SHA stamped into Public CI.",
 )
+@click.option(
+    "--engine-lock",
+    "engine_lock_path",
+    default=None,
+    help="Path to Owner-promoted engine.lock file supplying pinned_sha (SPEC.md §7.1(2)).",
+)
 @click.option("--force", is_flag=True, help="Overwrite existing generated files.")
-def init_command(path: str, repo: str | None, engine_sha: str | None, force: bool) -> None:
+def init_command(
+    path: str,
+    repo: str | None,
+    engine_sha: str | None,
+    engine_lock_path: str | None,
+    force: bool,
+) -> None:
     """Write oracle.config.yaml, REVIEW.md and the two target-repo workflows."""
 
     root = pathlib.Path(path)
     if not root.exists() or not root.is_dir():
         _exit_fail(f"error: repository path {path!r} does not exist")
-    pinned = (
-        engine_sha
-        or os.environ.get("ORACLE_GATE_ENGINE_SHA")
-        or ("0" * 40)
-    )
-    if len(pinned) != 40 or any(char not in "0123456789abcdef" for char in pinned.lower()):
-        _exit_fail("error: --engine-sha must be a 40-character hex commit SHA")
 
+    lock_info: dict[str, Any] | None = None
+    if engine_lock_path is not None:
+        try:
+            lock_info = load_engine_lock(engine_lock_path)
+        except EngineLockError as exc:
+            _exit_fail(f"error: {exc}")
+
+    env_sha = os.environ.get("ORACLE_GATE_ENGINE_SHA")
+    if engine_sha is not None:
+        if not is_valid_pinned_sha(engine_sha):
+            _exit_fail(
+                "error: --engine-sha must be a non-zero 40-character hex commit SHA"
+            )
+        pinned = engine_sha.strip().lower()
+        if lock_info is not None and lock_info["pinned_sha"] != pinned:
+            _exit_fail(
+                "error: --engine-sha does not match engine.lock pinned_sha"
+            )
+    elif lock_info is not None:
+        pinned = lock_info["pinned_sha"]
+    elif env_sha is not None:
+        if not is_valid_pinned_sha(env_sha):
+            _exit_fail(
+                "error: ORACLE_GATE_ENGINE_SHA must be a non-zero 40-character hex commit SHA"
+            )
+        pinned = env_sha.strip().lower()
+    else:
+        _exit_fail(
+            "error: missing engine pin: pass --engine-sha <40-hex-sha> or "
+            "--engine-lock <path> (or set ORACLE_GATE_ENGINE_SHA); "
+            "all-zeros placeholder SHAs are rejected"
+        )
+
+    engine_repo = (
+        lock_info["engine_repo"]
+        if lock_info is not None and lock_info.get("engine_repo")
+        else "${{ github.repository_owner }}/oracle-gate"
+    )
+
+    ci_rendered = CI_TEMPLATE.replace("__ENGINE_REPO__", engine_repo).replace(
+        "__ENGINE_SHA__", pinned
+    )
     targets = {
         root / "oracle.config.yaml": dump_yaml(_default_config()),
         root / "REVIEW.md": REVIEW_TEMPLATE,
-        root / ".github" / "workflows" / "ci.yml": CI_TEMPLATE.replace(
-            "__ENGINE_SHA__", pinned
-        ),
+        root / ".github" / "workflows" / "ci.yml": ci_rendered,
         root / ".github" / "workflows" / "dispatch-oracle.yml": DISPATCH_TEMPLATE,
     }
     existing = [str(target) for target in targets if target.exists()]

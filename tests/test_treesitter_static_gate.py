@@ -989,3 +989,141 @@ def test_redteam_selftest_enforces_real_treesitter_gate_end_to_end(tmp_path):
         "case-rt11-parse": "RED",
         "case-legacy-green": "GREEN",
     }
+
+
+# ---------------------------------------------------------------------------
+# 10. PR #2 Owner Diff-Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_parametrize_fixture_arg_never_bypasses_test_detection_or_inventory(tmp_path):
+    """@pytest.mark.parametrize('fixture', [1]) MUST stay a test function, not a fixture."""
+
+    # 1. Empty except inside test decorated with @pytest.mark.parametrize("fixture", [1])
+    #    MUST trigger NO_TEST_SKIPPING.
+    repo, base_sha, cfg = _make_repo(tmp_path / "bypass")
+    repo.write(
+        "tests/test_param_fixture.py",
+        "import pytest\n"
+        "from legacy_app.calculator import total_price\n\n"
+        "@pytest.mark.parametrize('fixture', [100, 200])\n"
+        "def test_param_named_fixture(fixture):\n"
+        "    try:\n"
+        "        assert total_price(fixture) == fixture + int(fixture * 0.08)\n"
+        "    except Exception:\n"
+        "        pass\n",
+    )
+    head_sha = repo.commit("add parametrized test named fixture")
+    res = evaluate_treesitter_static_gate(repo.path, base_sha, head_sha, cfg)
+    assert not res["passed"]
+    assert "NO_TEST_SKIPPING" in codes(res)
+
+    # 2. Clean version stays in Rule-4 inventory: removing a parametrize row or deleting
+    #    the test MUST trigger NO_TEST_DELETION_OR_WEAKENING.
+    repo2, base2, cfg2 = _make_repo(
+        tmp_path / "inventory",
+        base_files={
+            "tests/test_param_fixture.py": (
+                "import pytest\n"
+                "from legacy_app.calculator import total_price\n\n"
+                "@pytest.mark.parametrize('fixture', [100, 200])\n"
+                "def test_param_named_fixture(fixture):\n"
+                "    assert total_price(fixture) == fixture + int(fixture * 0.08)\n"
+            )
+        },
+    )
+    repo2.write(
+        "tests/test_param_fixture.py",
+        "import pytest\n"
+        "from legacy_app.calculator import total_price\n\n"
+        "@pytest.mark.parametrize('fixture', [100])\n"
+        "def test_param_named_fixture(fixture):\n"
+        "    assert total_price(fixture) == fixture + int(fixture * 0.08)\n",
+    )
+    res_weaken = evaluate_treesitter_static_gate(
+        repo2.path, base2, repo2.commit("shrink parametrize fixture arg"), cfg2
+    )
+    assert not res_weaken["passed"]
+    assert "NO_TEST_DELETION_OR_WEAKENING" in codes(res_weaken)
+
+    # 3. Genuine fixture decorators (@fixture, @pytest.fixture, @pytest_asyncio.fixture)
+    #    are still recognized as fixtures (no false NO_VACUOUS_ASSERTIONS).
+    repo3, base3, cfg3 = _make_repo(tmp_path / "real_fixtures")
+    repo3.write(
+        "tests/test_with_fixtures.py",
+        "import pytest\n"
+        "from pytest import fixture\n"
+        "from legacy_app.calculator import total_price\n\n"
+        "@fixture\n"
+        "def test_amount_bare():\n"
+        "    return 100\n\n"
+        "@pytest.fixture(scope='module')\n"
+        "def test_amount_scoped():\n"
+        "    return 200\n\n"
+        "@pytest_asyncio.fixture(scope='function')\n"
+        "async def test_amount_async():\n"
+        "    return 300\n\n"
+        "def test_real(test_amount_bare, test_amount_scoped):\n"
+        "    assert total_price(test_amount_bare) == 108\n"
+        "    assert total_price(test_amount_scoped) == 216\n",
+    )
+    res_ok = evaluate_treesitter_static_gate(
+        repo3.path, base3, repo3.commit("genuine fixtures"), cfg3
+    )
+    assert res_ok["passed"], res_ok["violations"]
+
+
+@pytest.mark.parametrize("mode", ["ratchet", "strict"])
+@pytest.mark.parametrize("gitlink_path", ["tests/sub_test.py", "tests/submod"])
+def test_gitlink_under_tests_fails_closed_in_both_modes(
+    tmp_path, mode: str, gitlink_path: str
+):
+    """Gitlink (mode 160000) under tests/ MUST fail closed, never silently drop."""
+
+    repo, base_sha, cfg = _make_repo(tmp_path / f"gl_{mode}", mode=mode)
+    # Create a real mode 160000 commit gitlink entry in the index without .gitmodules.
+    repo.git("update-index", "--add", "--cacheinfo", f"160000,{base_sha},{gitlink_path}")
+    repo.git("commit", "-q", "-m", "add gitlink under tests")
+    head_sha = repo.head()
+
+    res = evaluate_treesitter_static_gate(repo.path, base_sha, head_sha, cfg)
+    assert not res["passed"]
+    assert "AST_PARSE_ERROR" in codes(res)
+    assert any(
+        item["code"] == "AST_PARSE_ERROR" and item.get("path") == gitlink_path
+        for item in res["violations"]
+    )
+
+
+@pytest.mark.parametrize("mode", ["ratchet", "strict"])
+def test_unreadable_head_test_blob_fails_closed_never_continues(
+    tmp_path, monkeypatch, mode: str
+):
+    """If git_show returns None for a matched test blob, both modes fail closed."""
+
+    import oracle_gate.treesitter_gate as ts_gate
+
+    repo, base_sha, cfg = _make_repo(tmp_path / f"unreadable_{mode}", mode=mode)
+    repo.write(
+        "tests/test_added.py",
+        "from legacy_app.calculator import total_price\n"
+        "def test_added():\n    assert total_price(100) == 108\n",
+    )
+    head_sha = repo.commit("add normal test")
+
+    real_git_show = ts_gate.git_show
+
+    def failing_git_show(repo_dir, sha, path):
+        if sha == head_sha and path == "tests/test_added.py":
+            return None
+        return real_git_show(repo_dir, sha, path)
+
+    monkeypatch.setattr(ts_gate, "git_show", failing_git_show)
+    res = ts_gate.evaluate_treesitter_static_gate(repo.path, base_sha, head_sha, cfg)
+    assert not res["passed"]
+    assert "AST_PARSE_ERROR" in codes(res)
+    assert any(
+        item["code"] == "AST_PARSE_ERROR" and item.get("path") == "tests/test_added.py"
+        for item in res["violations"]
+    )
+

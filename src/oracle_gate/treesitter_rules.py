@@ -1300,10 +1300,20 @@ def _py_is_fixture_decorated(decorated_or_func: tree_sitter.Node, src: bytes) ->
     if decorated_or_func.type != "decorated_definition":
         return False
     for child in decorated_or_func.named_children:
-        if child.type == "decorator":
-            txt = _collapsed_text(child, src)
-            if re.search(r"\bfixture\b", txt):
-                return True
+        if child.type != "decorator":
+            continue
+        expr = next(
+            (node for node in child.named_children if node.type != "comment"),
+            None,
+        )
+        if expr is None:
+            continue
+        callee_node = (
+            expr.child_by_field_name("function") if expr.type == "call" else expr
+        )
+        callee = _py_dotted_expr(callee_node, src)
+        if callee == "fixture" or callee.endswith(".fixture"):
+            return True
     return False
 
 
