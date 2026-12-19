@@ -175,6 +175,17 @@ def valid_state() -> dict:
     }
 
 
+def valid_engine_lock() -> dict:
+    return {
+        "schema_version": 1,
+        "engine_repo": "owner/oracle-gate",
+        "status": "promoted",
+        "pinned_sha": SHA,
+        "pinned_image_digest": f"sha256:{SHA256}",
+        "promoted_by": "owner",
+    }
+
+
 VALID_FIXTURES = {
     "oracle.config.schema.json": base_config(),
     "contract.schema.json": build_contract(),
@@ -185,11 +196,12 @@ VALID_FIXTURES = {
     "case-file.schema.json": valid_case_file(),
     "twin-registry.schema.json": valid_twin(),
     "db-view-assertion.schema.json": valid_db_view(),
+    "engine-lock.schema.json": valid_engine_lock(),
 }
 
 
-def test_all_nine_schemas_present_with_offline_ids():
-    assert len(SCHEMAS) == 9
+def test_all_schemas_present_with_offline_ids():
+    assert len(SCHEMAS) == len(VALID_FIXTURES)
     assert set(SCHEMAS) == set(VALID_FIXTURES)
     for filename, schema in SCHEMAS.items():
         assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"

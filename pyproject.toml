@@ -13,6 +13,10 @@ dependencies = [
     "jsonschema>=4.19",
     "click>=8.1",
     "pathspec>=0.12",
+    "tree-sitter>=0.25.0",
+    "tree-sitter-python>=0.23.0",
+    "tree-sitter-typescript>=0.23.0",
+    "tree-sitter-javascript>=0.23.0",
 ]
 
 [project.optional-dependencies]
@@ -28,7 +32,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-oracle_gate = ["schemas/*.json"]
+oracle_gate = ["schemas/*.json", "queries/*.scm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

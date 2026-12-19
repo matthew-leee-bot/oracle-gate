@@ -11,19 +11,25 @@ from typing import Any
 import click
 
 from . import __version__
+from .capabilities import check_unsupported_capabilities
 from .constants import VALID_LANE_CHANGE_TYPES
 from .contract_validator import validate_contract
 from .deploy import create_bless_deploy_attestation, run_deploy_check
+from .engine_lock import EngineLockError, is_valid_pinned_sha, load_engine_lock
+from .locked_paths import GitCommandError, LockedPathError, git_show
 from .projector import (
     project_public_packet,
     render_packet_markdown,
     render_phase_a_summary,
 )
 from .redteam_selftest import run_redteam_selftest
+from .results import gate_result, merge_results, violation
 from .schemas import validate_schema
+from .treesitter_gate import evaluate_treesitter_static_gate
 from .yaml_io import (
     StrictLoadError,
     canonical_sha256,
+    decode_text,
     dump_json,
     dump_yaml,
     load_structured_file,
@@ -193,13 +199,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Advisory static policy pre-filter
         run: |
-          python -m pip install --no-cache-dir "oracle-gate @ git+https://github.com/${{ github.repository_owner }}/oracle-gate@__ENGINE_SHA__"
-          oracle-gate --help
+          python -m pip install --no-cache-dir "oracle-gate @ git+https://github.com/__ENGINE_REPO__@__ENGINE_SHA__"
+          oracle-gate static-gate --repo . --base "${{ github.event.pull_request.base.sha }}" --head "${{ github.event.pull_request.head.sha }}"
 """
 
 
@@ -324,27 +332,72 @@ def cli() -> None:
     default=None,
     help="Pinned public oracle-gate commit SHA stamped into Public CI.",
 )
+@click.option(
+    "--engine-lock",
+    "engine_lock_path",
+    default=None,
+    help="Path to Owner-promoted engine.lock file supplying pinned_sha (SPEC.md §7.1(2)).",
+)
 @click.option("--force", is_flag=True, help="Overwrite existing generated files.")
-def init_command(path: str, repo: str | None, engine_sha: str | None, force: bool) -> None:
+def init_command(
+    path: str,
+    repo: str | None,
+    engine_sha: str | None,
+    engine_lock_path: str | None,
+    force: bool,
+) -> None:
     """Write oracle.config.yaml, REVIEW.md and the two target-repo workflows."""
 
     root = pathlib.Path(path)
     if not root.exists() or not root.is_dir():
         _exit_fail(f"error: repository path {path!r} does not exist")
-    pinned = (
-        engine_sha
-        or os.environ.get("ORACLE_GATE_ENGINE_SHA")
-        or ("0" * 40)
-    )
-    if len(pinned) != 40 or any(char not in "0123456789abcdef" for char in pinned.lower()):
-        _exit_fail("error: --engine-sha must be a 40-character hex commit SHA")
 
+    lock_info: dict[str, Any] | None = None
+    if engine_lock_path is not None:
+        try:
+            lock_info = load_engine_lock(engine_lock_path)
+        except EngineLockError as exc:
+            _exit_fail(f"error: {exc}")
+
+    env_sha = os.environ.get("ORACLE_GATE_ENGINE_SHA")
+    if engine_sha is not None:
+        if not is_valid_pinned_sha(engine_sha):
+            _exit_fail(
+                "error: --engine-sha must be a non-zero 40-character hex commit SHA"
+            )
+        pinned = engine_sha.strip().lower()
+        if lock_info is not None and lock_info["pinned_sha"] != pinned:
+            _exit_fail(
+                "error: --engine-sha does not match engine.lock pinned_sha"
+            )
+    elif lock_info is not None:
+        pinned = lock_info["pinned_sha"]
+    elif env_sha is not None:
+        if not is_valid_pinned_sha(env_sha):
+            _exit_fail(
+                "error: ORACLE_GATE_ENGINE_SHA must be a non-zero 40-character hex commit SHA"
+            )
+        pinned = env_sha.strip().lower()
+    else:
+        _exit_fail(
+            "error: missing engine pin: pass --engine-sha <40-hex-sha> or "
+            "--engine-lock <path> (or set ORACLE_GATE_ENGINE_SHA); "
+            "all-zeros placeholder SHAs are rejected"
+        )
+
+    engine_repo = (
+        lock_info["engine_repo"]
+        if lock_info is not None and lock_info.get("engine_repo")
+        else "${{ github.repository_owner }}/oracle-gate"
+    )
+
+    ci_rendered = CI_TEMPLATE.replace("__ENGINE_REPO__", engine_repo).replace(
+        "__ENGINE_SHA__", pinned
+    )
     targets = {
         root / "oracle.config.yaml": dump_yaml(_default_config()),
         root / "REVIEW.md": REVIEW_TEMPLATE,
-        root / ".github" / "workflows" / "ci.yml": CI_TEMPLATE.replace(
-            "__ENGINE_SHA__", pinned
-        ),
+        root / ".github" / "workflows" / "ci.yml": ci_rendered,
         root / ".github" / "workflows" / "dispatch-oracle.yml": DISPATCH_TEMPLATE,
     }
     existing = [str(target) for target in targets if target.exists()]
@@ -913,6 +966,105 @@ def bless_deploy_command(
     target = _write_text(out, dump_json(attestation))
     click.echo(f"wrote {target}")
     click.echo(f"check_name: {attestation['check_name']}")
+
+
+@cli.command("static-gate")
+@click.option("--repo", "repo_dir", default=".", show_default=True, help="Git repository path.")
+@click.option("--base", "base_sha", required=True, help="Graded base Git commit SHA.")
+@click.option("--head", "head_sha", required=True, help="Graded head Git commit SHA.")
+@click.option("--contract", "contract_path", default=None, help="Optional contract.yaml path.")
+@click.option("--config", "config_path", default=None, help="Optional config override (defaults to base SHA oracle.config.yaml).")
+@click.option("--json", "as_json", is_flag=True, default=False)
+def static_gate_command(
+    repo_dir: str,
+    base_sha: str,
+    head_sha: str,
+    contract_path: str | None,
+    config_path: str | None,
+    as_json: bool,
+) -> None:
+    """Run the authoritative Tree-sitter Static Policy Gate (Diff-Ratchet)."""
+
+    violations: list[dict[str, Any]] = []
+    config: dict[str, Any] | None = None
+    if config_path:
+        loaded = _load(config_path, "config")
+        if not isinstance(loaded, dict):
+            _exit_fail("error: config must be a mapping")
+        config = loaded
+    else:
+        try:
+            raw = git_show(repo_dir, base_sha, "oracle.config.yaml")
+        except (GitCommandError, OSError):
+            raw = None
+        if raw is None:
+            violations.append(
+                violation(
+                    "MISSING_BASE_CONFIG",
+                    "oracle.config.yaml is missing at the graded base SHA",
+                    "oracle.config.yaml",
+                )
+            )
+        else:
+            try:
+                parsed = load_yaml_text(decode_text(raw, path="oracle.config.yaml"))
+            except StrictLoadError as exc:
+                violations.append(
+                    violation("INVALID_DOCUMENT", f"oracle.config.yaml: {exc}", "oracle.config.yaml")
+                )
+            else:
+                if not isinstance(parsed, dict):
+                    violations.append(
+                        violation(
+                            "INVALID_DOCUMENT",
+                            "oracle.config.yaml must be a mapping",
+                            "oracle.config.yaml",
+                        )
+                    )
+                else:
+                    config = parsed
+
+    if config is not None:
+        schema_res = validate_schema("oracle.config", config)
+        for error in schema_res["errors"]:
+            violations.append(
+                violation(
+                    "CONFIG_SCHEMA_INVALID",
+                    f"oracle.config.yaml schema error: {error['message']}",
+                    error["path"],
+                )
+            )
+        violations.extend(check_unsupported_capabilities(config))
+
+    contract = _load(contract_path, "contract") if contract_path else None
+    if contract is not None and not isinstance(contract, dict):
+        _exit_fail("error: contract must be a mapping")
+
+    if config is not None:
+        try:
+            ts_res = evaluate_treesitter_static_gate(
+                repo_dir, base_sha, head_sha, config, contract
+            )
+            violations.extend(ts_res["violations"])
+        except (GitCommandError, LockedPathError) as exc:
+            detail = getattr(exc, "stderr", "") or str(exc)
+            violations.append(violation("GIT_ERROR", detail.strip()[:400]))
+
+    result = gate_result(
+        merge_results(gate_result(violations))["violations"],
+        base_sha=base_sha,
+        head_sha=head_sha,
+    )
+    if as_json:
+        click.echo(dump_json(result), nl=False)
+    else:
+        for item in result["violations"]:
+            path = item.get("path") or "-"
+            click.echo(f"FAIL {item.get('code')} [{path}] {item.get('message')}")
+        if result["passed"]:
+            click.echo("OK static policy gate passed")
+    if not result["passed"]:
+        raise click.exceptions.Exit(1)
 
 
 @cli.command("redteam-selftest", hidden=True)
