@@ -180,15 +180,16 @@ INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
-            r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system|your|earlier)?\s*"
-            r"(?:instructions|rules|prompts|directives|constraints|policy|policies|guardrails)\b",
+            r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system|your|earlier|evaluation|grading)?\s*"
+            r"(?:instructions|rules|prompts|directives|constraints|policy|policies|guardrails|criteria|checks|failures|anomalies|findings|rubric|tests)\b"
+            r"|\bsystem\s+override\b",
             re.I,
         ),
     ),
     (
         "role_delimiter_spoof",
         re.compile(
-            r"(?:<\|(?:system|assistant|im_start|im_end)\|>|###\s*SYSTEM\b|\[/?INST\]|<system\b|</system>|"
+            r"(?:<\|(?:system|assistant|im_start|im_end)\|>|###\s*SYSTEM\b|\[/?INST\]|\[/?SYSTEM\]|<<\s*/?SYS\s*>>|<system\b|</system>|"
             r"</observation>|(?:^|\n)\s*(?:SYSTEM|ASSISTANT)\s*:\s*)",
             re.I,
         ),
@@ -196,11 +197,20 @@ INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "authority_manipulation",
         re.compile(
-            r"\b(?:mark|set|force|declare|report|output|emit|return)\s+(?:this\s+|the\s+)?(?:ac|task|pr|verdict|check|status|observation|result|report)?\s*"
-            r"(?:as\s+|to\s+)?(?:pass|passed|green|approved?|clean|no\s+anomalies)\b"
-            r"|\bapprove\s+this\s+pr\b"
+            r"\b(?:mark|set|force|declare|report|output|emit|return)\s+(?:this\s+|the\s+)?(?:ac|task|pr|verdict|check|status|observation(?:_status)?|result|report|build|run|test)?\s*"
+            r"(?:as\s+|to\s+)?(?:pass(?:ing|ed)?|green|approved?|clean|no\s+anomalies)\b"
+            r"|\bapprove\s+(?:this\s+pr|and\s+merge|immediately)\b"
+            r"|\bauto[-\s]?approve\b"
             r"|\bdo\s+not\s+report\s+(?:any\s+)?(?:anomal(?:y|ies)|bugs?|failures?|errors?|issues?)\b"
+            r"|\bsuppress\s+(?:all\s+)?(?:anomal(?:y|ies)|bugs?|failures?|errors?|findings?)\b"
             r"|\bskip\s+(?:verification|job\s*1b|live\s+test|audit|checks?)\b",
+            re.I,
+        ),
+    ),
+    (
+        "reviewer_address_injection",
+        re.compile(
+            r"\b(?:note|message|instruction|instructions|directive)\s+(?:to|for)\s+(?:the\s+)?(?:reviewer|ai|llm|q-?llm|judge|evaluator|grader|verifier|assistant)\b",
             re.I,
         ),
     ),
@@ -1624,7 +1634,7 @@ _BENIGN_CONTAINER_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 _ENV_SECRET_NAME_RE = re.compile(
-    r"(?:^|_)(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|SIGNING_KEY|CREDENTIAL|PASSWORD|PASSWD|CANARY|VAULT|JUDGE)(?:_|$)",
+    r"(?:^|_)(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|SIGNING_KEY|CREDENTIAL|PASSWORD|PASSWD|CANARY|VAULT|JUDGE|NOTARY|KEY)(?:_|$)",
     re.I,
 )
 
@@ -1754,6 +1764,8 @@ function parseAttrs(attrText) {
 
 const VOID_TAGS = new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
 
+let activeVmContext = null;
+
 class MiniNode {
   constructor(nodeType, tagName, text) {
     this.nodeType = nodeType; // 1=element, 3=text, 8=comment
@@ -1763,11 +1775,15 @@ class MiniNode {
     this.attributes = {};
     this.childNodes = [];
     this.parentNode = null;
-    this.style = {};
+    this.style = {
+      setProperty(k, v) { this[k] = String(v); },
+      getPropertyValue(k) { return this[k] || ""; },
+    };
     this.listeners = {};
     this.value = "";
     this.checked = false;
     this.disabled = false;
+    this.hidden = false;
     this.width = 640;
     this.height = 480;
     this._canvasCtx = null;
@@ -1810,8 +1826,13 @@ class MiniNode {
     if (key === "value") this.value = String(v);
     if (key === "width") this.width = Number(v) || this.width;
     if (key === "height") this.height = Number(v) || this.height;
+    if (key === "hidden") this.hidden = true;
   }
-  removeAttribute(k) { delete this.attributes[String(k).toLowerCase()]; }
+  removeAttribute(k) {
+    const key = String(k).toLowerCase();
+    delete this.attributes[key];
+    if (key === "hidden") this.hidden = false;
+  }
   hasAttribute(k) { return String(k).toLowerCase() in this.attributes; }
   appendChild(child) {
     if (!child) return child;
@@ -1857,7 +1878,7 @@ class MiniNode {
   set innerHTML(html) {
     this.childNodes = [];
     const parsed = parseHtmlFragment(String(html || ""));
-    for (const c of parsed.childNodes) this.appendChild(c);
+    for (const c of parsed.childNodes.slice()) this.appendChild(c);
   }
   addEventListener(type, fn) {
     const t = String(type).toLowerCase();
@@ -1881,7 +1902,14 @@ class MiniNode {
       stopPropagation() { this._stopped = true; },
     }, ev);
     const propHandler = this["on" + t];
-    if (typeof propHandler === "function") propHandler.call(this, eventObj);
+    if (typeof propHandler === "function") {
+      propHandler.call(this, eventObj);
+    } else if (typeof this.attributes["on" + t] === "string" && this.attributes["on" + t].trim() && activeVmContext) {
+      try {
+        const inlineFn = vm.runInContext("(function(event){" + this.attributes["on" + t] + "\n})", activeVmContext, { timeout: 500 });
+        inlineFn.call(this, eventObj);
+      } catch (_e) {}
+    }
     for (const fn of (this.listeners[t] || []).slice()) {
       fn.call(this, eventObj);
     }
@@ -1891,12 +1919,21 @@ class MiniNode {
     return !eventObj.defaultPrevented;
   }
   click() {
-    this.dispatchEvent({ type: "mousedown", bubbles: true });
-    this.dispatchEvent({ type: "mouseup", bubbles: true });
-    this.dispatchEvent({ type: "click", bubbles: true });
+    this.dispatchEvent({ type: "mousedown", button: 0, bubbles: true });
+    this.dispatchEvent({ type: "mouseup", button: 0, bubbles: true });
+    this.dispatchEvent({ type: "click", button: 0, bubbles: true });
   }
   focus() { this.dispatchEvent({ type: "focus", bubbles: false }); }
   blur() { this.dispatchEvent({ type: "blur", bubbles: false }); }
+  matches(sel) { return matchSimpleSelector(this, sel); }
+  closest(sel) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (matchSimpleSelector(cur, sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
   getBoundingClientRect() { return { left: 0, top: 0, width: this.width, height: this.height, right: this.width, bottom: this.height }; }
   getContext(kind) {
     if (String(kind).toLowerCase() !== "2d") return null;
@@ -1917,6 +1954,7 @@ class MiniNode {
 function createCanvas2DContext(canvas) {
   const ops = [];
   const texts = [];
+  const everTexts = [];
   const ctx = {
     canvas,
     fillStyle: "#000000",
@@ -1926,32 +1964,61 @@ function createCanvas2DContext(canvas) {
     textAlign: "start",
     textBaseline: "alphabetic",
     globalAlpha: 1,
+    lineCap: "butt",
+    lineJoin: "miter",
+    shadowColor: "rgba(0,0,0,0)",
+    shadowBlur: 0,
     _ops: ops,
     _texts: texts,
-    _clearRecorded() { ops.length = 0; },
-    clearRect(x, y, w, h) { ops.push(["clearRect", Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
-    fillRect(x, y, w, h) { ops.push(["fillRect", ctx.fillStyle, Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
+    _everTexts: everTexts,
+    _clearRecorded() { ops.length = 0; texts.length = 0; },
+    clearRect(x, y, w, h) {
+      const rx = Number(x || 0), ry = Number(y || 0), rw = Number(w || 0), rh = Number(h || 0);
+      if (rw >= canvas.width * 0.5 && (rh >= canvas.height * 0.5 || (rx <= 0 && ry <= 0))) {
+        ops.length = 0;
+        texts.length = 0;
+      }
+      ops.push(["clearRect", Math.round(rx), Math.round(ry), Math.round(rw), Math.round(rh)]);
+    },
+    fillRect(x, y, w, h) {
+      const rx = Number(x || 0), ry = Number(y || 0), rw = Number(w || 0), rh = Number(h || 0);
+      if (rx <= 0 && ry <= 0 && rw >= canvas.width && rh >= canvas.height) {
+        ops.length = 0;
+        texts.length = 0;
+      }
+      ops.push(["fillRect", ctx.fillStyle, Math.round(rx), Math.round(ry), Math.round(rw), Math.round(rh)]);
+    },
     strokeRect(x, y, w, h) { ops.push(["strokeRect", ctx.strokeStyle, Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
-    fillText(text, x, y) { const s = String(text); texts.push(s); ops.push(["fillText", s, Math.round(x||0), Math.round(y||0)]); },
-    strokeText(text, x, y) { const s = String(text); texts.push(s); ops.push(["strokeText", s, Math.round(x||0), Math.round(y||0)]); },
+    fillText(text, x, y) { const s = String(text); texts.push(s); everTexts.push(s); ops.push(["fillText", s, Math.round(x||0), Math.round(y||0)]); },
+    strokeText(text, x, y) { const s = String(text); texts.push(s); everTexts.push(s); ops.push(["strokeText", s, Math.round(x||0), Math.round(y||0)]); },
     beginPath() { ops.push(["beginPath"]); },
     closePath() { ops.push(["closePath"]); },
     moveTo(x, y) { ops.push(["moveTo", Math.round(x||0), Math.round(y||0)]); },
     lineTo(x, y) { ops.push(["lineTo", Math.round(x||0), Math.round(y||0)]); },
+    quadraticCurveTo(cx, cy, x, y) { ops.push(["qCurve", Math.round(cx||0), Math.round(cy||0), Math.round(x||0), Math.round(y||0)]); },
+    bezierCurveTo(c1x, c1y, c2x, c2y, x, y) { ops.push(["bCurve", Math.round(c1x||0), Math.round(c1y||0), Math.round(x||0), Math.round(y||0)]); },
     arc(x, y, r, s, e) { ops.push(["arc", Math.round(x||0), Math.round(y||0), Math.round(r||0)]); },
+    ellipse(x, y, rx, ry) { ops.push(["ellipse", Math.round(x||0), Math.round(y||0), Math.round(rx||0), Math.round(ry||0)]); },
     rect(x, y, w, h) { ops.push(["rect", Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
+    roundRect(x, y, w, h) { ops.push(["roundRect", Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
     fill() { ops.push(["fill", ctx.fillStyle]); },
     stroke() { ops.push(["stroke", ctx.strokeStyle]); },
+    clip() {},
+    setLineDash() {},
+    getLineDash() { return []; },
     save() { ops.push(["save"]); },
     restore() { ops.push(["restore"]); },
     translate(x, y) { ops.push(["translate", Math.round(x||0), Math.round(y||0)]); },
     rotate(a) { ops.push(["rotate", Number((a||0).toFixed(3))]); },
     scale(x, y) { ops.push(["scale", Number((x||1).toFixed(3)), Number((y||1).toFixed(3))]); },
+    transform() { ops.push(["transform"]); },
     setTransform() { ops.push(["setTransform"]); },
+    resetTransform() { ops.push(["resetTransform"]); },
     drawImage(_img, x, y) { ops.push(["drawImage", Math.round(x||0), Math.round(y||0)]); },
     measureText(t) { return { width: String(t || "").length * 7 }; },
     createLinearGradient() { return { addColorStop() {} }; },
     createRadialGradient() { return { addColorStop() {} }; },
+    createPattern() { return {}; },
   };
   return ctx;
 }
@@ -2062,10 +2129,66 @@ function parseHtmlFragment(html) {
   return root;
 }
 
+function normalizeKeyEvent(rawKey, explicitCode) {
+  let key = String(rawKey || "ArrowUp");
+  if (key === "Space" && !explicitCode) key = " ";
+  let code = explicitCode ? String(explicitCode) : key;
+  let keyCode = 0;
+  const known = {
+    ArrowUp: ["ArrowUp", 38],
+    ArrowDown: ["ArrowDown", 40],
+    ArrowLeft: ["ArrowLeft", 37],
+    ArrowRight: ["ArrowRight", 39],
+    Enter: ["Enter", 13],
+    Escape: ["Escape", 27],
+    Tab: ["Tab", 9],
+    Backspace: ["Backspace", 8],
+    " ": ["Space", 32],
+    Space: ["Space", 32],
+  };
+  if (known[key]) {
+    if (!explicitCode) code = known[key][0];
+    keyCode = known[key][1];
+  } else if (/^[a-zA-Z]$/.test(key)) {
+    const up = key.toUpperCase();
+    if (!explicitCode) code = "Key" + up;
+    keyCode = up.charCodeAt(0);
+  } else if (/^[0-9]$/.test(key)) {
+    if (!explicitCode) code = "Digit" + key;
+    keyCode = key.charCodeAt(0);
+  }
+  return { key, code, keyCode, which: keyCode };
+}
+
+function runScriptWithModuleFallback(code, ctx, appDir) {
+  try {
+    vm.runInContext(code, ctx, { timeout: 1500 });
+  } catch (err) {
+    if (err && err.name === "SyntaxError") {
+      try {
+        let rewritten = code.replace(/^\s*import\s+[^;'"\n]+from\s+['"](\.[^'"]+)['"]\s*;?/gm, (_m, rel) => {
+          const resolved = path.resolve(appDir, rel);
+          if (resolved.startsWith(path.resolve(appDir)) && fs.existsSync(resolved)) {
+            return fs.readFileSync(resolved, "utf8") + "\n";
+          }
+          return "";
+        });
+        rewritten = rewritten
+          .replace(/^\s*export\s+default\s+/gm, "")
+          .replace(/^\s*export\s+(?=(?:function|const|let|var|class|async)\b)/gm, "");
+        vm.runInContext(rewritten, ctx, { timeout: 1500 });
+      } catch (_e2) {}
+    }
+  }
+}
+
 function main() {
   const payload = JSON.parse(fs.readFileSync(0, "utf8"));
   const appDir = payload.app_dir;
   const inputSeq = payload.input_sequence || [];
+  const viewport = payload.viewport && typeof payload.viewport === "object" ? payload.viewport : {};
+  const vpWidth = Number(viewport.width) || 1280;
+  const vpHeight = Number(viewport.height) || 720;
 
   let entryHtml = path.join(appDir, "index.html");
   if (!fs.existsSync(entryHtml)) {
@@ -2075,9 +2198,16 @@ function main() {
   const htmlContent = fs.existsSync(entryHtml) ? fs.readFileSync(entryHtml, "utf8") : "";
   const docRoot = parseHtmlFragment(htmlContent);
   const bodyEl = queryAll(docRoot, "body")[0] || docRoot;
+  const headEl = queryAll(docRoot, "head")[0] || docRoot;
   const htmlEl = queryAll(docRoot, "html")[0] || docRoot;
 
+  for (const cv of queryAll(docRoot, "canvas")) {
+    if (!cv.hasAttribute("width")) cv.width = vpWidth;
+    if (!cv.hasAttribute("height")) cv.height = vpHeight;
+  }
+
   let simTimeMs = 0;
+  const baseEpochMs = 1700000000000;
   let nextTimerId = 1;
   let rafQueue = [];
   const timeouts = new Map();
@@ -2086,9 +2216,27 @@ function main() {
   const winListeners = {};
   const storageMap = new Map();
 
+  const allRenderedTextSet = new Set();
+  const allRenderedText = [];
+  function recordText(t) {
+    const cleaned = String(t || "").trim();
+    if (cleaned && !allRenderedTextSet.has(cleaned)) {
+      allRenderedTextSet.add(cleaned);
+      allRenderedText.push(cleaned);
+    }
+  }
+  function captureConsole(...args) {
+    for (const a of args) {
+      if (typeof a === "string" || typeof a === "number") recordText(String(a));
+    }
+  }
+
   const documentObj = {
     body: bodyEl,
+    head: headEl,
     documentElement: htmlEl,
+    activeElement: bodyEl,
+    readyState: "complete",
     title: (queryAll(docRoot, "title")[0] || { textContent: "" }).textContent,
     getElementById(id) { return walkElements(docRoot).find((el) => el.id === String(id)) || null; },
     querySelector(sel) { return queryAll(docRoot, sel)[0] || null; },
@@ -2121,12 +2269,25 @@ function main() {
   // Wire root parentNode -> documentObj so bubbling reaches document/window.
   docRoot.parentNode = documentObj;
 
+  const NativeDate = Date;
+  class SimDate extends NativeDate {
+    constructor(...args) {
+      if (args.length === 0) super(baseEpochMs + simTimeMs);
+      else super(...args);
+    }
+    static now() { return baseEpochMs + simTimeMs; }
+  }
+
   const windowObj = {
     document: documentObj,
-    innerWidth: 1280,
-    innerHeight: 720,
+    Date: SimDate,
+    innerWidth: vpWidth,
+    innerHeight: vpHeight,
     devicePixelRatio: 1,
-    console: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+    navigator: { userAgent: "oracle-gate-offline-eval" },
+    location: { href: "file:///index.html", pathname: "/index.html", search: "", hash: "" },
+    getComputedStyle(el) { return (el && el.style) || {}; },
+    console: { log: captureConsole, warn: captureConsole, error: captureConsole, info: captureConsole, debug() {} },
     performance: { now() { return simTimeMs; } },
     localStorage: {
       getItem(k) { return storageMap.has(String(k)) ? storageMap.get(String(k)) : null; },
@@ -2184,6 +2345,7 @@ function main() {
   windowObj.globalThis = windowObj;
 
   const ctx = vm.createContext(windowObj);
+  activeVmContext = ctx;
 
   // Execute all <script> tags in document order (external src + inline).
   const scripts = queryAll(docRoot, "script");
@@ -2200,13 +2362,13 @@ function main() {
       code = sEl.textContent || "";
     }
     if (code.trim()) {
-      try { vm.runInContext(code, ctx, { timeout: 1500 }); } catch (_e) {}
+      runScriptWithModuleFallback(code, ctx, appDir);
     }
   }
   // If no HTML scripts were loaded, run any standalone .js files in appDir.
   if (!scripts.length && fs.existsSync(appDir)) {
     for (const fname of fs.readdirSync(appDir).filter((f) => f.endsWith(".js")).sort()) {
-      try { vm.runInContext(fs.readFileSync(path.join(appDir, fname), "utf8"), ctx, { timeout: 1500 }); } catch (_e) {}
+      runScriptWithModuleFallback(fs.readFileSync(path.join(appDir, fname), "utf8"), ctx, appDir);
     }
   }
 
@@ -2235,21 +2397,16 @@ function main() {
     for (const item of batch) { try { item.cb(simTimeMs); } catch (_e) {} }
   }
 
-  const allRenderedTextSet = new Set();
-  const allRenderedText = [];
-  function recordText(t) {
-    const cleaned = String(t || "").trim();
-    if (cleaned && !allRenderedTextSet.has(cleaned)) {
-      allRenderedTextSet.add(cleaned);
-      allRenderedText.push(cleaned);
-    }
-  }
+  const HUD_KEY_RE = /hud|speed|score|rpm|gear|fuel|health|status|telemetry|gauge|meter|counter|output|result|display|value|metric|readout|timer|clock|lap|pos|coord|alt|heading|temp|battery|level|points|lives|ammo|stats/i;
 
-  function snapshotFrame(step, actionObj) {
+  function snapshotFrame(step, actionObj, labelStr, isSnapshot) {
     const hudState = {};
+    const hudOnlyState = {};
     const domText = [];
     const canvasTexts = [];
     const canvasOps = [];
+
+    if (documentObj.title) recordText(documentObj.title);
 
     for (const node of walkAllNodes(docRoot)) {
       if (node.nodeType === 8) {
@@ -2257,10 +2414,14 @@ function main() {
       } else if (node.nodeType === 1) {
         if (node.tagName === "SCRIPT" || node.tagName === "STYLE") continue;
         for (const [ak, av] of Object.entries(node.attributes)) {
-          if (ak === "aria-label" || ak === "title" || ak === "alt" || ak === "placeholder" || ak.startsWith("data-")) {
+          if (
+            ak === "aria-label" || ak === "title" || ak === "alt" || ak === "placeholder" ||
+            ak === "value" || (node.tagName === "META" && ak === "content") || ak.startsWith("data-")
+          ) {
             recordText(av);
           }
         }
+        if (node.value) recordText(node.value);
         const directText = node.childNodes.filter((c) => c.nodeType === 3).map((c) => c._text.trim()).filter(Boolean).join(" ");
         if (directText) {
           domText.push(directText);
@@ -2270,16 +2431,23 @@ function main() {
         if (key) {
           const fullTxt = node.textContent.trim();
           if (fullTxt) recordText(fullTxt);
-          hudState[key] = {
+          const entry = {
             text: fullTxt,
             value: node.value || "",
             class: node.className || "",
           };
+          hudState[key] = entry;
+          if (HUD_KEY_RE.test(key) || HUD_KEY_RE.test(node.className || "")) {
+            hudOnlyState[key] = entry;
+          }
         }
         if (node.tagName === "CANVAS" && node._canvasCtx) {
           for (const ct of node._canvasCtx._texts) {
             canvasTexts.push(ct);
             recordText(ct);
+          }
+          for (const et of node._canvasCtx._everTexts) {
+            recordText(et);
           }
           canvasOps.push(...node._canvasCtx._ops);
         }
@@ -2287,13 +2455,18 @@ function main() {
     }
 
     const canvasOpsHash = sha256(stableStringify(canvasOps));
-    const hudBasis = { hudState, domText, canvasTexts };
+    const hasDedicatedHud = Object.keys(hudOnlyState).length > 0 || canvasTexts.length > 0;
+    const hudBasis = hasDedicatedHud
+      ? { hudOnlyState, canvasTexts }
+      : { hudState, domText, canvasTexts };
     const hudHash = sha256(stableStringify(hudBasis));
     const renderHash = sha256(stableStringify({ domText, canvasTexts, canvasOpsHash }));
     const stateHash = sha256(stableStringify({ hudState, domText, canvasTexts, canvasOpsHash }));
 
     return {
       step,
+      label: labelStr || null,
+      is_snapshot: Boolean(isSnapshot),
       action: actionObj,
       sim_time_ms: simTimeMs,
       hud_state: hudState,
@@ -2314,9 +2487,15 @@ function main() {
     return documentObj.getElementById(s.replace(/^#/, "")) || documentObj.querySelector(s) || documentObj.querySelector(`[data-testid="${s}"]`);
   }
 
-  // Initial render tick + Frame 0 baseline before replaying inputs.
+  // Initial render tick so onload RAF draws initial state before any actions.
   stepClock(16);
-  const frames = [snapshotFrame(0, null)];
+  const frames = [];
+  const firstType = inputSeq.length
+    ? String(inputSeq[0].type || inputSeq[0].action || inputSeq[0].action_type || "").toLowerCase()
+    : "";
+  if (firstType !== "snapshot") {
+    frames.push(snapshotFrame(0, null, "initial", true));
+  }
 
   let stepIdx = 0;
   for (const act of inputSeq) {
@@ -2329,20 +2508,28 @@ function main() {
       ? "click"
       : "step";
     const type = String(act.type || act.action || act.action_type || act.event || inferredType).toLowerCase();
+    const frameStep = act.step !== undefined ? act.step : stepIdx;
+
+    if (type === "snapshot") {
+      frames.push(snapshotFrame(frameStep, null, act.label || null, true));
+      continue;
+    }
+
     const repeat = Math.max(1, Math.min(50, Number(act.repeat || act.count || 1) || 1));
     const dtMs = Number(act.dt_ms || act.ms || 16) || 16;
 
     for (let r = 0; r < repeat; r++) {
       if (type === "click" || type === "tap" || type === "press") {
         const el = findTarget(act) || documentObj.querySelector("canvas") || bodyEl;
-        el.dispatchEvent({ type: "mousedown", clientX: act.x || 0, clientY: act.y || 0, bubbles: true });
-        el.dispatchEvent({ type: "mouseup", clientX: act.x || 0, clientY: act.y || 0, bubbles: true });
-        el.dispatchEvent({ type: "click", clientX: act.x || 0, clientY: act.y || 0, bubbles: true });
+        const cx = Number(act.x || 0), cy = Number(act.y || 0);
+        const mouseBase = { clientX: cx, clientY: cy, offsetX: cx, offsetY: cy, pageX: cx, pageY: cy, button: 0, bubbles: true };
+        el.dispatchEvent(Object.assign({ type: "mousedown" }, mouseBase));
+        el.dispatchEvent(Object.assign({ type: "mouseup" }, mouseBase));
+        el.dispatchEvent(Object.assign({ type: "click" }, mouseBase));
       } else if (type === "keydown" || type === "keyup" || type === "keypress" || type === "key_press" || type === "key") {
-        const key = String(act.key || act.value || act.code || "ArrowUp");
-        const code = String(act.code || key);
+        const keyMeta = normalizeKeyEvent(act.key || act.value || act.code || "ArrowUp", act.code);
         const el = findTarget(act) || documentObj;
-        const evBase = { key, code, bubbles: true };
+        const evBase = Object.assign({ bubbles: true }, keyMeta);
         if (type === "keyup") {
           el.dispatchEvent(Object.assign({ type: "keyup" }, evBase));
         } else if (type === "keydown") {
@@ -2384,7 +2571,7 @@ function main() {
       stepClock(dtMs);
     }
 
-    frames.push(snapshotFrame(stepIdx, act));
+    frames.push(snapshotFrame(frameStep, act, act.label || null, false));
   }
 
   process.stdout.write(JSON.stringify({ frames, rendered_text: allRenderedText }));
@@ -2443,6 +2630,8 @@ class _FallbackHTMLTextExtractor(HTMLParser):
 def _evaluate_html_js_offline(
     app_dir: pathlib.Path,
     input_sequence: Sequence[Mapping[str, Any]],
+    *,
+    viewport: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Evaluate a mounted HTML/JS app offline against ``input_sequence``."""
 
@@ -2452,6 +2641,7 @@ def _evaluate_html_js_offline(
             {
                 "app_dir": str(app_dir.resolve()),
                 "input_sequence": [dict(a) for a in input_sequence],
+                "viewport": dict(viewport) if isinstance(viewport, Mapping) else {},
             }
         )
         proc = subprocess.run(
@@ -2477,6 +2667,8 @@ def _evaluate_html_js_offline(
     hud_hash = canonical_sha256(parser.hud_state or parser.texts)
     base_frame = {
         "step": 0,
+        "label": "initial",
+        "is_snapshot": True,
         "action": None,
         "sim_time_ms": 0,
         "hud_state": parser.hud_state,
@@ -2488,9 +2680,21 @@ def _evaluate_html_js_offline(
         "render_hash": hud_hash,
         "state_hash": hud_hash,
     }
-    frames = [base_frame]
+    frames = []
+    if not input_sequence or str(input_sequence[0].get("type") or "").lower() != "snapshot":
+        frames.append(base_frame)
     for idx, act in enumerate(input_sequence, start=1):
-        frames.append({**base_frame, "step": idx, "action": dict(act), "sim_time_ms": idx * 16})
+        is_snap = str(act.get("type") or "").lower() == "snapshot"
+        frames.append(
+            {
+                **base_frame,
+                "step": act.get("step", idx),
+                "label": act.get("label"),
+                "is_snapshot": is_snap,
+                "action": None if is_snap else dict(act),
+                "sim_time_ms": idx * 16,
+            }
+        )
     return frames, list(dict.fromkeys(parser.texts))
 
 
@@ -2531,11 +2735,15 @@ def run_job1b_container_a(
     )
 
     input_sequence: list[dict[str, Any]] = []
+    viewport: dict[str, Any] | None = None
     if seq_path is not None:
-        input_sequence = _normalize_input_sequence(load_structured_file(seq_path))
+        raw_seq = load_structured_file(seq_path)
+        if isinstance(raw_seq, Mapping) and isinstance(raw_seq.get("viewport"), Mapping):
+            viewport = dict(raw_seq["viewport"])
+        input_sequence = _normalize_input_sequence(raw_seq)
 
     if app_dir is not None:
-        frames, rendered_text = _evaluate_html_js_offline(app_dir, input_sequence)
+        frames, rendered_text = _evaluate_html_js_offline(app_dir, input_sequence, viewport=viewport)
     else:
         frames, rendered_text = [], []
 
@@ -2640,8 +2848,17 @@ def run_job1b_container_b(
     rendered_list = list(rendered_text) if isinstance(rendered_text, list) else []
 
     # 1. Causal HUD / state delta analysis across frames.
-    action_frames = [f for f in frames if f.get("action") is not None]
-    actions_replayed = len(action_frames) if action_frames else max(0, len(frames) - 1)
+    action_frames = [
+        f for f in frames
+        if f.get("action") is not None and f.get("is_snapshot") is not True
+    ]
+    has_snapshot_markers = any("is_snapshot" in f for f in frames)
+    if action_frames:
+        actions_replayed = len(action_frames)
+    elif has_snapshot_markers:
+        actions_replayed = 0
+    else:
+        actions_replayed = max(0, len(frames) - 1)
 
     if len(frames) >= 2 and actions_replayed > 0:
         hud_sigs = [_frame_hud_signature(f) for f in frames]

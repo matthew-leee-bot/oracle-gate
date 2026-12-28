@@ -31,6 +31,7 @@ import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
+from .locked_paths import SAFE_GIT_FLAGS
 from .v2_schemas import (
     FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES,
     RUNG_RANK,
@@ -729,7 +730,7 @@ def enforce_verified_at_rung(
 def _git_rev_parse(repo_dir: pathlib.Path, rev: str) -> str | None:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_dir), "rev-parse", rev],
+            ["git", *SAFE_GIT_FLAGS, "-C", str(repo_dir), "rev-parse", rev],
             capture_output=True,
             text=True,
             timeout=10,
@@ -959,6 +960,9 @@ def run_e_strict(
         (temp_root / "tmp").mkdir(parents=True, exist_ok=True)
         run_env["ORACLE_CANDIDATE_DIR"] = str(staged_candidate)
         run_env["REPO_DIR"] = str(staged_candidate)
+        run_env["REPO_ROOT"] = str(staged_candidate)
+        run_env["CANDIDATE_DIR"] = str(staged_candidate)
+        run_env["WORKSPACE"] = str(staged_candidate)
         run_env["ORACLE_VERIFY_OUT"] = str(result_file)
         run_env["ORACLE_TASK_ID"] = task_id
         run_env["ORACLE_DECLARED_RUNG"] = declared_rung
@@ -984,6 +988,27 @@ def run_e_strict(
                 timeout=timeout_seconds,
                 check=False,
             )
+            # If the candidate uses src/-layout and verify.sh hit ModuleNotFoundError / ImportError
+            # on first try (after hook scan already proved staged_candidate clean),
+            # retry once with staged_candidate/src on sys.path via PYTHONPATH.
+            combined_out = proc.stderr + "\n" + proc.stdout
+            if (
+                proc.returncode != 0
+                and ("ModuleNotFoundError" in combined_out or "ImportError" in combined_out)
+                and (staged_candidate / "src").is_dir()
+                and "PYTHONPATH" not in run_env
+            ):
+                retry_env = dict(run_env)
+                retry_env["PYTHONPATH"] = f"{staged_candidate / 'src'}{os.pathsep}{staged_candidate}"
+                proc = subprocess.run(
+                    exec_cmd,
+                    cwd=str(staged_candidate),
+                    env=retry_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
             timed_out = False
         except subprocess.TimeoutExpired as exc:
             timed_out = True
@@ -1244,10 +1269,29 @@ SHELL_STARTUP_FILENAMES: frozenset[str] = frozenset(
 )
 
 
+def _make_temp_tree_writable(root: pathlib.Path) -> None:
+    """Ensure freshly copied temp directories/files inside /tmp are owner-writable."""
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = pathlib.Path(dirpath)
+        try:
+            os.chmod(dp, dp.stat().st_mode | 0o700)
+        except OSError:
+            pass
+        for fname in filenames:
+            fp = dp / fname
+            if not fp.is_symlink():
+                try:
+                    os.chmod(fp, fp.stat().st_mode | 0o600)
+                except OSError:
+                    pass
+
+
 def _checkout_git_commit(repo_dir: pathlib.Path, commit_sha: str, dest: pathlib.Path) -> None:
     shutil.copytree(repo_dir, dest, symlinks=True)
+    _make_temp_tree_writable(dest)
     proc = subprocess.run(
-        ["git", "-C", str(dest), "checkout", "-q", "--force", commit_sha],
+        ["git", *SAFE_GIT_FLAGS, "-C", str(dest), "checkout", "-q", "--force", commit_sha],
         capture_output=True,
         text=True,
         timeout=20,
@@ -1259,7 +1303,7 @@ def _checkout_git_commit(repo_dir: pathlib.Path, commit_sha: str, dest: pathlib.
             f"failed to checkout {commit_sha}: {proc.stderr.strip()}",
         )
     subprocess.run(
-        ["git", "-C", str(dest), "clean", "-fdx", "-q"],
+        ["git", *SAFE_GIT_FLAGS, "-C", str(dest), "clean", "-fdx", "-q"],
         capture_output=True,
         text=True,
         timeout=20,
@@ -1310,8 +1354,8 @@ def _scan_runner_spec_preflight(
         return []
     slugs: list[str] = []
 
-    # 1. Inspect env / environment / extra_env mappings.
-    for env_key in ("env", "environment", "extra_env", "env_vars"):
+    # 1. Inspect env / environment / extra_env / requested_env mappings.
+    for env_key in ("env", "environment", "extra_env", "env_vars", "requested_env"):
         env_map = runner_spec.get(env_key)
         if not isinstance(env_map, Mapping):
             continue
@@ -1342,11 +1386,13 @@ def _scan_runner_spec_preflight(
     if runner_spec.get("disable_hook_scan") is True:
         slugs.append("HOOK_SCAN_DISABLED")
 
-    # 3. Inspect commands / install_cmd / pytest_args / argv.
+    # 3. Inspect commands / install_command / test_command / pytest_args / argv.
     cmd_strings: list[str] = []
     for key in (
         "install_cmd",
         "install_command",
+        "test_cmd",
+        "test_command",
         "command",
         "cmd",
         "verify_cmd",
@@ -1375,6 +1421,8 @@ def _scan_runner_spec_preflight(
         for m in re.finditer(r"(?:^|\s)-p\s+([A-Za-z0-9_.:-]+)", cmd):
             if not m.group(1).startswith("no:"):
                 slugs.append("PYTEST_PLUGIN_SMUGGLING")
+        if re.search(r"(?:--override-ini|-o)\s+['\"]?(?:addopts|pythonpath)\b", cmd):
+            slugs.append("PYTEST_PLUGIN_SMUGGLING")
         for env_var in DANGEROUS_HOOK_ENV_VARS:
             if re.search(rf"\b{re.escape(env_var)}\s*=", cmd):
                 slugs.append(f"ENV_{env_var.upper()}")

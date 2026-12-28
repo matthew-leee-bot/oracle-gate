@@ -28,6 +28,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import pathspec
 
+from .locked_paths import SAFE_GIT_FLAGS
 from .v2_schemas import validate_v2_schema
 from .yaml_io import (
     StrictLoadError,
@@ -324,7 +325,7 @@ def _git_diff_paths(
     head_sha: str,
 ) -> set[str]:
     proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "diff", "--name-only", f"{base_sha}..{head_sha}"],
+        ["git", *SAFE_GIT_FLAGS, "-C", str(repo_dir), "diff", "--name-only", f"{base_sha}..{head_sha}"],
         capture_output=True,
         text=True,
         timeout=15,
@@ -344,7 +345,7 @@ def _git_blob_sha256(
     rel_path: str,
 ) -> str | None:
     proc = subprocess.run(
-        ["git", "-C", str(repo_dir), "show", f"{commit_sha}:{rel_path}"],
+        ["git", *SAFE_GIT_FLAGS, "-C", str(repo_dir), "show", f"{commit_sha}:{rel_path}"],
         capture_output=True,
         timeout=15,
         check=False,
