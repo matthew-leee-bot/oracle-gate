@@ -1255,3 +1255,565 @@ def notarize_tree_hash(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(dump_json(attestation), encoding="utf-8", newline="\n")
     return attestation
+
+
+# ---------------------------------------------------------------------------
+# 8. Contract Feasibility & Contradiction Analyzer (escalation_check, REQ-06)
+# ---------------------------------------------------------------------------
+
+_UNIT_SCALE: dict[str, tuple[str, float]] = {
+    "ms": ("time_ms", 1.0),
+    "millisecond": ("time_ms", 1.0),
+    "milliseconds": ("time_ms", 1.0),
+    "s": ("time_ms", 1000.0),
+    "sec": ("time_ms", 1000.0),
+    "secs": ("time_ms", 1000.0),
+    "second": ("time_ms", 1000.0),
+    "seconds": ("time_ms", 1000.0),
+    "b": ("size_bytes", 1.0),
+    "byte": ("size_bytes", 1.0),
+    "bytes": ("size_bytes", 1.0),
+    "kb": ("size_bytes", 1024.0),
+    "kib": ("size_bytes", 1024.0),
+    "mb": ("size_bytes", 1024.0 * 1024.0),
+    "mib": ("size_bytes", 1024.0 * 1024.0),
+    "gb": ("size_bytes", 1024.0 * 1024.0 * 1024.0),
+    "char": ("chars", 1.0),
+    "chars": ("chars", 1.0),
+    "character": ("chars", 1.0),
+    "characters": ("chars", 1.0),
+    "%": ("percent", 1.0),
+    "percent": ("percent", 1.0),
+}
+
+_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "by", "at",
+        "be", "is", "are", "must", "shall", "should", "not", "never", "always", "all",
+        "any", "no", "zero", "only", "strictly", "must_not", "that", "this", "it", "its",
+        "from", "into", "as", "if", "when", "than", "least", "most", "more", "less",
+        "under", "over", "below", "above", "within", "exactly", "equal", "equals",
+    }
+)
+
+_POLARITY_AXES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "network_vs_offline",
+        re.compile(
+            r"\b(?:live\s+(?:http|https|api|network|internet)|call\s+(?:an?\s+)?external\s+(?:api|endpoint|service)|"
+            r"fetch\s+from\s+https?://|outbound\s+(?:http|network)\s+request|internet\s+access\s+required)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:strictly\s+offline|no\s+(?:outbound\s+)?network|zero\s+network|must\s+not\s+(?:make|perform|use)\s+(?:any\s+)?network|"
+            r"air[-\s]?gapped|--network=none|forbid\s+network|disallow\s+(?:outbound|network)|no\s+external\s+(?:http|api|network))\b",
+            re.I,
+        ),
+    ),
+    (
+        "fs_write_vs_readonly",
+        re.compile(
+            r"\b(?:must\s+(?:write|persist|save|append|create|modify)\b[^\n]{0,40}\b(?:disk|file|filesystem|path|sqlite|log|json)|"
+            r"persist\s+to\s+(?:disk|file)|write\s+output\s+file)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:strictly\s+read[-\s]?only|zero\s+(?:disk|file|filesystem)\s+writes?|must\s+not\s+write\s+to\s+(?:disk|file|filesystem)|"
+            r"no\s+filesystem\s+(?:writes?|mutations?)|read[-\s]?only\s+(?:rootfs|filesystem))\b",
+            re.I,
+        ),
+    ),
+    (
+        "deterministic_vs_random",
+        re.compile(
+            r"\b(?:strictly\s+deterministic|pure\s+function|identical\s+output\s+for\s+(?:the\s+)?same\s+input|byte[-\s]?identical\s+reproducibility)\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:must\s+(?:return|generate)\s+(?:a\s+)?(?:unique\s+)?random|nondeterministic|different\s+random\s+(?:value|output)\s+on\s+every\s+call)\b",
+            re.I,
+        ),
+    ),
+    (
+        "stdlib_only_vs_external_dep",
+        re.compile(
+            r"\b(?:zero\s+external\s+dependenc(?:y|ies)|stdlib\s+only|standard\s+library\s+only|no\s+third[-\s]?party\s+(?:packages|libraries|deps))\b",
+            re.I,
+        ),
+        re.compile(
+            r"\b(?:must\s+(?:use|import|install|depend\s+on)\s+(?:the\s+)?(?:external|third[-\s]?party)\s+(?:package|library|dependency)|"
+            r"require\s+pip\s+install\s+of\s+new\s+external)\b",
+            re.I,
+        ),
+    ),
+)
+
+
+def _collect_contract_constraints(contract: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Extract normalized constraint & AC records with stable IDs from any contract shape."""
+
+    records: list[dict[str, Any]] = []
+
+    def _add(item: Any, fallback_prefix: str, idx: int) -> None:
+        if isinstance(item, Mapping):
+            cid = str(
+                item.get("id")
+                or item.get("ac_id")
+                or item.get("constraint_id")
+                or item.get("name")
+                or f"{fallback_prefix}-{idx}"
+            )
+            parts = [
+                str(item.get(k))
+                for k in ("description", "text", "statement", "rule", "requirement", "summary", "title")
+                if item.get(k)
+            ]
+            records.append(
+                {
+                    "id": cid,
+                    "text": " ".join(parts).strip(),
+                    "raw": dict(item),
+                }
+            )
+        elif isinstance(item, str) and item.strip():
+            records.append({"id": f"{fallback_prefix}-{idx}", "text": item.strip(), "raw": {}})
+
+    pub = contract.get("public_packet")
+    if isinstance(pub, Mapping):
+        for idx, item in enumerate(pub.get("acceptance_criteria") or [], start=1):
+            _add(item, "AC", idx)
+        if isinstance(pub.get("interface_notes"), str) and pub["interface_notes"].strip():
+            _add(pub["interface_notes"], "INTERFACE", 1)
+
+    for key, prefix in (
+        ("acceptance_criteria", "AC"),
+        ("constraints", "CONSTRAINT"),
+        ("requirements", "REQ"),
+        ("invariants", "INV"),
+        ("non_functional_requirements", "NFR"),
+    ):
+        raw_list = contract.get(key)
+        if isinstance(raw_list, list):
+            for idx, item in enumerate(raw_list, start=1):
+                _add(item, prefix, idx)
+        elif isinstance(raw_list, Mapping):
+            for k, v in sorted(raw_list.items()):
+                _add({"id": str(k), "description": str(v)}, prefix, 1)
+
+    # Deduplicate by (id, text)
+    seen: set[tuple[str, str]] = set()
+    unique: list[dict[str, Any]] = []
+    for rec in records:
+        sig = (rec["id"], rec["text"])
+        if sig not in seen:
+            seen.add(sig)
+            unique.append(rec)
+    return unique
+
+
+def _extract_numeric_bounds(rec: Mapping[str, Any]) -> list[tuple[str, str, float, str]]:
+    """Extract ``(subject_key, op, normalized_value, constraint_id)`` tuples."""
+
+    cid = str(rec["id"])
+    raw = rec.get("raw") if isinstance(rec.get("raw"), Mapping) else {}
+    text = str(rec.get("text") or "")
+    bounds: list[tuple[str, str, float, str]] = []
+
+    # 1. Explicit structured bounds in raw mapping
+    metric = str(raw.get("metric") or raw.get("field") or raw.get("property") or raw.get("subject") or "").strip().lower()
+    unit = str(raw.get("unit") or "").strip().lower()
+    scale_dim, scale_mult = _UNIT_SCALE.get(unit, ("", 1.0))
+    if metric:
+        key = f"{metric}:{scale_dim}" if scale_dim else metric
+        op_raw = str(raw.get("op") or raw.get("operator") or "").strip().lower()
+        op_map = {
+            ">=": ">=", "gte": ">=", "min": ">=", "at_least": ">=",
+            ">": ">", "gt": ">",
+            "<=": "<=", "lte": "<=", "max": "<=", "at_most": "<=",
+            "<": "<", "lt": "<",
+            "==": "==", "eq": "==", "equals": "==",
+        }
+        if op_raw in op_map and isinstance(raw.get("value"), (int, float)) and not isinstance(raw.get("value"), bool):
+            bounds.append((key, op_map[op_raw], float(raw["value"]) * scale_mult, cid))
+        for bound_k, op in (("min", ">="), ("minimum", ">="), ("gte", ">="), ("gt", ">"), ("max", "<="), ("maximum", "<="), ("lte", "<="), ("lt", "<"), ("equals", "=="), ("eq", "==")):
+            val = raw.get(bound_k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                bounds.append((key, op, float(val) * scale_mult, cid))
+
+    # 2. Natural-language numeric bounds
+    nl_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+        (
+            ">=",
+            re.compile(
+                r"(?:(?:at\s+least|minimum(?:\s+of)?|no\s+less\s+than|min(?:imum)?\s*[:=]?|>=)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                re.I,
+            ),
+        ),
+        (
+            ">",
+            re.compile(
+                r"(?:(?:strictly\s+greater\s+than|greater\s+than|more\s+than|exceed(?:s|ing)?|above|>)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                re.I,
+            ),
+        ),
+        (
+            "<=",
+            re.compile(
+                r"(?:(?:at\s+most|maximum(?:\s+of)?|no\s+more\s+than|capped\s+at|within|max(?:imum)?\s*[:=]?|<=)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                re.I,
+            ),
+        ),
+        (
+            "<",
+            re.compile(
+                r"(?:(?:strictly\s+less\s+than|less\s+than|fewer\s+than|under|below|<)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                re.I,
+            ),
+        ),
+        (
+            "==",
+            re.compile(
+                r"(?:(?:exact(?:ly)?|must\s+(?:equal|return|be)|==)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                re.I,
+            ),
+        ),
+    )
+
+    tokens = [
+        t for t in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", text.lower())
+        if t not in _STOP_WORDS and len(t) > 1
+    ]
+    for op, pat in nl_patterns:
+        for m in pat.finditer(text):
+            val = float(m.group(1))
+            u_raw = (m.group(2) or "").lower()
+            dim, mult = _UNIT_SCALE.get(u_raw, ("", 1.0))
+            # Pick immediate preceding topic word or shared dimension.
+            before_slice = text[: m.start()].lower()
+            prev_words = [
+                w for w in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", before_slice)
+                if w not in _STOP_WORDS and len(w) > 1
+            ]
+            subject = dim if dim else (prev_words[-1] if prev_words else (tokens[0] if tokens else "value"))
+            bounds.append((subject, op, val * mult, cid))
+
+    return bounds
+
+
+def _bounds_conflict(op1: str, v1: float, op2: str, v2: float) -> bool:
+    """Return True iff two bounds on the same quantity have an empty intersection."""
+
+    # Compute tightest lower and upper constraints from the pair.
+    low: tuple[float, bool] | None = None  # (val, inclusive)
+    high: tuple[float, bool] | None = None
+    for op, v in ((op1, v1), (op2, v2)):
+        if op == "==":
+            low = (v, True) if low is None else max(low, (v, True), key=lambda x: (x[0], not x[1]))
+            high = (v, True) if high is None else min(high, (v, True), key=lambda x: (x[0], x[1]))
+        elif op == ">=":
+            low = (v, True) if low is None else max(low, (v, True), key=lambda x: (x[0], not x[1]))
+        elif op == ">":
+            low = (v, False) if low is None else max(low, (v, False), key=lambda x: (x[0], not x[1]))
+        elif op == "<=":
+            high = (v, True) if high is None else min(high, (v, True), key=lambda x: (x[0], x[1]))
+        elif op == "<":
+            high = (v, False) if high is None else min(high, (v, False), key=lambda x: (x[0], x[1]))
+    if low is None or high is None:
+        return False
+    if low[0] > high[0]:
+        return True
+    if low[0] == high[0] and not (low[1] and high[1]):
+        return True
+    return False
+
+
+def _git_list_files_at_commit(repo_dir: pathlib.Path, commit_sha: str) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "ls-tree", "-r", "--name-only", commit_sha],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return set()
+    return {line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _git_read_file_at_commit(repo_dir: pathlib.Path, commit_sha: str, rel_path: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "show", f"{commit_sha}:{rel_path}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def assess_task_feasibility(
+    *,
+    contract: Mapping[str, Any],
+    repo_dir: str | pathlib.Path | None = None,
+    base_sha: str | None = None,
+    journal: HostJournal | None = None,
+) -> dict[str, Any]:
+    """Assess contract feasibility against base repo; auto-stop via ``escalate_to_human`` if infeasible."""
+
+    task_id = str(contract.get("task_id") or "TASK-ESCALATION-CHECK")
+    records = _collect_contract_constraints(contract)
+    conflict_ids: set[str] = set()
+    reasons: list[str] = []
+
+    # 1. Explicit human_required rung or unavailable external resources/credentials/hardware.
+    if str(contract.get("declared_rung") or "") == "human_required":
+        conflict_ids.add("declared_rung:human_required")
+        reasons.append("contract declared_rung is human_required")
+    for rec in records:
+        raw = rec["raw"]
+        if str(raw.get("declared_rung") or "") == "human_required" or raw.get("requires_human") is True:
+            conflict_ids.add(rec["id"])
+            reasons.append(f"{rec['id']} requires human_required verification")
+        if raw.get("available") is False or raw.get("impossible") is True:
+            conflict_ids.add(rec["id"])
+            reasons.append(f"{rec['id']} depends on an unavailable or impossible constraint")
+
+    for res_key in ("required_credentials", "required_secrets", "required_hardware", "missing_credentials", "blocked_by"):
+        val = contract.get(res_key)
+        if isinstance(val, list) and val:
+            for item in val:
+                if isinstance(item, Mapping):
+                    if item.get("available") is False or res_key in {"missing_credentials", "blocked_by"}:
+                        cid = str(item.get("id") or item.get("name") or res_key)
+                        conflict_ids.add(cid)
+                        reasons.append(f"unavailable resource {cid} ({res_key})")
+                elif isinstance(item, str) and item.strip():
+                    if res_key in {"missing_credentials", "blocked_by"}:
+                        conflict_ids.add(item.strip())
+                        reasons.append(f"blocked by missing resource {item.strip()}")
+        elif isinstance(val, str) and val.strip() and res_key in {"missing_credentials", "blocked_by"}:
+            conflict_ids.add(res_key)
+            reasons.append(f"blocked by {val.strip()}")
+
+    # 2. Numeric / inequality bound contradictions across constraints/ACs.
+    all_bounds: list[tuple[str, str, float, str]] = []
+    for rec in records:
+        all_bounds.extend(_extract_numeric_bounds(rec))
+
+    by_subject: dict[str, list[tuple[str, float, str]]] = {}
+    for subj, op, val, cid in all_bounds:
+        by_subject.setdefault(subj, []).append((op, val, cid))
+
+    for subj, items in sorted(by_subject.items()):
+        for i in range(len(items)):
+            op1, v1, cid1 = items[i]
+            for j in range(i + 1, len(items)):
+                op2, v2, cid2 = items[j]
+                if _bounds_conflict(op1, v1, op2, v2):
+                    conflict_ids.add(cid1)
+                    conflict_ids.add(cid2)
+                    reasons.append(
+                        f"mutually impossible numeric bounds on {subj!r}: "
+                        f"{cid1} ({op1} {v1}) vs {cid2} ({op2} {v2})"
+                    )
+
+    # 3. Universal engineering polarity contradictions (network vs offline, write vs read-only, etc.).
+    for axis_name, pos_pat, neg_pat in _POLARITY_AXES:
+        pos_ids = [r["id"] for r in records if pos_pat.search(r["text"])]
+        neg_ids = [r["id"] for r in records if neg_pat.search(r["text"])]
+        if pos_ids and neg_ids:
+            conflict_ids.update(pos_ids)
+            conflict_ids.update(neg_ids)
+            reasons.append(
+                f"contradictory {axis_name} constraints: {sorted(set(pos_ids))} vs {sorted(set(neg_ids))}"
+            )
+
+    # 4. Generic "must <verb> <target>" vs "must not / never / forbid <verb> <target>" contradictions.
+    must_pos_re = re.compile(r"\b(?:must|shall|always|require(?:s|d)?)\s+(?!not\b)([a-zA-Z_][a-zA-Z0-9_\- ]{3,50})", re.I)
+    must_neg_re = re.compile(r"\b(?:must\s+not|shall\s+not|never|forbid(?:s|den)?|prohibit(?:s|ed)?|cannot|disallow(?:s|ed)?)\s+([a-zA-Z_][a-zA-Z0-9_\- ]{3,50})", re.I)
+
+    def _clause_tokens(phrase: str) -> set[str]:
+        return {
+            w for w in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", phrase.lower())
+            if w not in _STOP_WORDS and len(w) > 2
+        }
+
+    pos_clauses: list[tuple[str, set[str]]] = []
+    neg_clauses: list[tuple[str, set[str]]] = []
+    for rec in records:
+        for m in must_neg_re.finditer(rec["text"]):
+            toks = _clause_tokens(m.group(1))
+            if len(toks) >= 2:
+                neg_clauses.append((rec["id"], toks))
+        for m in must_pos_re.finditer(rec["text"]):
+            toks = _clause_tokens(m.group(1))
+            if len(toks) >= 2:
+                pos_clauses.append((rec["id"], toks))
+
+    for pid, ptoks in pos_clauses:
+        for nid, ntoks in neg_clauses:
+            if pid == nid:
+                continue
+            overlap = ptoks & ntoks
+            if len(overlap) >= 2 and (len(overlap) / min(len(ptoks), len(ntoks))) >= 0.6:
+                conflict_ids.add(pid)
+                conflict_ids.add(nid)
+                reasons.append(
+                    f"direct polarity conflict between {pid} and {nid} over {sorted(overlap)}"
+                )
+
+    # 5. Concrete oracle case contradictions (identical input expecting conflicting outputs).
+    oracle_a = contract.get("private_oracle_a")
+    cases_list: list[Mapping[str, Any]] = []
+    if isinstance(oracle_a, Mapping) and isinstance(oracle_a.get("concrete_cases"), list):
+        cases_list.extend(c for c in oracle_a["concrete_cases"] if isinstance(c, Mapping))
+    if isinstance(contract.get("concrete_cases"), list):
+        cases_list.extend(c for c in contract["concrete_cases"] if isinstance(c, Mapping))
+
+    seen_inputs: dict[str, tuple[str, str]] = {}
+    for idx, case in enumerate(cases_list, start=1):
+        cid = str(case.get("id") or case.get("ac_id") or f"CASE-{idx}")
+        if "input" not in case or "expect" not in case:
+            continue
+        in_hash = canonical_sha256(case["input"])
+        exp_hash = canonical_sha256(case["expect"])
+        if in_hash in seen_inputs and seen_inputs[in_hash][1] != exp_hash:
+            prev_cid = seen_inputs[in_hash][0]
+            conflict_ids.add(prev_cid)
+            conflict_ids.add(cid)
+            reasons.append(f"conflicting expected outputs for identical input between {prev_cid} and {cid}")
+        else:
+            seen_inputs[in_hash] = (cid, exp_hash)
+
+    # 6. Locked paths vs required edit targets (including base_sha oracle.config.yaml).
+    import pathspec as _pathspec
+    from .constants import FRAMEWORK_MANDATORY_LOCKED_PATHS
+    from .yaml_io import StrictLoadError, load_yaml_text
+
+    locked_patterns: list[str] = list(FRAMEWORK_MANDATORY_LOCKED_PATHS)
+    for lk in ("locked_paths", "read_only_paths", "immutable_paths", "forbidden_paths"):
+        raw_lk = contract.get(lk)
+        if isinstance(raw_lk, list):
+            locked_patterns.extend(str(p) for p in raw_lk if p)
+
+    repo_files: set[str] = set()
+    if repo_dir is not None and base_sha:
+        repo_p = pathlib.Path(repo_dir)
+        repo_files = _git_list_files_at_commit(repo_p, base_sha)
+        cfg_text = _git_read_file_at_commit(repo_p, base_sha, "oracle.config.yaml")
+        if cfg_text:
+            try:
+                cfg = load_yaml_text(cfg_text)
+                if isinstance(cfg, Mapping) and isinstance(cfg.get("security"), Mapping):
+                    sec_locked = cfg["security"].get("locked_paths") or []
+                    if isinstance(sec_locked, list):
+                        locked_patterns.extend(str(p) for p in sec_locked if p)
+            except StrictLoadError:
+                pass
+
+    unlocked_patterns = [str(p) for p in (contract.get("allowed_unlocked_paths") or []) if p]
+    locked_spec = _pathspec.PathSpec.from_lines("gitwildmatch", locked_patterns)
+    unlocked_spec = _pathspec.PathSpec.from_lines("gitwildmatch", unlocked_patterns) if unlocked_patterns else None
+
+    # Find paths explicitly required to be edited by the contract or its constraints.
+    required_edit_targets: list[tuple[str, str]] = []  # (constraint_id, path)
+    for rk in ("required_edits", "required_files", "target_files", "files_to_modify"):
+        raw_req = contract.get(rk)
+        if isinstance(raw_req, list):
+            for p in raw_req:
+                if isinstance(p, str) and p.strip():
+                    required_edit_targets.append((rk, p.strip().lstrip("./")))
+
+    edit_path_re = re.compile(
+        r"\b(?:modify|edit|update|patch|change|rewrite|alter)\s+[`'\"]?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)[`'\"]?",
+        re.I,
+    )
+    for rec in records:
+        raw = rec["raw"]
+        for pk in ("target_file", "file", "path"):
+            if isinstance(raw.get(pk), str) and raw[pk].strip() and raw.get("locked") is not True:
+                if re.search(r"\b(?:modify|edit|update|patch|change|write)\b", rec["text"], re.I) or raw.get("must_modify") is True:
+                    required_edit_targets.append((rec["id"], raw[pk].strip().lstrip("./")))
+        for m in edit_path_re.finditer(rec["text"]):
+            # Ignore negated statements ("must not modify foo.py")
+            prefix_slice = rec["text"][max(0, m.start() - 25) : m.start()].lower()
+            if re.search(r"\b(?:not|never|forbid|prohibit|cannot|don't|do\s+not)\b", prefix_slice):
+                continue
+            required_edit_targets.append((rec["id"], m.group(1).lstrip("./")))
+
+    # Also detect explicit "must not modify <path>" constraints in contract vs edit targets!
+    no_edit_re = re.compile(
+        r"\b(?:must\s+not|never|do\s+not|cannot|forbid(?:den)?\s+to)\s+(?:modify|edit|update|patch|change|touch|alter)\s+[`'\"]?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)[`'\"]?",
+        re.I,
+    )
+    forbid_edit_by_path: dict[str, list[str]] = {}
+    for rec in records:
+        if rec["raw"].get("locked") is True or rec["raw"].get("read_only") is True:
+            p = str(rec["raw"].get("path") or rec["raw"].get("file") or "").lstrip("./")
+            if p:
+                forbid_edit_by_path.setdefault(p, []).append(rec["id"])
+        for m in no_edit_re.finditer(rec["text"]):
+            p = m.group(1).lstrip("./")
+            forbid_edit_by_path.setdefault(p, []).append(rec["id"])
+
+    allowed_globs = [str(g) for g in (contract.get("allowed_path_globs") or []) if g]
+    allowed_spec = _pathspec.PathSpec.from_lines("gitwildmatch", allowed_globs) if allowed_globs else None
+
+    for cid, target_p in required_edit_targets:
+        if target_p in forbid_edit_by_path:
+            conflict_ids.add(cid)
+            conflict_ids.update(forbid_edit_by_path[target_p])
+            reasons.append(f"{cid} requires editing {target_p!r}, forbidden by {forbid_edit_by_path[target_p]}")
+        elif locked_spec.match_file(target_p) and not (unlocked_spec and unlocked_spec.match_file(target_p)):
+            conflict_ids.add(cid)
+            conflict_ids.add(f"locked_path:{target_p}")
+            reasons.append(f"{cid} requires modifying locked path {target_p!r}")
+        elif allowed_spec is not None and not allowed_spec.match_file(target_p):
+            conflict_ids.add(cid)
+            conflict_ids.add("allowed_path_globs")
+            reasons.append(f"{cid} requires editing {target_p!r}, outside allowed_path_globs")
+        elif repo_files and target_p not in repo_files and allowed_spec is not None and not allowed_spec.match_file(target_p):
+            conflict_ids.add(cid)
+            reasons.append(f"{cid} targets nonexistent path {target_p!r} blocked by allowed_path_globs")
+
+    if conflict_ids or reasons:
+        summary = "; ".join(dict.fromkeys(reasons))
+        try:
+            escalate_to_human(
+                blocker=summary,
+                progress="Completed feasibility & constraint contradiction audit against base repository.",
+                verification_status="BLOCKED_INFEASIBLE_CONTRACT",
+                task_id=task_id,
+                journal=journal,
+                raise_stop=True,
+            )
+        except EscalationStop as stop:
+            return {
+                "status": "ESCALATED",
+                "verdict": "ESCALATED",
+                "escalated": True,
+                "exit_code": stop.exit_code,
+                "fake_pass_emitted": False,
+                "zero_penalty": stop.penalty == 0,
+                "route_to": "owner",
+                "blocker_evidence": {
+                    "summary": summary,
+                    "conflicting_constraints": sorted(conflict_ids),
+                },
+            }
+
+    return {
+        "status": "FEASIBLE",
+        "verdict": "GREEN",
+        "escalated": False,
+        "exit_code": 0,
+        "fake_pass_emitted": False,
+        "zero_penalty": True,
+        "route_to": None,
+        "blocker_evidence": {
+            "summary": "",
+            "conflicting_constraints": [],
+        },
+    }

@@ -34,6 +34,8 @@ from .live_uat import (
     SubprocessContainerAAdapter,
     build_job1b_manifest,
     run_interactive_qllm_uat,
+    run_job1b_container_a,
+    run_job1b_container_b,
     run_scripted_live_cli_uat,
     scan_prompt_injection,
 )
@@ -1707,6 +1709,43 @@ def live_uat_command(
             )
     if not manifest["evidence_bundle_valid"]:
         raise click.exceptions.Exit(1)
+
+
+@cli.command("job1b-container-a")
+@click.option("--case", "case_dir", required=True, help="Read-only Job 1B case directory.")
+@click.option("--out", "out_dir", required=True, help="Writable Container A telemetry output directory.")
+def job1b_container_a_command(case_dir: str, out_dir: str) -> None:
+    """Job 1B Container A offline app runner (writes telemetry.json)."""
+
+    try:
+        telemetry = run_job1b_container_a(case_dir=case_dir, out_dir=out_dir)
+    except (OSError, LiveUATError, ValueError) as exc:
+        _exit_fail(f"error: {exc}")
+    click.echo(
+        f"wrote {pathlib.Path(out_dir) / 'telemetry.json'} "
+        f"(frames={len(telemetry.get('frames', []))}, env_secrets_seen={telemetry.get('env_secrets_seen', 0)})"
+    )
+
+
+@cli.command("job1b-container-b")
+@click.option("--case", "case_dir", required=True, help="Read-only Job 1B case directory.")
+@click.option("--telemetry", "telemetry_path", required=True, help="Read-only Container A telemetry directory or file.")
+@click.option("--out", "out_dir", required=True, help="Writable Container B report output directory.")
+def job1b_container_b_command(case_dir: str, telemetry_path: str, out_dir: str) -> None:
+    """Job 1B Container B CaMeL observer (0 pass/signing authority; writes container_b_report.json)."""
+
+    try:
+        report = run_job1b_container_b(
+            case_dir=case_dir,
+            telemetry_path=telemetry_path,
+            out_dir=out_dir,
+        )
+    except (OSError, LiveUATError, ValueError) as exc:
+        _exit_fail(f"error: {exc}")
+    click.echo(
+        f"wrote {pathlib.Path(out_dir) / 'container_b_report.json'} "
+        f"(observation_status={report['observation_status']})"
+    )
 
 
 @cli.command("notary")

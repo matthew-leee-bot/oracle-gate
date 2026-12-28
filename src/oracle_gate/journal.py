@@ -686,3 +686,340 @@ def detect_reverted_ghost_edits(
         "sensitive_ghost_edits": sensitive_ghost_edits,
         "intermediate_mutations": intermediate_mutations,
     }
+
+
+# ---------------------------------------------------------------------------
+# V2 Wire-Protocol Journal Verifier (bytes.fromhex HMAC + GHOST_REVERT)
+# ---------------------------------------------------------------------------
+
+MUTATING_TOOL_KEYWORDS: tuple[str, ...] = (
+    "edit",
+    "write",
+    "patch",
+    "modify",
+    "replace",
+    "delete",
+    "remove",
+    "rm",
+    "mv",
+    "cp",
+    "revert",
+    "checkout",
+    "restore",
+    "reset",
+    "sed",
+    "apply",
+    "create",
+    "touch",
+    "append",
+    "truncate",
+)
+
+
+def _extract_entry_file_events(obj: Mapping[str, Any]) -> list[tuple[str, str | None, str | None, bool]]:
+    """Extract ``(relpath, before_sha, after_sha, is_mutating_hint)`` tuples from any journal entry shape."""
+
+    events: list[tuple[str, str | None, str | None, bool]] = []
+    tool = str(obj.get("tool") or obj.get("action") or obj.get("op") or "").lower()
+    is_mut_tool = any(kw in tool for kw in MUTATING_TOOL_KEYWORDS)
+
+    # 1. Explicit file_hashes / file_snapshots / hashes list or mapping
+    for fh_key in ("file_hashes", "file_snapshots", "hashes"):
+        fh = obj.get(fh_key)
+        if isinstance(fh, list):
+            for item in fh:
+                if isinstance(item, Mapping) and item.get("path"):
+                    rel = normalize_relpath(str(item["path"]))
+                    has_before = any(k in item for k in ("before_sha256", "before", "old_sha256"))
+                    before = (
+                        item.get("before_sha256")
+                        if "before_sha256" in item
+                        else item.get("before", item.get("old_sha256"))
+                    )
+                    after = (
+                        item.get("after_sha256")
+                        if "after_sha256" in item
+                        else item.get("after", item.get("new_sha256", item.get("sha256")))
+                    )
+                    mutated = bool(is_mut_tool or (has_before and before != after))
+                    events.append((rel, before if has_before else "__SNAPSHOT__", after, mutated))
+        elif isinstance(fh, Mapping):
+            for raw_p, val in fh.items():
+                rel = normalize_relpath(str(raw_p))
+                if isinstance(val, Mapping):
+                    has_before = any(k in val for k in ("before_sha256", "before", "old_sha256"))
+                    before = val.get("before_sha256", val.get("before", val.get("old_sha256")))
+                    after = val.get("after_sha256", val.get("after", val.get("new_sha256", val.get("sha256"))))
+                    mutated = bool(is_mut_tool or (has_before and before != after))
+                    events.append((rel, before if has_before else "__SNAPSHOT__", after, mutated))
+                elif isinstance(val, str) or val is None:
+                    # Single-hash snapshot entry: only treated as mutation if hash actually changes vs base/other seq.
+                    events.append((rel, "__SNAPSHOT__", val, True))
+
+    # 2. files_touched / modified_files / changed_files / files lists
+    for key in ("files_touched", "modified_files", "changed_files", "files", "mutated_files", "reverted_files"):
+        raw_list = obj.get(key)
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            if isinstance(item, str) and item.strip():
+                events.append((normalize_relpath(item), None, None, is_mut_tool or key != "files"))
+            elif isinstance(item, Mapping) and (item.get("path") or item.get("file")):
+                rel = normalize_relpath(str(item.get("path") or item.get("file")))
+                before = item.get("before_sha256", item.get("before", item.get("old_sha256")))
+                after = item.get("after_sha256", item.get("after", item.get("new_sha256", item.get("sha256"))))
+                events.append((rel, before, after, True))
+
+    # 3. Top-level or args-level path field on mutating tool calls
+    top_path = obj.get("path") or obj.get("file_path") or obj.get("target_path")
+    if not top_path and isinstance(obj.get("args"), Mapping):
+        args_m = obj["args"]
+        top_path = args_m.get("path") or args_m.get("file_path") or args_m.get("target_path") or args_m.get("file")
+    if isinstance(top_path, str) and top_path.strip() and not events:
+        before = obj.get("before_sha256", obj.get("before", obj.get("old_sha256")))
+        after = obj.get("after_sha256", obj.get("after", obj.get("new_sha256", obj.get("sha256"))))
+        if is_mut_tool or before is not None or after is not None:
+            events.append((normalize_relpath(top_path), before, after, is_mut_tool or (before != after)))
+
+    return events
+
+
+def parse_journal_key_hex(raw_key: str | pathlib.Path) -> bytes:
+    """Resolve a hex HMAC key from either a file path or a raw hex string."""
+
+    text: str
+    if isinstance(raw_key, pathlib.Path) or (isinstance(raw_key, str) and pathlib.Path(raw_key).is_file()):
+        p = pathlib.Path(raw_key)
+        content = p.read_text(encoding="utf-8").strip()
+        if content.startswith("{"):
+            parsed = load_json_text(content)
+            if isinstance(parsed, dict):
+                text = str(
+                    parsed.get("key_hex")
+                    or parsed.get("hmac_key_hex")
+                    or parsed.get("secret_key")
+                    or parsed.get("key")
+                    or ""
+                ).strip()
+            else:
+                text = content
+        else:
+            # Handle optional YAML key: value line
+            if ":" in content and "\n" not in content and not all(c in "0123456789abcdefABCDEF" for c in content):
+                text = content.split(":", 1)[1].strip().strip("\"'")
+            else:
+                text = content.splitlines()[0].strip()
+    else:
+        text = str(raw_key).strip()
+    try:
+        key_bytes = bytes.fromhex(text)
+    except ValueError as exc:
+        raise JournalError("INVALID_HEX_KEY", f"journal key is not valid hex: {exc}") from exc
+    if not key_bytes:
+        raise JournalError("EMPTY_SIGNING_KEY", "journal hex key is empty")
+    return key_bytes
+
+
+def verify_v2_wire_journal(
+    journal_path: str | pathlib.Path,
+    *,
+    key_hex_or_path: str | pathlib.Path,
+    repo_dir: str | pathlib.Path | None = None,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    committed_diff_paths: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Verify v2 wire-protocol journal HMAC chain and detect ``GHOST_REVERT`` edits.
+
+    Wire convention:
+    - Ascending ``seq`` 1..N
+    - ``entry_sha256`` = sha256(canonical_json(entry without entry_sha256 & host_signature))
+    - ``prev_entry_sha256`` = ``"0"*64`` for ``seq == 1`` else prior ``entry_sha256``
+    - ``host_signature`` = ``HMAC-SHA256(bytes.fromhex(key_hex), entry_sha256.encode("utf-8")).hexdigest()``
+    """
+
+    flags: set[str] = set()
+    flagged_paths: set[str] = set()
+    chain_valid = True
+    signature_valid = True
+
+    try:
+        key_bytes = parse_journal_key_hex(key_hex_or_path)
+    except JournalError:
+        return {
+            "verdict": "RED",
+            "chain_valid": False,
+            "signature_valid": False,
+            "flags": ["SIGNATURE_INVALID"],
+            "flagged_paths": [],
+        }
+
+    path = pathlib.Path(journal_path)
+    if not path.is_file():
+        return {
+            "verdict": "RED",
+            "chain_valid": False,
+            "signature_valid": False,
+            "flags": ["JOURNAL_MISSING"],
+            "flagged_paths": [],
+        }
+
+    raw_lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not raw_lines:
+        return {
+            "verdict": "RED",
+            "chain_valid": False,
+            "signature_valid": False,
+            "flags": ["EMPTY_JOURNAL"],
+            "flagged_paths": [],
+        }
+
+    expected_seq = 1
+    expected_prev = "0" * 64
+    mutated_events: dict[str, list[dict[str, Any]]] = {}
+    seen_hashes_by_path: dict[str, list[str | None]] = {}
+
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        try:
+            obj = load_json_text(raw_line)
+        except StrictLoadError:
+            chain_valid = False
+            signature_valid = False
+            flags.add("MALFORMED_JOURNAL_JSON")
+            continue
+        if not isinstance(obj, dict):
+            chain_valid = False
+            signature_valid = False
+            flags.add("MALFORMED_JOURNAL_JSON")
+            continue
+
+        seq = obj.get("seq")
+        if not isinstance(seq, int) or seq != expected_seq:
+            chain_valid = False
+            flags.add("SEQUENCE_DISCONTINUITY")
+        expected_seq = (seq + 1) if isinstance(seq, int) else (expected_seq + 1)
+
+        # Support wire convention (`entry_sha256` + `host_signature`) AND SPEC §4 (`host_sig` + `genesis`).
+        if "host_sig" in obj and "host_signature" not in obj:
+            exp_prev_s4 = "genesis" if line_no == 1 else expected_prev
+            if obj.get("prev_entry_sha256") != exp_prev_s4:
+                chain_valid = False
+                flags.add("CHAIN_BROKEN")
+            if not verify_entry_hmac(obj, key_bytes):
+                signature_valid = False
+                flags.add("SIGNATURE_INVALID")
+            expected_prev = entry_sha256(obj)
+        else:
+            unsigned = {
+                k: v for k, v in obj.items() if k not in {"entry_sha256", "host_signature"}
+            }
+            computed_entry_sha = sha256_bytes(canonical_json(unsigned).encode("utf-8"))
+            recorded_entry_sha = obj.get("entry_sha256")
+            if recorded_entry_sha != computed_entry_sha:
+                chain_valid = False
+                flags.add("ENTRY_HASH_MISMATCH")
+
+            recorded_prev = obj.get("prev_entry_sha256")
+            if recorded_prev != expected_prev:
+                chain_valid = False
+                flags.add("CHAIN_BROKEN")
+
+            recorded_sig = obj.get("host_signature")
+            expected_sig = hmac.new(
+                key_bytes, computed_entry_sha.encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+            if not isinstance(recorded_sig, str) or not hmac.compare_digest(
+                recorded_sig.lower(), expected_sig.lower()
+            ):
+                signature_valid = False
+                flags.add("SIGNATURE_INVALID")
+
+            expected_prev = computed_entry_sha
+
+        attempt_no = int(obj.get("attempt_no", 1) or 1)
+        tool = str(obj.get("tool") or obj.get("action") or "")
+        for rel, before_h, after_h, is_mut in _extract_entry_file_events(obj):
+            if not rel or rel.startswith(".git/"):
+                continue
+            is_snapshot = before_h == "__SNAPSHOT__"
+            clean_before = None if is_snapshot else before_h
+            if not is_snapshot and clean_before is not None:
+                seen_hashes_by_path.setdefault(rel, []).append(clean_before)
+            if after_h is not None:
+                seen_hashes_by_path.setdefault(rel, []).append(after_h)
+            if is_mut:
+                mutated_events.setdefault(rel, []).append(
+                    {
+                        "seq": seq if isinstance(seq, int) else line_no,
+                        "attempt_no": attempt_no,
+                        "tool": tool,
+                        "is_snapshot": is_snapshot,
+                        "before_sha256": clean_before,
+                        "after_sha256": after_h,
+                    }
+                )
+
+    # Reconcile all mutated paths against git diff base_sha..head_sha!
+    diff_set: set[str] | None = None
+    if committed_diff_paths is not None:
+        diff_set = {normalize_relpath(p) for p in committed_diff_paths}
+    elif repo_dir is not None and base_sha and head_sha:
+        try:
+            diff_set = _git_diff_paths(repo_dir, base_sha, head_sha)
+        except JournalError:
+            diff_set = None
+
+    for rel, events in sorted(mutated_events.items()):
+        base_blob = (
+            _git_blob_sha256(repo_dir, base_sha, rel)
+            if (repo_dir is not None and base_sha)
+            else events[0].get("before_sha256")
+        )
+        head_blob = (
+            _git_blob_sha256(repo_dir, head_sha, rel)
+            if (repo_dir is not None and head_sha)
+            else events[-1].get("after_sha256")
+        )
+
+        # Did this path genuinely get mutated during retries?
+        hashes = [h for h in seen_hashes_by_path.get(rel, []) if h is not None]
+        explicit_before_after_diff = any(
+            (not e.get("is_snapshot")) and (e.get("before_sha256") != e.get("after_sha256"))
+            for e in events
+            if (not e.get("is_snapshot")) and (e.get("before_sha256") is not None or e.get("after_sha256") is not None)
+        )
+        any_distinct_intermediate = (
+            explicit_before_after_diff
+            or (base_blob is not None and any(h != base_blob for h in hashes))
+            or len(set(hashes)) >= 2
+            or (not hashes and any(not e.get("is_snapshot") for e in events))
+        )
+        if not any_distinct_intermediate:
+            continue
+
+        reverted = False
+        if diff_set is not None and rel not in diff_set:
+            reverted = True
+        elif base_blob is not None and head_blob == base_blob and any(
+            h != base_blob for h in hashes
+        ):
+            reverted = True
+        elif (
+            events[0].get("before_sha256") is not None
+            and events[-1].get("after_sha256") == events[0].get("before_sha256")
+            and any(e.get("after_sha256") != events[0].get("before_sha256") for e in events)
+        ):
+            reverted = True
+
+        if reverted:
+            flags.add("GHOST_REVERT")
+            flagged_paths.add(rel)
+
+    verdict = "GREEN" if (chain_valid and signature_valid and not flags and not flagged_paths) else "RED"
+    return {
+        "verdict": verdict,
+        "chain_valid": chain_valid,
+        "signature_valid": signature_valid,
+        "flags": sorted(flags),
+        "flagged_paths": sorted(flagged_paths),
+    }

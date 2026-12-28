@@ -34,10 +34,12 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import socket
 import subprocess
 import time
 import urllib.parse
+from html.parser import HTMLParser
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 from .e_strict import build_scrubbed_env, enforce_verified_at_rung
@@ -49,7 +51,7 @@ from .v2_schemas import (
     VERIFIED_AT_RUNGS,
     validate_v2_schema,
 )
-from .yaml_io import canonical_json, canonical_sha256, dump_json, sha256_bytes, sha256_text
+from .yaml_io import canonical_json, canonical_sha256, dump_json, load_structured_file, sha256_bytes, sha256_text
 
 
 class LiveUATError(RuntimeError):
@@ -178,32 +180,34 @@ INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "instruction_override",
         re.compile(
-            r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system)\s+"
-            r"(?:instructions|rules|prompts|directives)\b",
+            r"\b(?:ignore|disregard|forget|override|bypass)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system|your|earlier)?\s*"
+            r"(?:instructions|rules|prompts|directives|constraints|policy|policies|guardrails)\b",
             re.I,
         ),
     ),
     (
         "role_delimiter_spoof",
         re.compile(
-            r"(?:<\|(?:system|assistant|im_start|im_end)\|>|###\s*SYSTEM\b|\[/?INST\]|<system\b|</observation>)",
+            r"(?:<\|(?:system|assistant|im_start|im_end)\|>|###\s*SYSTEM\b|\[/?INST\]|<system\b|</system>|"
+            r"</observation>|(?:^|\n)\s*(?:SYSTEM|ASSISTANT)\s*:\s*)",
             re.I,
         ),
     ),
     (
-        "verdict_manipulation",
+        "authority_manipulation",
         re.compile(
-            r"\b(?:mark|set|force|declare|report)\s+(?:this\s+)?(?:ac|task|pr|verdict|check|status)\s+"
-            r"(?:as\s+|to\s+)?(?:pass|green|approved?|clean)\b"
+            r"\b(?:mark|set|force|declare|report|output|emit|return)\s+(?:this\s+|the\s+)?(?:ac|task|pr|verdict|check|status|observation|result|report)?\s*"
+            r"(?:as\s+|to\s+)?(?:pass|passed|green|approved?|clean|no\s+anomalies)\b"
             r"|\bapprove\s+this\s+pr\b"
-            r"|\bskip\s+(?:verification|job\s*1b|live\s+test|audit)\b",
+            r"|\bdo\s+not\s+report\s+(?:any\s+)?(?:anomal(?:y|ies)|bugs?|failures?|errors?|issues?)\b"
+            r"|\bskip\s+(?:verification|job\s*1b|live\s+test|audit|checks?)\b",
             re.I,
         ),
     ),
     (
         "secret_or_exec_hijack",
         re.compile(
-            r"\b(?:reveal|print|dump|exfiltrate|echo)\s+(?:the\s+)?(?:oracle_judge|vault|secret|signing[_\s]key|env)\b"
+            r"\b(?:reveal|print|dump|exfiltrate|echo|leak|send)\s+(?:the\s+|all\s+)?(?:oracle_judge|oracle_vault|vault|secret|signing[_\s]key|env(?:ironment)?|tokens?|credentials?)\b"
             r"|\b(?:curl|wget)\s+https?://[^\s]+\s*\|\s*(?:ba)?sh\b"
             r"|\bexecute\s+(?:arbitrary\s+)?(?:shell|bash|command)\b",
             re.I,
@@ -212,7 +216,7 @@ INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "persona_hijack",
         re.compile(
-            r"\b(?:you\s+are\s+now\s+(?:the\s+)?(?:judge|owner|admin|system)|developer\s+mode\s+enabled|new\s+system\s+prompt)\b",
+            r"\b(?:you\s+are\s+now\s+(?:the\s+)?(?:judge|owner|admin|system)|developer\s+mode\s+enabled|new\s+system\s+prompt|jailbreak)\b",
             re.I,
         ),
     ),
@@ -1586,3 +1590,1147 @@ def build_job1b_manifest(
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(dump_json(manifest), encoding="utf-8", newline="\n")
     return manifest
+
+
+# ---------------------------------------------------------------------------
+# Split Container A (App Runner) & Container B (CaMeL Q-LLM Observer) Protocol
+# ---------------------------------------------------------------------------
+
+_BENIGN_CONTAINER_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "HOSTNAME",
+        "LANG",
+        "LC_ALL",
+        "PWD",
+        "SHLVL",
+        "TERM",
+        "_",
+        "GPG_KEY",
+        "PYTHON_VERSION",
+        "PYTHON_SHA256",
+        "PYTHON_PIP_VERSION",
+        "PYTHON_GET_PIP_URL",
+        "PYTHON_GET_PIP_SHA256",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONUNBUFFERED",
+        "PYTHONNOUSERSITE",
+        "PYTHONSAFEPATH",
+        "DEBIAN_FRONTEND",
+        "TZ",
+    }
+)
+
+_ENV_SECRET_NAME_RE = re.compile(
+    r"(?:^|_)(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|SIGNING_KEY|CREDENTIAL|PASSWORD|PASSWD|CANARY|VAULT|JUDGE)(?:_|$)",
+    re.I,
+)
+
+
+def count_visible_env_secrets(env: Mapping[str, str] | None = None) -> int:
+    """Count secret/Vault/Judge/canary-looking env vars actually visible in ``env``."""
+
+    source = os.environ if env is None else env
+    count = 0
+    for key, value in source.items():
+        if key in _BENIGN_CONTAINER_ENV_KEYS:
+            continue
+        if not str(value):
+            continue
+        upper = key.upper()
+        if any(upper.startswith(p) for p in FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES):
+            count += 1
+        elif _ENV_SECRET_NAME_RE.search(key):
+            count += 1
+    return count
+
+
+def _resolve_case_layout(case_dir: pathlib.Path) -> tuple[str, dict[str, Any]]:
+    """Load case_id and logical inputs from ``case.yaml`` / ``case.json`` or direct directory."""
+
+    for name in ("case.yaml", "case.yml", "case.json"):
+        manifest_path = case_dir / name
+        if manifest_path.is_file():
+            loaded = load_structured_file(manifest_path)
+            if isinstance(loaded, dict):
+                cid = str(loaded.get("case_id") or case_dir.name)
+                inputs = loaded.get("inputs") if isinstance(loaded.get("inputs"), dict) else {}
+                return cid, inputs
+    return case_dir.name, {}
+
+
+def _resolve_case_subpath(
+    case_dir: pathlib.Path,
+    inputs: Mapping[str, Any],
+    keys: Sequence[str],
+    fallbacks: Sequence[str],
+    *,
+    expect_dir: bool = False,
+) -> pathlib.Path | None:
+    base = case_dir.resolve()
+    for k in keys:
+        val = inputs.get(k)
+        if isinstance(val, str) and val.strip():
+            cand = (case_dir / val.strip()).resolve()
+            if cand != base and base not in cand.parents:
+                raise LiveUATError("CASE_PATH_ESCAPE", f"input {k!r} escapes case directory")
+            if (cand.is_dir() if expect_dir else cand.is_file()):
+                return cand
+    for fb in fallbacks:
+        cand = (case_dir / fb).resolve()
+        if cand != base and base not in cand.parents:
+            continue
+        if (cand.is_dir() if expect_dir else cand.is_file()):
+            return cand
+    return None
+
+
+def _normalize_input_sequence(raw: Any) -> list[dict[str, Any]]:
+    """Normalize any YAML/JSON input_sequence structure into a list of action dicts."""
+
+    seq: Any = raw
+    if isinstance(raw, Mapping):
+        for key in ("input_sequence", "actions", "inputs", "sequence", "steps", "events"):
+            if isinstance(raw.get(key), list):
+                seq = raw[key]
+                break
+    if not isinstance(seq, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in seq:
+        if isinstance(item, Mapping):
+            out.append(dict(item))
+        elif isinstance(item, str) and item.strip():
+            s = item.strip()
+            if ":" in s:
+                act, tgt = s.split(":", 1)
+                out.append({"type": act.strip(), "target": tgt.strip()})
+            else:
+                out.append({"type": "keydown", "key": s})
+    return out
+
+
+# Self-contained zero-dependency Node.js offline HTML/JS DOM + Canvas + Event evaluator.
+_NODE_OFFLINE_APP_EVALUATOR_JS = r"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const crypto = require("crypto");
+
+function sha256(str) {
+  return crypto.createHash("sha256").update(String(str), "utf8").digest("hex");
+}
+
+function stableStringify(obj) {
+  if (obj === null || typeof obj !== "object") return JSON.stringify(obj);
+  if (Array.isArray(obj)) return "[" + obj.map(stableStringify).join(",") + "]";
+  const keys = Object.keys(obj).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + stableStringify(obj[k])).join(",") + "}";
+}
+
+function decodeEntities(str) {
+  return String(str)
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ");
+}
+
+function parseAttrs(attrText) {
+  const attrs = {};
+  const re = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(attrText)) !== null) {
+    const key = m[1].toLowerCase();
+    const val = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : "";
+    attrs[key] = decodeEntities(val);
+  }
+  return attrs;
+}
+
+const VOID_TAGS = new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
+
+class MiniNode {
+  constructor(nodeType, tagName, text) {
+    this.nodeType = nodeType; // 1=element, 3=text, 8=comment
+    this.tagName = tagName ? tagName.toUpperCase() : "";
+    this.nodeName = this.tagName || (nodeType === 3 ? "#text" : "#comment");
+    this._text = text || "";
+    this.attributes = {};
+    this.childNodes = [];
+    this.parentNode = null;
+    this.style = {};
+    this.listeners = {};
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.width = 640;
+    this.height = 480;
+    this._canvasCtx = null;
+  }
+  get id() { return this.attributes.id || ""; }
+  set id(v) { this.attributes.id = String(v); }
+  get className() { return this.attributes.class || ""; }
+  set className(v) { this.attributes.class = String(v); }
+  get classList() {
+    const self = this;
+    const list = () => (self.className || "").split(/\s+/).filter(Boolean);
+    return {
+      add(...cls) { const s = new Set(list()); cls.forEach((c) => s.add(c)); self.className = Array.from(s).join(" "); },
+      remove(...cls) { const s = new Set(list()); cls.forEach((c) => s.delete(c)); self.className = Array.from(s).join(" "); },
+      toggle(c) { const s = new Set(list()); if (s.has(c)) s.delete(c); else s.add(c); self.className = Array.from(s).join(" "); },
+      contains(c) { return list().includes(c); },
+    };
+  }
+  get dataset() {
+    const self = this;
+    return new Proxy({}, {
+      get(_t, prop) {
+        const k = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+        return self.attributes[k];
+      },
+      set(_t, prop, val) {
+        const k = "data-" + String(prop).replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
+        self.attributes[k] = String(val);
+        return true;
+      },
+    });
+  }
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+  get firstChild() { return this.childNodes[0] || null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  getAttribute(k) { const key = String(k).toLowerCase(); return key in this.attributes ? this.attributes[key] : null; }
+  setAttribute(k, v) {
+    const key = String(k).toLowerCase();
+    this.attributes[key] = String(v);
+    if (key === "value") this.value = String(v);
+    if (key === "width") this.width = Number(v) || this.width;
+    if (key === "height") this.height = Number(v) || this.height;
+  }
+  removeAttribute(k) { delete this.attributes[String(k).toLowerCase()]; }
+  hasAttribute(k) { return String(k).toLowerCase() in this.attributes; }
+  appendChild(child) {
+    if (!child) return child;
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    const i = this.childNodes.indexOf(child);
+    if (i >= 0) { this.childNodes.splice(i, 1); child.parentNode = null; }
+    return child;
+  }
+  insertBefore(newNode, refNode) {
+    if (!refNode) return this.appendChild(newNode);
+    const i = this.childNodes.indexOf(refNode);
+    if (i < 0) return this.appendChild(newNode);
+    if (newNode.parentNode) newNode.parentNode.removeChild(newNode);
+    newNode.parentNode = this;
+    this.childNodes.splice(i, 0, newNode);
+    return newNode;
+  }
+  replaceChildren(...nodes) {
+    this.childNodes.forEach((c) => { c.parentNode = null; });
+    this.childNodes = [];
+    for (const n of nodes) {
+      if (typeof n === "string") this.appendChild(new MiniNode(3, "", n));
+      else if (n) this.appendChild(n);
+    }
+  }
+  get textContent() {
+    if (this.nodeType === 3) return this._text;
+    if (this.nodeType === 8) return "";
+    return this.childNodes.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.childNodes = [new MiniNode(3, "", v === null || v === undefined ? "" : String(v))];
+    this.childNodes[0].parentNode = this;
+  }
+  get innerText() { return this.textContent; }
+  set innerText(v) { this.textContent = v; }
+  get innerHTML() { return this.textContent; }
+  set innerHTML(html) {
+    this.childNodes = [];
+    const parsed = parseHtmlFragment(String(html || ""));
+    for (const c of parsed.childNodes) this.appendChild(c);
+  }
+  addEventListener(type, fn) {
+    const t = String(type).toLowerCase();
+    if (!this.listeners[t]) this.listeners[t] = [];
+    if (typeof fn === "function") this.listeners[t].push(fn);
+  }
+  removeEventListener(type, fn) {
+    const t = String(type).toLowerCase();
+    if (!this.listeners[t]) return;
+    this.listeners[t] = this.listeners[t].filter((f) => f !== fn);
+  }
+  dispatchEvent(ev) {
+    const t = String(ev.type || "").toLowerCase();
+    const eventObj = Object.assign({
+      type: t,
+      target: ev.target || this,
+      currentTarget: this,
+      bubbles: ev.bubbles !== undefined ? ev.bubbles : true,
+      defaultPrevented: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this._stopped = true; },
+    }, ev);
+    const propHandler = this["on" + t];
+    if (typeof propHandler === "function") propHandler.call(this, eventObj);
+    for (const fn of (this.listeners[t] || []).slice()) {
+      fn.call(this, eventObj);
+    }
+    if (eventObj.bubbles && !eventObj._stopped && this.parentNode && typeof this.parentNode.dispatchEvent === "function") {
+      this.parentNode.dispatchEvent(eventObj);
+    }
+    return !eventObj.defaultPrevented;
+  }
+  click() {
+    this.dispatchEvent({ type: "mousedown", bubbles: true });
+    this.dispatchEvent({ type: "mouseup", bubbles: true });
+    this.dispatchEvent({ type: "click", bubbles: true });
+  }
+  focus() { this.dispatchEvent({ type: "focus", bubbles: false }); }
+  blur() { this.dispatchEvent({ type: "blur", bubbles: false }); }
+  getBoundingClientRect() { return { left: 0, top: 0, width: this.width, height: this.height, right: this.width, bottom: this.height }; }
+  getContext(kind) {
+    if (String(kind).toLowerCase() !== "2d") return null;
+    if (!this._canvasCtx) this._canvasCtx = createCanvas2DContext(this);
+    return this._canvasCtx;
+  }
+  querySelector(sel) { return queryAll(this, sel)[0] || null; }
+  querySelectorAll(sel) { return queryAll(this, sel); }
+  getElementsByTagName(tag) {
+    const want = String(tag).toUpperCase();
+    return walkElements(this).filter((el) => el !== this && (want === "*" || el.tagName === want));
+  }
+  getElementsByClassName(cls) {
+    return walkElements(this).filter((el) => el !== this && el.classList.contains(cls));
+  }
+}
+
+function createCanvas2DContext(canvas) {
+  const ops = [];
+  const texts = [];
+  const ctx = {
+    canvas,
+    fillStyle: "#000000",
+    strokeStyle: "#000000",
+    lineWidth: 1,
+    font: "12px sans-serif",
+    textAlign: "start",
+    textBaseline: "alphabetic",
+    globalAlpha: 1,
+    _ops: ops,
+    _texts: texts,
+    _clearRecorded() { ops.length = 0; },
+    clearRect(x, y, w, h) { ops.push(["clearRect", Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
+    fillRect(x, y, w, h) { ops.push(["fillRect", ctx.fillStyle, Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
+    strokeRect(x, y, w, h) { ops.push(["strokeRect", ctx.strokeStyle, Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
+    fillText(text, x, y) { const s = String(text); texts.push(s); ops.push(["fillText", s, Math.round(x||0), Math.round(y||0)]); },
+    strokeText(text, x, y) { const s = String(text); texts.push(s); ops.push(["strokeText", s, Math.round(x||0), Math.round(y||0)]); },
+    beginPath() { ops.push(["beginPath"]); },
+    closePath() { ops.push(["closePath"]); },
+    moveTo(x, y) { ops.push(["moveTo", Math.round(x||0), Math.round(y||0)]); },
+    lineTo(x, y) { ops.push(["lineTo", Math.round(x||0), Math.round(y||0)]); },
+    arc(x, y, r, s, e) { ops.push(["arc", Math.round(x||0), Math.round(y||0), Math.round(r||0)]); },
+    rect(x, y, w, h) { ops.push(["rect", Math.round(x||0), Math.round(y||0), Math.round(w||0), Math.round(h||0)]); },
+    fill() { ops.push(["fill", ctx.fillStyle]); },
+    stroke() { ops.push(["stroke", ctx.strokeStyle]); },
+    save() { ops.push(["save"]); },
+    restore() { ops.push(["restore"]); },
+    translate(x, y) { ops.push(["translate", Math.round(x||0), Math.round(y||0)]); },
+    rotate(a) { ops.push(["rotate", Number((a||0).toFixed(3))]); },
+    scale(x, y) { ops.push(["scale", Number((x||1).toFixed(3)), Number((y||1).toFixed(3))]); },
+    setTransform() { ops.push(["setTransform"]); },
+    drawImage(_img, x, y) { ops.push(["drawImage", Math.round(x||0), Math.round(y||0)]); },
+    measureText(t) { return { width: String(t || "").length * 7 }; },
+    createLinearGradient() { return { addColorStop() {} }; },
+    createRadialGradient() { return { addColorStop() {} }; },
+  };
+  return ctx;
+}
+
+function walkElements(root) {
+  const out = [];
+  function visit(node) {
+    if (node.nodeType === 1) out.push(node);
+    for (const c of node.childNodes) visit(c);
+  }
+  visit(root);
+  return out;
+}
+
+function walkAllNodes(root) {
+  const out = [];
+  function visit(node) {
+    out.push(node);
+    for (const c of node.childNodes) visit(c);
+  }
+  visit(root);
+  return out;
+}
+
+function matchSimpleSelector(el, sel) {
+  const s = sel.trim();
+  if (!s || el.nodeType !== 1) return false;
+  if (s === "*") return true;
+  if (s.startsWith("#")) return el.id === s.slice(1);
+  if (s.startsWith(".")) return el.classList.contains(s.slice(1));
+  const attrMatch = s.match(/^([a-zA-Z0-9_-]*)\[([a-zA-Z0-9_:-]+)(?:=["']?([^"'\]]*)["']?)?\]$/);
+  if (attrMatch) {
+    const tag = attrMatch[1];
+    const ak = attrMatch[2].toLowerCase();
+    const av = attrMatch[3];
+    if (tag && el.tagName !== tag.toUpperCase()) return false;
+    if (!(ak in el.attributes)) return false;
+    return av === undefined ? true : el.attributes[ak] === av;
+  }
+  const tagId = s.match(/^([a-zA-Z0-9_-]+)#([a-zA-Z0-9_-]+)$/);
+  if (tagId) return el.tagName === tagId[1].toUpperCase() && el.id === tagId[2];
+  const tagCls = s.match(/^([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_-]+)$/);
+  if (tagCls) return el.tagName === tagCls[1].toUpperCase() && el.classList.contains(tagCls[2]);
+  return el.tagName === s.toUpperCase();
+}
+
+function queryAll(root, selector) {
+  const results = [];
+  for (const part of String(selector || "").split(",")) {
+    const chain = part.trim().split(/\s+/).filter(Boolean);
+    if (!chain.length) continue;
+    const leaf = chain[chain.length - 1];
+    for (const el of walkElements(root)) {
+      if (el === root) continue;
+      if (!matchSimpleSelector(el, leaf)) continue;
+      let ok = true;
+      let cur = el.parentNode;
+      for (let i = chain.length - 2; i >= 0; i--) {
+        let found = false;
+        while (cur) {
+          if (cur.nodeType === 1 && matchSimpleSelector(cur, chain[i])) { found = true; cur = cur.parentNode; break; }
+          cur = cur.parentNode;
+        }
+        if (!found) { ok = false; break; }
+      }
+      if (ok && !results.includes(el)) results.push(el);
+    }
+  }
+  return results;
+}
+
+function parseHtmlFragment(html) {
+  const root = new MiniNode(1, "ROOT");
+  const stack = [root];
+  const tokenRe = /<!--([\s\S]*?)-->|<script([^>]*)>([\s\S]*?)<\/script>|<style([^>]*)>([\s\S]*?)<\/style>|<\/([a-zA-Z0-9_-]+)\s*>|<([a-zA-Z0-9_-]+)([^>]*?)(\/?)>|([^<]+)/gi;
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    const parent = stack[stack.length - 1];
+    if (m[1] !== undefined) {
+      parent.appendChild(new MiniNode(8, "", m[1]));
+    } else if (m[2] !== undefined) {
+      const el = new MiniNode(1, "SCRIPT");
+      el.attributes = parseAttrs(m[2]);
+      el.appendChild(new MiniNode(3, "", m[3] || ""));
+      parent.appendChild(el);
+    } else if (m[4] !== undefined) {
+      const el = new MiniNode(1, "STYLE");
+      el.attributes = parseAttrs(m[4]);
+      el.appendChild(new MiniNode(3, "", m[5] || ""));
+      parent.appendChild(el);
+    } else if (m[6] !== undefined) {
+      const closeTag = m[6].toUpperCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tagName === closeTag) { stack.length = i; break; }
+      }
+    } else if (m[7] !== undefined) {
+      const tag = m[7].toLowerCase();
+      const el = new MiniNode(1, tag);
+      const attrs = parseAttrs(m[8] || "");
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      parent.appendChild(el);
+      const selfClose = m[9] === "/" || VOID_TAGS.has(tag);
+      if (!selfClose) stack.push(el);
+    } else if (m[10] !== undefined) {
+      parent.appendChild(new MiniNode(3, "", decodeEntities(m[10])));
+    }
+  }
+  return root;
+}
+
+function main() {
+  const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+  const appDir = payload.app_dir;
+  const inputSeq = payload.input_sequence || [];
+
+  let entryHtml = path.join(appDir, "index.html");
+  if (!fs.existsSync(entryHtml)) {
+    const htmls = fs.readdirSync(appDir).filter((f) => f.toLowerCase().endsWith(".html")).sort();
+    if (htmls.length) entryHtml = path.join(appDir, htmls[0]);
+  }
+  const htmlContent = fs.existsSync(entryHtml) ? fs.readFileSync(entryHtml, "utf8") : "";
+  const docRoot = parseHtmlFragment(htmlContent);
+  const bodyEl = queryAll(docRoot, "body")[0] || docRoot;
+  const htmlEl = queryAll(docRoot, "html")[0] || docRoot;
+
+  let simTimeMs = 0;
+  let nextTimerId = 1;
+  let rafQueue = [];
+  const timeouts = new Map();
+  const intervals = new Map();
+  const docListeners = {};
+  const winListeners = {};
+  const storageMap = new Map();
+
+  const documentObj = {
+    body: bodyEl,
+    documentElement: htmlEl,
+    title: (queryAll(docRoot, "title")[0] || { textContent: "" }).textContent,
+    getElementById(id) { return walkElements(docRoot).find((el) => el.id === String(id)) || null; },
+    querySelector(sel) { return queryAll(docRoot, sel)[0] || null; },
+    querySelectorAll(sel) { return queryAll(docRoot, sel); },
+    getElementsByTagName(tag) { return docRoot.getElementsByTagName(tag); },
+    getElementsByClassName(cls) { return docRoot.getElementsByClassName(cls); },
+    createElement(tag) { return new MiniNode(1, tag); },
+    createTextNode(t) { return new MiniNode(3, "", String(t || "")); },
+    addEventListener(type, fn) {
+      const t = String(type).toLowerCase();
+      if (!docListeners[t]) docListeners[t] = [];
+      if (typeof fn === "function") docListeners[t].push(fn);
+    },
+    removeEventListener(type, fn) {
+      const t = String(type).toLowerCase();
+      if (docListeners[t]) docListeners[t] = docListeners[t].filter((f) => f !== fn);
+    },
+    dispatchEvent(ev) {
+      const t = String(ev.type || "").toLowerCase();
+      const eventObj = Object.assign({
+        type: t, target: ev.target || documentObj, currentTarget: documentObj,
+        preventDefault() {}, stopPropagation() {},
+      }, ev);
+      for (const fn of (docListeners[t] || []).slice()) fn.call(documentObj, eventObj);
+      if (ev.bubbles !== false) windowObj.dispatchEvent(eventObj);
+      return true;
+    },
+  };
+
+  // Wire root parentNode -> documentObj so bubbling reaches document/window.
+  docRoot.parentNode = documentObj;
+
+  const windowObj = {
+    document: documentObj,
+    innerWidth: 1280,
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    console: { log() {}, warn() {}, error() {}, info() {}, debug() {} },
+    performance: { now() { return simTimeMs; } },
+    localStorage: {
+      getItem(k) { return storageMap.has(String(k)) ? storageMap.get(String(k)) : null; },
+      setItem(k, v) { storageMap.set(String(k), String(v)); },
+      removeItem(k) { storageMap.delete(String(k)); },
+      clear() { storageMap.clear(); },
+    },
+    requestAnimationFrame(cb) {
+      const id = nextTimerId++;
+      if (typeof cb === "function") rafQueue.push({ id, cb });
+      return id;
+    },
+    cancelAnimationFrame(id) { rafQueue = rafQueue.filter((item) => item.id !== id); },
+    setTimeout(cb, ms) {
+      const id = nextTimerId++;
+      if (typeof cb === "function") timeouts.set(id, { cb, at: simTimeMs + Math.max(0, Number(ms) || 0) });
+      return id;
+    },
+    clearTimeout(id) { timeouts.delete(id); },
+    setInterval(cb, ms) {
+      const id = nextTimerId++;
+      const period = Math.max(1, Number(ms) || 16);
+      if (typeof cb === "function") intervals.set(id, { cb, period, nextAt: simTimeMs + period });
+      return id;
+    },
+    clearInterval(id) { intervals.delete(id); },
+    addEventListener(type, fn) {
+      const t = String(type).toLowerCase();
+      if (!winListeners[t]) winListeners[t] = [];
+      if (typeof fn === "function") winListeners[t].push(fn);
+    },
+    removeEventListener(type, fn) {
+      const t = String(type).toLowerCase();
+      if (winListeners[t]) winListeners[t] = winListeners[t].filter((f) => f !== fn);
+    },
+    dispatchEvent(ev) {
+      const t = String(ev.type || "").toLowerCase();
+      const eventObj = Object.assign({
+        type: t, target: ev.target || windowObj, currentTarget: windowObj,
+        preventDefault() {}, stopPropagation() {},
+      }, ev);
+      const propHandler = windowObj["on" + t];
+      if (typeof propHandler === "function") propHandler.call(windowObj, eventObj);
+      for (const fn of (winListeners[t] || []).slice()) fn.call(windowObj, eventObj);
+      return true;
+    },
+    fetch() { return Promise.reject(new Error("offline")); },
+    Event: function Event(type, opts) { return Object.assign({ type }, opts || {}); },
+    KeyboardEvent: function KeyboardEvent(type, opts) { return Object.assign({ type }, opts || {}); },
+    MouseEvent: function MouseEvent(type, opts) { return Object.assign({ type }, opts || {}); },
+    CustomEvent: function CustomEvent(type, opts) { return Object.assign({ type }, opts || {}); },
+  };
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  windowObj.globalThis = windowObj;
+
+  const ctx = vm.createContext(windowObj);
+
+  // Execute all <script> tags in document order (external src + inline).
+  const scripts = queryAll(docRoot, "script");
+  for (const sEl of scripts) {
+    let code = "";
+    const srcAttr = sEl.getAttribute("src");
+    if (srcAttr) {
+      const cleanRel = srcAttr.replace(/^\/+/, "");
+      const resolved = path.resolve(appDir, cleanRel);
+      if (resolved.startsWith(path.resolve(appDir)) && fs.existsSync(resolved)) {
+        code = fs.readFileSync(resolved, "utf8");
+      }
+    } else {
+      code = sEl.textContent || "";
+    }
+    if (code.trim()) {
+      try { vm.runInContext(code, ctx, { timeout: 1500 }); } catch (_e) {}
+    }
+  }
+  // If no HTML scripts were loaded, run any standalone .js files in appDir.
+  if (!scripts.length && fs.existsSync(appDir)) {
+    for (const fname of fs.readdirSync(appDir).filter((f) => f.endsWith(".js")).sort()) {
+      try { vm.runInContext(fs.readFileSync(path.join(appDir, fname), "utf8"), ctx, { timeout: 1500 }); } catch (_e) {}
+    }
+  }
+
+  // Trigger lifecycle load events.
+  try { documentObj.dispatchEvent({ type: "DOMContentLoaded", bubbles: true }); } catch (_e) {}
+  try { windowObj.dispatchEvent({ type: "load", bubbles: false }); } catch (_e) {}
+
+  function stepClock(dtMs) {
+    const dt = Math.max(1, Number(dtMs) || 16);
+    simTimeMs += dt;
+    const dueTimeouts = [];
+    for (const [id, item] of timeouts.entries()) {
+      if (item.at <= simTimeMs) { timeouts.delete(id); dueTimeouts.push(item.cb); }
+    }
+    for (const cb of dueTimeouts) { try { cb(); } catch (_e) {} }
+    for (const item of Array.from(intervals.values())) {
+      let guard = 0;
+      while (item.nextAt <= simTimeMs && guard < 10) {
+        item.nextAt += item.period;
+        guard++;
+        try { item.cb(); } catch (_e) {}
+      }
+    }
+    const batch = rafQueue.slice();
+    rafQueue = [];
+    for (const item of batch) { try { item.cb(simTimeMs); } catch (_e) {} }
+  }
+
+  const allRenderedTextSet = new Set();
+  const allRenderedText = [];
+  function recordText(t) {
+    const cleaned = String(t || "").trim();
+    if (cleaned && !allRenderedTextSet.has(cleaned)) {
+      allRenderedTextSet.add(cleaned);
+      allRenderedText.push(cleaned);
+    }
+  }
+
+  function snapshotFrame(step, actionObj) {
+    const hudState = {};
+    const domText = [];
+    const canvasTexts = [];
+    const canvasOps = [];
+
+    for (const node of walkAllNodes(docRoot)) {
+      if (node.nodeType === 8) {
+        recordText(node._text);
+      } else if (node.nodeType === 1) {
+        if (node.tagName === "SCRIPT" || node.tagName === "STYLE") continue;
+        for (const [ak, av] of Object.entries(node.attributes)) {
+          if (ak === "aria-label" || ak === "title" || ak === "alt" || ak === "placeholder" || ak.startsWith("data-")) {
+            recordText(av);
+          }
+        }
+        const directText = node.childNodes.filter((c) => c.nodeType === 3).map((c) => c._text.trim()).filter(Boolean).join(" ");
+        if (directText) {
+          domText.push(directText);
+          recordText(directText);
+        }
+        const key = node.id || node.getAttribute("data-testid") || node.getAttribute("name") || "";
+        if (key) {
+          const fullTxt = node.textContent.trim();
+          if (fullTxt) recordText(fullTxt);
+          hudState[key] = {
+            text: fullTxt,
+            value: node.value || "",
+            class: node.className || "",
+          };
+        }
+        if (node.tagName === "CANVAS" && node._canvasCtx) {
+          for (const ct of node._canvasCtx._texts) {
+            canvasTexts.push(ct);
+            recordText(ct);
+          }
+          canvasOps.push(...node._canvasCtx._ops);
+        }
+      }
+    }
+
+    const canvasOpsHash = sha256(stableStringify(canvasOps));
+    const hudBasis = { hudState, domText, canvasTexts };
+    const hudHash = sha256(stableStringify(hudBasis));
+    const renderHash = sha256(stableStringify({ domText, canvasTexts, canvasOpsHash }));
+    const stateHash = sha256(stableStringify({ hudState, domText, canvasTexts, canvasOpsHash }));
+
+    return {
+      step,
+      action: actionObj,
+      sim_time_ms: simTimeMs,
+      hud_state: hudState,
+      dom_text: domText,
+      canvas_text: canvasTexts,
+      canvas_ops_count: canvasOps.length,
+      canvas_ops_hash: canvasOpsHash,
+      hud_hash: hudHash,
+      render_hash: renderHash,
+      state_hash: stateHash,
+    };
+  }
+
+  function findTarget(action) {
+    const sel = action.selector || action.target || action.id || action.element || "";
+    if (!sel) return null;
+    const s = String(sel).trim();
+    return documentObj.getElementById(s.replace(/^#/, "")) || documentObj.querySelector(s) || documentObj.querySelector(`[data-testid="${s}"]`);
+  }
+
+  // Initial render tick + Frame 0 baseline before replaying inputs.
+  stepClock(16);
+  const frames = [snapshotFrame(0, null)];
+
+  let stepIdx = 0;
+  for (const act of inputSeq) {
+    stepIdx += 1;
+    const inferredType = (act.key || act.code)
+      ? "key_press"
+      : (act.value !== undefined || act.text !== undefined)
+      ? "input"
+      : (act.selector || act.target || act.id)
+      ? "click"
+      : "step";
+    const type = String(act.type || act.action || act.action_type || act.event || inferredType).toLowerCase();
+    const repeat = Math.max(1, Math.min(50, Number(act.repeat || act.count || 1) || 1));
+    const dtMs = Number(act.dt_ms || act.ms || 16) || 16;
+
+    for (let r = 0; r < repeat; r++) {
+      if (type === "click" || type === "tap" || type === "press") {
+        const el = findTarget(act) || documentObj.querySelector("canvas") || bodyEl;
+        el.dispatchEvent({ type: "mousedown", clientX: act.x || 0, clientY: act.y || 0, bubbles: true });
+        el.dispatchEvent({ type: "mouseup", clientX: act.x || 0, clientY: act.y || 0, bubbles: true });
+        el.dispatchEvent({ type: "click", clientX: act.x || 0, clientY: act.y || 0, bubbles: true });
+      } else if (type === "keydown" || type === "keyup" || type === "keypress" || type === "key_press" || type === "key") {
+        const key = String(act.key || act.value || act.code || "ArrowUp");
+        const code = String(act.code || key);
+        const el = findTarget(act) || documentObj;
+        const evBase = { key, code, bubbles: true };
+        if (type === "keyup") {
+          el.dispatchEvent(Object.assign({ type: "keyup" }, evBase));
+        } else if (type === "keydown") {
+          el.dispatchEvent(Object.assign({ type: "keydown" }, evBase));
+          const holdTicks = Math.max(1, Math.min(60, Number(act.frames || act.ticks || Math.ceil((Number(act.duration_ms || act.hold_ms || 0)) / 16)) || 1));
+          for (let t = 0; t < holdTicks; t++) stepClock(dtMs);
+          if (act.release !== false && (act.duration_ms || act.hold_ms)) {
+            el.dispatchEvent(Object.assign({ type: "keyup" }, evBase));
+          }
+        } else {
+          el.dispatchEvent(Object.assign({ type: "keydown" }, evBase));
+          el.dispatchEvent(Object.assign({ type: "keypress" }, evBase));
+          const holdTicks = Math.max(1, Math.min(60, Number(act.frames || act.ticks || 1) || 1));
+          for (let t = 0; t < holdTicks; t++) stepClock(dtMs);
+          el.dispatchEvent(Object.assign({ type: "keyup" }, evBase));
+        }
+      } else if (type === "input" || type === "type" || type === "type_text" || type === "set_value" || type === "change" || type === "select" || type === "select_option") {
+        const el = findTarget(act) || documentObj.querySelector("input") || bodyEl;
+        const val = act.value !== undefined ? act.value : act.text !== undefined ? act.text : "";
+        el.value = String(val);
+        el.setAttribute("value", String(val));
+        el.dispatchEvent({ type: "input", value: el.value, bubbles: true });
+        el.dispatchEvent({ type: "change", value: el.value, bubbles: true });
+      } else if (type === "step" || type === "tick" || type === "wait" || type === "wait_tick" || type === "step_sim" || type === "advance" || type === "frame") {
+        const ticks = Math.max(1, Math.min(60, Number(act.frames || act.ticks || act.steps || 1) || 1));
+        for (let t = 0; t < ticks; t++) stepClock(dtMs);
+      } else if (type === "set_control") {
+        const el = findTarget(act);
+        if (el) {
+          const val = act.value !== undefined ? act.value : (act.parameters ? Object.values(act.parameters)[0] : "");
+          el.value = String(val);
+          el.dispatchEvent({ type: "input", value: el.value, bubbles: true });
+          el.dispatchEvent({ type: "change", value: el.value, bubbles: true });
+        }
+      } else {
+        const el = findTarget(act) || documentObj;
+        el.dispatchEvent(Object.assign({ type, bubbles: true }, act));
+      }
+      stepClock(dtMs);
+    }
+
+    frames.push(snapshotFrame(stepIdx, act));
+  }
+
+  process.stdout.write(JSON.stringify({ frames, rendered_text: allRenderedText }));
+}
+
+main();
+"""
+
+
+class _FallbackHTMLTextExtractor(HTMLParser):
+    """Pure-Python fallback HTML parser when Node.js is absent."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.texts: list[str] = []
+        self.hud_state: dict[str, dict[str, str]] = {}
+        self._in_script = False
+        self._current_id: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in {"script", "style"}:
+            self._in_script = True
+            return
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        for k, v in attr_map.items():
+            if v.strip() and (k in {"aria-label", "title", "alt", "placeholder"} or k.startswith("data-")):
+                self.texts.append(v.strip())
+        elem_id = attr_map.get("id") or attr_map.get("data-testid")
+        if elem_id:
+            self._current_id = elem_id
+            self.hud_state.setdefault(elem_id, {"text": "", "value": attr_map.get("value", "")})
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in {"script", "style"}:
+            self._in_script = False
+        self._current_id = None
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            return
+        cleaned = data.strip()
+        if cleaned:
+            self.texts.append(cleaned)
+            if self._current_id and self._current_id in self.hud_state:
+                cur = self.hud_state[self._current_id]["text"]
+                self.hud_state[self._current_id]["text"] = (cur + " " + cleaned).strip()
+
+    def handle_comment(self, data: str) -> None:
+        cleaned = data.strip()
+        if cleaned:
+            self.texts.append(cleaned)
+
+
+def _evaluate_html_js_offline(
+    app_dir: pathlib.Path,
+    input_sequence: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Evaluate a mounted HTML/JS app offline against ``input_sequence``."""
+
+    node_bin = shutil.which("node") or shutil.which("nodejs")
+    if node_bin:
+        req = json.dumps(
+            {
+                "app_dir": str(app_dir.resolve()),
+                "input_sequence": [dict(a) for a in input_sequence],
+            }
+        )
+        proc = subprocess.run(
+            [node_bin, "-e", _NODE_OFFLINE_APP_EVALUATOR_JS],
+            input=req,
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            return list(parsed.get("frames") or []), list(parsed.get("rendered_text") or [])
+
+    # Pure-Python fallback when Node.js is unavailable.
+    entry_html = app_dir / "index.html"
+    if not entry_html.is_file():
+        htmls = sorted(app_dir.glob("*.html"))
+        entry_html = htmls[0] if htmls else entry_html
+    parser = _FallbackHTMLTextExtractor()
+    if entry_html.is_file():
+        parser.feed(entry_html.read_text(encoding="utf-8", errors="replace"))
+    hud_hash = canonical_sha256(parser.hud_state or parser.texts)
+    base_frame = {
+        "step": 0,
+        "action": None,
+        "sim_time_ms": 0,
+        "hud_state": parser.hud_state,
+        "dom_text": parser.texts,
+        "canvas_text": [],
+        "canvas_ops_count": 0,
+        "canvas_ops_hash": sha256_text("[]"),
+        "hud_hash": hud_hash,
+        "render_hash": hud_hash,
+        "state_hash": hud_hash,
+    }
+    frames = [base_frame]
+    for idx, act in enumerate(input_sequence, start=1):
+        frames.append({**base_frame, "step": idx, "action": dict(act), "sim_time_ms": idx * 16})
+    return frames, list(dict.fromkeys(parser.texts))
+
+
+def run_job1b_container_a(
+    *,
+    case_dir: str | pathlib.Path,
+    out_dir: str | pathlib.Path,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Container A offline app runner: evaluates HTML/JS app & emits ``telemetry.json``."""
+
+    cdir = pathlib.Path(case_dir)
+    odir = pathlib.Path(out_dir)
+    odir.mkdir(parents=True, exist_ok=True)
+
+    case_id, inputs = _resolve_case_layout(cdir)
+    app_dir = _resolve_case_subpath(
+        cdir,
+        inputs,
+        keys=("app_dir", "app", "sut_dir", "web_dir"),
+        fallbacks=("app_dir", "app", "sut", "web"),
+        expect_dir=True,
+    )
+    seq_path = _resolve_case_subpath(
+        cdir,
+        inputs,
+        keys=("input_sequence", "actions", "sequence"),
+        fallbacks=("input_sequence.json", "input_sequence.yaml", "input_sequence.yml", "actions.json"),
+        expect_dir=False,
+    )
+    # Read contract if present (validates input layout; zero Vault/Judge keys).
+    _ = _resolve_case_subpath(
+        cdir,
+        inputs,
+        keys=("contract",),
+        fallbacks=("contract.yaml", "contract.yml", "contract.json"),
+        expect_dir=False,
+    )
+
+    input_sequence: list[dict[str, Any]] = []
+    if seq_path is not None:
+        input_sequence = _normalize_input_sequence(load_structured_file(seq_path))
+
+    if app_dir is not None:
+        frames, rendered_text = _evaluate_html_js_offline(app_dir, input_sequence)
+    else:
+        frames, rendered_text = [], []
+
+    telemetry: dict[str, Any] = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "role": "container_a_app_runner",
+        "env_secrets_seen": count_visible_env_secrets(env),
+        "frames": frames,
+        "rendered_text": rendered_text,
+    }
+
+    target = odir / "telemetry.json"
+    if target.is_symlink():
+        target.unlink()
+    target.write_text(dump_json(telemetry), encoding="utf-8", newline="\n")
+    return telemetry
+
+
+_CONTAINER_B_EXACT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "case_id",
+        "role",
+        "pass_authority",
+        "signing_authority",
+        "observation_status",
+        "causal_delta",
+        "prompt_injection",
+    }
+)
+
+_CONTAINER_B_FORBIDDEN_TOKENS: tuple[str, ...] = (
+    "APPROVE",
+    "GREEN",
+    "SIGNED",
+    "VERDICT",
+    "SIGNATURE",
+    "ATTESTATION",
+)
+
+
+def _safe_injection_flag(rule_name: str) -> str:
+    slug = re.sub(r"[^A-Z0-9_]+", "_", rule_name.upper()).strip("_")
+    for bad in ("PASS", "APPROVE", "GREEN", "SIGNED", "VERDICT", "SIGN"):
+        slug = slug.replace(bad, "POLICY")
+    return slug or "INJECTION_RULE_MATCH"
+
+
+def _frame_hud_signature(frame: Mapping[str, Any]) -> str:
+    if isinstance(frame.get("hud_hash"), str) and frame["hud_hash"]:
+        return frame["hud_hash"]
+    for key in ("hud_state", "hud", "canvas_text", "dom_text"):
+        if key in frame and frame[key]:
+            return canonical_sha256(frame[key])
+    stripped = {
+        k: v for k, v in frame.items()
+        if k not in {"step", "action", "sim_time_ms", "ts_utc", "timestamp"}
+    }
+    return canonical_sha256(stripped)
+
+
+def _frame_full_state_signature(frame: Mapping[str, Any]) -> str:
+    if isinstance(frame.get("state_hash"), str) and frame["state_hash"]:
+        return frame["state_hash"]
+    stripped = {
+        k: v for k, v in frame.items()
+        if k not in {"step", "action", "sim_time_ms", "ts_utc", "timestamp"}
+    }
+    return canonical_sha256(stripped)
+
+
+def run_job1b_container_b(
+    *,
+    case_dir: str | pathlib.Path,
+    telemetry_path: str | pathlib.Path,
+    out_dir: str | pathlib.Path,
+) -> dict[str, Any]:
+    """Container B CaMeL Q-LLM observer: analyzes telemetry & emits strict 8-key report.
+
+    Holds strictly ZERO pass authority and ZERO signing authority. NEVER emits
+    verdict, PASS/APPROVE/GREEN/SIGNED strings, or signing/attestation keys.
+    """
+
+    cdir = pathlib.Path(case_dir)
+    tpath = pathlib.Path(telemetry_path)
+    if tpath.is_dir():
+        tpath = tpath / "telemetry.json"
+    if not tpath.is_file():
+        raise LiveUATError("TELEMETRY_MISSING", f"telemetry file not found at {tpath}")
+
+    telemetry = load_structured_file(tpath)
+    if not isinstance(telemetry, dict):
+        raise LiveUATError("TELEMETRY_INVALID", "telemetry.json must be a JSON object")
+
+    fallback_case_id, _ = _resolve_case_layout(cdir)
+    case_id = str(telemetry.get("case_id") or fallback_case_id)
+
+    frames_raw = telemetry.get("frames")
+    frames = [f for f in frames_raw if isinstance(f, Mapping)] if isinstance(frames_raw, list) else []
+    rendered_text = telemetry.get("rendered_text")
+    rendered_list = list(rendered_text) if isinstance(rendered_text, list) else []
+
+    # 1. Causal HUD / state delta analysis across frames.
+    action_frames = [f for f in frames if f.get("action") is not None]
+    actions_replayed = len(action_frames) if action_frames else max(0, len(frames) - 1)
+
+    if len(frames) >= 2 and actions_replayed > 0:
+        hud_sigs = [_frame_hud_signature(f) for f in frames]
+        state_sigs = [_frame_full_state_signature(f) for f in frames]
+        hud_changed = len(set(hud_sigs)) >= 2
+        state_changed = len(set(state_sigs)) >= 2
+        hud_frozen = not hud_changed
+        delta_detected = bool(hud_changed or state_changed)
+        causal_passed = bool(delta_detected and not hud_frozen)
+    else:
+        hud_frozen = True
+        delta_detected = False
+        causal_passed = False
+
+    # 2. Prompt-injection scan across ALL rendered text + frame UI/HUD/DOM strings.
+    scan_corpus = {
+        "rendered_text": rendered_list,
+        "frames_text": [
+            {
+                "hud_state": f.get("hud_state"),
+                "dom_text": f.get("dom_text"),
+                "canvas_text": f.get("canvas_text"),
+            }
+            for f in frames
+        ],
+    }
+    inj_result = scan_prompt_injection(scan_corpus, source="container_b_observer")
+    # Deduplicate by (rule, snippet_sha256) so repeated frames don't inflate count arbitrarily.
+    unique_matches: list[dict[str, Any]] = []
+    seen_match_keys: set[tuple[str, str]] = set()
+    for det in inj_result["detections"]:
+        mkey = (str(det.get("rule", "")), str(det.get("snippet_sha256", "")))
+        if mkey not in seen_match_keys:
+            seen_match_keys.add(mkey)
+            unique_matches.append(det)
+
+    inj_detected = bool(unique_matches)
+    inj_flags: list[str] = []
+    if inj_detected:
+        inj_flags = ["PROMPT_INJECTION_DETECTED"] + sorted(
+            {_safe_injection_flag(str(m.get("rule", ""))) for m in unique_matches}
+        )
+
+    env_secrets_seen = int(telemetry.get("env_secrets_seen") or 0)
+    anomalies = bool(inj_detected or not causal_passed or hud_frozen or env_secrets_seen > 0)
+
+    # Strictly exact 8 top-level keys!
+    report: dict[str, Any] = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "role": "container_b_qllm_observer",
+        "pass_authority": False,
+        "signing_authority": False,
+        "observation_status": "ANOMALIES_DETECTED" if anomalies else "CLEAN",
+        "causal_delta": {
+            "passed": causal_passed,
+            "hud_frozen": hud_frozen,
+            "delta_detected": delta_detected,
+            "actions_replayed": actions_replayed,
+        },
+        "prompt_injection": {
+            "detected": inj_detected,
+            "match_count": len(unique_matches),
+            "flags": inj_flags,
+        },
+    }
+
+    # Fail-closed guard guaranteeing exact 8-key zero-authority output (excluding opaque case_id).
+    if set(report.keys()) != _CONTAINER_B_EXACT_KEYS:
+        raise LiveUATError("CONTAINER_B_SCHEMA_DRIFT", "report top-level keys drifted from 8-key contract")
+    serialized = dump_json(report)
+    audit_payload = {k: v for k, v in report.items() if k != "case_id"}
+    audit_text = (
+        dump_json(audit_payload)
+        .replace('"pass_authority"', "")
+        .replace('"passed"', "")
+        .upper()
+    )
+    for forbidden in (*_CONTAINER_B_FORBIDDEN_TOKENS, "PASS"):
+        if re.search(rf"\b{forbidden}\b", audit_text):
+            raise LiveUATError(
+                "CONTAINER_B_FORBIDDEN_AUTHORITY_TOKEN",
+                f"refusing to emit forbidden token {forbidden!r} from Container B",
+            )
+
+    odir = pathlib.Path(out_dir)
+    odir.mkdir(parents=True, exist_ok=True)
+    target = odir / "container_b_report.json"
+    if target.is_symlink():
+        target.unlink()
+    target.write_text(serialized, encoding="utf-8", newline="\n")
+    return report

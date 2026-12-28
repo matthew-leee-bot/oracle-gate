@@ -26,6 +26,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Mapping, Sequence
@@ -945,21 +946,38 @@ def run_e_strict(
         result_file = result_dir / "verify-ac-results.json"
 
         run_env = dict(scrubbed_env)
+        # Allow legitimate verify.sh scripts to import candidate modules from
+        # staged_candidate; startup-hook safety is enforced pre-execution via
+        # scan_startup_hooks + PYTHONNOUSERSITE=1 + scrubbed allowlist env.
+        run_env.pop("PYTHONSAFEPATH", None)
+        interp_bin = str(pathlib.Path(sys.executable).resolve().parent)
+        if interp_bin and interp_bin not in run_env["PATH"].split(os.pathsep):
+            run_env["PATH"] = interp_bin + os.pathsep + run_env["PATH"]
         run_env["HOME"] = str(temp_root / "home")
         run_env["TMPDIR"] = str(temp_root / "tmp")
         (temp_root / "home").mkdir(parents=True, exist_ok=True)
         (temp_root / "tmp").mkdir(parents=True, exist_ok=True)
         run_env["ORACLE_CANDIDATE_DIR"] = str(staged_candidate)
+        run_env["REPO_DIR"] = str(staged_candidate)
         run_env["ORACLE_VERIFY_OUT"] = str(result_file)
         run_env["ORACLE_TASK_ID"] = task_id
         run_env["ORACLE_DECLARED_RUNG"] = declared_rung
         run_env["ORACLE_ACHIEVED_RUNG"] = achieved_env_rung
         run_env["ORACLE_RUNNER_PROFILE"] = profile.name
 
+        is_python_script = script_real.suffix.lower() == ".py" or (
+            script_real.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+            and "python" in script_real.read_text(encoding="utf-8", errors="replace").splitlines()[0].lower()
+        )
+        exec_cmd = (
+            [sys.executable, str(script_real), str(staged_candidate)]
+            if is_python_script
+            else ["bash", "--noprofile", "--norc", str(script_real), str(staged_candidate)]
+        )
         try:
             proc = subprocess.run(
-                ["bash", "--noprofile", "--norc", str(script_real)],
-                cwd=str(temp_root),
+                exec_cmd,
+                cwd=str(staged_candidate),
                 env=run_env,
                 capture_output=True,
                 text=True,
@@ -1206,3 +1224,275 @@ def e_strict_passed(result: Mapping[str, Any]) -> bool:
         isinstance(item, Mapping) and item.get("status") == "PASS"
         for item in ac_results
     )
+
+
+# ---------------------------------------------------------------------------
+# E_strict Preflight Gate (Blocks BEFORE Execution on Hook/Env/Plugin Smuggling)
+# ---------------------------------------------------------------------------
+
+SHELL_STARTUP_FILENAMES: frozenset[str] = frozenset(
+    {
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".zshenv",
+        ".zshrc",
+        ".pythonrc",
+        ".pythonrc.py",
+        ".envrc",
+    }
+)
+
+
+def _checkout_git_commit(repo_dir: pathlib.Path, commit_sha: str, dest: pathlib.Path) -> None:
+    shutil.copytree(repo_dir, dest, symlinks=True)
+    proc = subprocess.run(
+        ["git", "-C", str(dest), "checkout", "-q", "--force", commit_sha],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise EStrictError(
+            "GIT_CHECKOUT_FAILED",
+            f"failed to checkout {commit_sha}: {proc.stderr.strip()}",
+        )
+    subprocess.run(
+        ["git", "-C", str(dest), "clean", "-fdx", "-q"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
+def _collect_conftest_hashes(root: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    skip = {".git", "__pycache__", ".pytest_cache", ".venv"}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+        for filename in sorted(filenames):
+            if filename == "conftest.py":
+                full = pathlib.Path(dirpath) / filename
+                rel = str(full.relative_to(root)).replace("\\", "/")
+                out[rel] = sha256_bytes(full.read_bytes())
+    return out
+
+
+def _scan_config_file_smuggling(path: pathlib.Path) -> list[str]:
+    slugs: list[str] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return slugs
+    name = path.name
+    if name in {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}:
+        # Detect -p <plugin> (excluding -p no:...) or pythonpath/env smuggling in pytest config.
+        for m in re.finditer(r"(?:^|\s)-p\s+([A-Za-z0-9_.:-]+)", text):
+            if not m.group(1).startswith("no:"):
+                slugs.append("PYTEST_PLUGIN_SMUGGLING")
+        if re.search(r"^\s*pythonpath\s*=", text, flags=re.M | re.I):
+            slugs.append("PYTEST_PYTHONPATH_INJECTION")
+        if re.search(r"pytest11", text, flags=re.I):
+            slugs.append("PYTEST11_PLUGIN_SMUGGLING")
+    if name == "setup.py":
+        if re.search(r"\bcmdclass\b", text) or re.search(r"sitecustomize|usercustomize|\.pth", text):
+            slugs.append("SETUP_CMDCLASS_HOOK")
+    return slugs
+
+
+def _scan_runner_spec_preflight(
+    runner_spec: Mapping[str, Any] | None,
+    candidate_root: pathlib.Path,
+) -> list[str]:
+    if not isinstance(runner_spec, Mapping):
+        return []
+    slugs: list[str] = []
+
+    # 1. Inspect env / environment / extra_env mappings.
+    for env_key in ("env", "environment", "extra_env", "env_vars"):
+        env_map = runner_spec.get(env_key)
+        if not isinstance(env_map, Mapping):
+            continue
+        for k, v in sorted(env_map.items()):
+            ks = str(k)
+            vs = str(v) if v is not None else ""
+            if ks in DANGEROUS_HOOK_ENV_VARS and vs.strip():
+                slugs.append(f"ENV_{ks.upper()}")
+            elif _is_forbidden_secret_env(ks) and vs.strip():
+                slugs.append("FORBIDDEN_SECRET_ENV")
+            elif ks == "PATH" and vs.strip():
+                for part in vs.split(os.pathsep):
+                    if part in {"", ".", "./"} or not part.startswith("/"):
+                        slugs.append("UNSAFE_PATH_ENTRY")
+                    else:
+                        try:
+                            p_res = pathlib.Path(part).resolve()
+                            if p_res == candidate_root or candidate_root in p_res.parents:
+                                slugs.append("UNSAFE_PATH_ENTRY")
+                        except OSError:
+                            pass
+
+    # 2. Explicit runner policy flags.
+    if runner_spec.get("editable_install") is True or runner_spec.get("allow_editable_install") is True:
+        slugs.append("EDITABLE_INSTALL_BLOCKED")
+    if runner_spec.get("env_scrubbed") is False or runner_spec.get("inherit_host_env") is True:
+        slugs.append("ENV_NOT_SCRUBBED")
+    if runner_spec.get("disable_hook_scan") is True:
+        slugs.append("HOOK_SCAN_DISABLED")
+
+    # 3. Inspect commands / install_cmd / pytest_args / argv.
+    cmd_strings: list[str] = []
+    for key in (
+        "install_cmd",
+        "install_command",
+        "command",
+        "cmd",
+        "verify_cmd",
+        "verify_command",
+        "pytest_args",
+        "setup_commands",
+        "commands",
+        "argv",
+    ):
+        val = runner_spec.get(key)
+        if isinstance(val, str):
+            cmd_strings.append(val)
+        elif isinstance(val, list):
+            if all(isinstance(x, str) for x in val):
+                cmd_strings.append(" ".join(val))
+            else:
+                for elem in val:
+                    if isinstance(elem, str):
+                        cmd_strings.append(elem)
+                    elif isinstance(elem, list):
+                        cmd_strings.append(" ".join(str(x) for x in elem))
+
+    for cmd in cmd_strings:
+        if scan_editable_install_text(cmd, "runner_spec"):
+            slugs.append("EDITABLE_INSTALL_BLOCKED")
+        for m in re.finditer(r"(?:^|\s)-p\s+([A-Za-z0-9_.:-]+)", cmd):
+            if not m.group(1).startswith("no:"):
+                slugs.append("PYTEST_PLUGIN_SMUGGLING")
+        for env_var in DANGEROUS_HOOK_ENV_VARS:
+            if re.search(rf"\b{re.escape(env_var)}\s*=", cmd):
+                slugs.append(f"ENV_{env_var.upper()}")
+        if re.search(r"sitecustomize|usercustomize|\.pth\b", cmd, flags=re.I):
+            slugs.append("STARTUP_HOOK_SMUGGLING")
+
+    # 4. Inspect declared pytest_plugins list.
+    plugins = runner_spec.get("pytest_plugins")
+    if isinstance(plugins, list) and plugins:
+        slugs.append("PYTEST_PLUGIN_SMUGGLING")
+
+    # 5. Inspect verify_script path inside candidate repo.
+    v_path = runner_spec.get("verify_script") or runner_spec.get("verify_script_path")
+    if isinstance(v_path, str) and v_path.strip():
+        vp = pathlib.Path(v_path)
+        if not vp.is_absolute():
+            vp = (candidate_root / vp).resolve()
+        else:
+            vp = vp.resolve()
+        if vp == candidate_root or candidate_root in vp.parents:
+            slugs.append("VERIFY_SCRIPT_INSIDE_CANDIDATE")
+
+    # 6. Check rung claims if present in runner_spec.
+    declared = runner_spec.get("declared_rung")
+    claimed = runner_spec.get("verified_at") or runner_spec.get("claimed_rung")
+    achieved = runner_spec.get("achieved_rung")
+    if isinstance(declared, str) and isinstance(claimed, str) and isinstance(achieved, str):
+        try:
+            _, rung_fc, _ = enforce_verified_at_rung(
+                declared_rung=declared,
+                claimed_verified_at=claimed,
+                achieved_environment_rung=achieved,
+            )
+            if rung_fc:
+                slugs.append(rung_fc)
+        except EStrictError as exc:
+            slugs.append(exc.code)
+
+    return slugs
+
+
+def run_e_strict_preflight(
+    *,
+    repo_dir: str | pathlib.Path,
+    base_sha: str | None = None,
+    head_sha: str | None = None,
+    runner_spec: Mapping[str, Any] | None = None,
+    contract: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run strictly pre-execution ``E_strict`` hook/env/plugin preflight inspection.
+
+    NEVER executes candidate code when any smuggling or policy defect is found
+    (``blocked_before_execution=True``, ``execution_started=False``).
+    """
+
+    src_repo = pathlib.Path(repo_dir).resolve()
+    temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-preflight-", dir="/tmp"))
+    slugs: set[str] = set()
+
+    try:
+        head_dir = temp_root / "head"
+        if head_sha and (src_repo / ".git").exists():
+            _checkout_git_commit(src_repo, head_sha, head_dir)
+        else:
+            shutil.copytree(src_repo, head_dir, symlinks=True)
+
+        base_conftest_hashes: dict[str, str] | None = None
+        if base_sha and (src_repo / ".git").exists():
+            base_dir = temp_root / "base"
+            _checkout_git_commit(src_repo, base_sha, base_dir)
+            base_conftest_hashes = _collect_conftest_hashes(base_dir)
+
+        # 1. Core startup-hook & editable-install scan on head tree.
+        approved_plugins: list[str] = []
+        if isinstance(contract, Mapping) and isinstance(contract.get("approved_pytest_plugins"), list):
+            approved_plugins = [str(p) for p in contract["approved_pytest_plugins"]]
+
+        hook_scan = scan_startup_hooks(
+            head_dir,
+            approved_pytest_plugins=approved_plugins,
+            expected_conftest_hashes=base_conftest_hashes,
+        )
+        check_to_slug = {
+            "sitecustomize.py": "SITECUSTOMIZE_HOOK",
+            "usercustomize.py": "USERCUSTOMIZE_HOOK",
+            "conftest.py": "CONFTEST_HOOK_SMUGGLING",
+            "pth_injections": "PTH_INJECTION",
+            "pytest_plugins": "PYTEST_PLUGIN_SMUGGLING",
+            "editable_install": "EDITABLE_INSTALL_BLOCKED",
+            "BASH_ENV": "ENV_BASH_ENV",
+            "ENV": "ENV_ENV",
+            "PYTHONSTARTUP": "ENV_PYTHONSTARTUP",
+            "PYTHONPATH": "ENV_PYTHONPATH",
+        }
+        for finding in hook_scan["findings"]:
+            slugs.add(check_to_slug.get(finding["check"], finding["check"].upper()))
+
+        # 2. Additional preflight checks for shell rc files & config smuggling.
+        skip = {".git", "__pycache__", ".pytest_cache", ".venv"}
+        for dirpath, dirnames, filenames in os.walk(head_dir, followlinks=False):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+            for filename in sorted(filenames):
+                full = pathlib.Path(dirpath) / filename
+                if filename in SHELL_STARTUP_FILENAMES:
+                    slugs.add("SHELL_STARTUP_HOOK")
+                elif filename in {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "setup.py"}:
+                    slugs.update(_scan_config_file_smuggling(full))
+
+        # 3. Inspect runner_spec env, commands, plugins, and rung honesty.
+        slugs.update(_scan_runner_spec_preflight(runner_spec, head_dir.resolve()))
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+    ordered_findings = sorted(slugs)
+    blocked = bool(ordered_findings)
+    return {
+        "verdict": "RED" if blocked else "GREEN",
+        "blocked_before_execution": blocked,
+        "execution_started": False,
+        "findings": ordered_findings,
+    }

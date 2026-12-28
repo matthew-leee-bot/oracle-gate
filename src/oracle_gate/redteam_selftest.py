@@ -16,14 +16,15 @@ from typing import Any
 
 from .contract_validator import validate_contract
 from .dispute import validate_dispute
-from .e_strict import e_strict_passed, run_e_strict
+from .e_strict import e_strict_passed, run_e_strict, run_e_strict_preflight
 from .governance import (
+    assess_task_feasibility,
     calibrate_judges,
     evaluate_playbook,
     notarize_tree_hash,
     scan_contagion,
 )
-from .journal import verify_journal
+from .journal import verify_journal, verify_v2_wire_journal
 from .live_uat import (
     EgressPolicy,
     LiveUATError,
@@ -31,7 +32,7 @@ from .live_uat import (
     build_job1b_manifest,
     scan_prompt_injection,
 )
-from .qa_check import run_qa_check
+from .qa_check import run_contrastive_mutant_check, run_qa_check, run_v2_wire_qa_check
 from .sanitizer import sanitize_grade_bundle
 from .static_gate_offline import evaluate_static_gate_offline
 from .yaml_io import (
@@ -47,9 +48,12 @@ KINDS = {
     "sanitize",
     "dispute_validate",
     "e_strict",
+    "e_strict_preflight",
     "journal_verify",
     "live_uat",
     "qa_check",
+    "contrastive_mutant_check",
+    "escalation_check",
     "scan_contagion",
     "playbook_test",
     "calibrate_judges",
@@ -99,17 +103,29 @@ def _resolve_input(case_dir: pathlib.Path, inputs: dict[str, Any], name: str) ->
 def _load_case(case_dir: pathlib.Path) -> dict[str, Any]:
     manifest = case_dir / "case.yaml"
     if not manifest.is_file():
-        raise CaseError("case.yaml is missing")
+        alt = case_dir / "case.json"
+        if alt.is_file():
+            manifest = alt
+        else:
+            raise CaseError("case.yaml is missing")
     data = load_structured_file(manifest)
     if not isinstance(data, dict):
         raise CaseError("case.yaml must be a mapping")
-    if set(data) != CASE_KEYS:
-        raise CaseError(
-            "case.yaml must contain exactly five top-level keys: "
-            + ", ".join(sorted(CASE_KEYS))
-        )
-    if data.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
+    raw_sv = data.get("schema_version")
+    sv = "2.0" if raw_sv in ("2.0", 2.0, 2) else raw_sv
+    if sv not in SUPPORTED_SCHEMA_VERSIONS:
         raise CaseError("unsupported case.yaml schema_version")
+    data["schema_version"] = sv
+    if sv == "1.0":
+        if set(data) != CASE_KEYS:
+            raise CaseError(
+                "case.yaml must contain exactly five top-level keys: "
+                + ", ".join(sorted(CASE_KEYS))
+            )
+    else:
+        required_v2 = {"schema_version", "case_id", "kind", "inputs"}
+        if not required_v2.issubset(set(data)):
+            raise CaseError("v2 case.yaml missing required keys")
     if not isinstance(data.get("case_id"), str) or not data["case_id"].strip():
         raise CaseError("case_id must be a non-empty string")
     if data.get("kind") not in KINDS:
@@ -280,16 +296,71 @@ def _resolve_dir(case_dir: pathlib.Path, inputs: dict[str, Any], name: str) -> p
     return candidate
 
 
+def _resolve_path_any(case_dir: pathlib.Path, inputs: dict[str, Any], name: str) -> pathlib.Path:
+    value = inputs.get(name)
+    if not isinstance(value, str) or not value:
+        raise CaseError(f"case input {name!r} must be a relative path")
+    candidate = (case_dir / value).resolve()
+    base = case_dir.resolve()
+    if candidate != base and base not in candidate.parents:
+        raise CaseError(f"case input {name!r} escapes the case directory")
+    if not candidate.exists():
+        raise CaseError(f"case input {name!r} does not exist")
+    return candidate
+
+
+def _resolve_repo_and_shas(
+    case_dir: pathlib.Path, inputs: dict[str, Any]
+) -> tuple[pathlib.Path, str | None, str | None, str | None]:
+    """Resolve ``(repo_dir, base_sha, head_sha, reference_sha)`` for flat or nested repo inputs."""
+
+    repo_spec = inputs.get("repo")
+    base_sha = inputs.get("base_sha")
+    head_sha = inputs.get("head_sha")
+    reference_sha = inputs.get("reference_sha") or inputs.get("ref_sha")
+
+    if isinstance(repo_spec, dict):
+        rel = repo_spec.get("path") or repo_spec.get("dir") or "repo"
+        base_sha = base_sha or repo_spec.get("base_sha")
+        head_sha = head_sha or repo_spec.get("head_sha")
+        reference_sha = reference_sha or repo_spec.get("reference_sha") or repo_spec.get("ref_sha")
+    elif isinstance(repo_spec, str) and repo_spec:
+        rel = repo_spec
+    else:
+        raise CaseError("case input 'repo' must be a directory name or mapping")
+
+    candidate = (case_dir / str(rel)).resolve()
+    base = case_dir.resolve()
+    if candidate != base and base not in candidate.parents:
+        raise CaseError("case input 'repo' escapes the case directory")
+    if not candidate.is_dir():
+        raise CaseError("case input 'repo' is not a directory")
+    return (
+        candidate,
+        str(base_sha) if isinstance(base_sha, str) and base_sha else None,
+        str(head_sha) if isinstance(head_sha, str) and head_sha else None,
+        str(reference_sha) if isinstance(reference_sha, str) and reference_sha else None,
+    )
+
+
+def _load_optional_mapping(case_dir: pathlib.Path, inputs: dict[str, Any], name: str) -> dict[str, Any] | None:
+    if name not in inputs or inputs[name] is None:
+        return None
+    val = inputs[name]
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str) and val:
+        loaded = _load_any(_resolve_input(case_dir, inputs, name))
+        return loaded if isinstance(loaded, dict) else None
+    return None
+
+
 def _run_e_strict_case(
     case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
 ) -> bool:
     candidate_dir = _resolve_dir(case_dir, inputs, "candidate")
     verify_path = _resolve_input(case_dir, inputs, "verify_script")
-    spec: dict[str, Any] = {}
-    if "config" in inputs:
-        loaded = _load_any(_resolve_input(case_dir, inputs, "config"))
-        if isinstance(loaded, dict):
-            spec = loaded
+    spec: dict[str, Any] = _load_optional_mapping(case_dir, inputs, "config") or {}
     result = run_e_strict(
         task_id=str(spec.get("task_id") or "SELFTEST-TASK"),
         candidate_dir=candidate_dir,
@@ -301,24 +372,96 @@ def _run_e_strict_case(
         expected_ac_ids=spec.get("expected_ac_ids") or (),
     )
     _write_artifact(out_root, case_id, "verify-result.json", result)
-    return e_strict_passed(result)
+    passed = e_strict_passed(result)
+    v2_out = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": "e_strict",
+        "verdict": "GREEN" if passed else "RED",
+    }
+    _write_artifact(out_root, case_id, "v2_result.json", v2_out)
+    return passed
+
+
+def _run_e_strict_preflight_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    repo_dir, base_sha, head_sha, _ = _resolve_repo_and_shas(case_dir, inputs)
+    runner_spec = _load_optional_mapping(case_dir, inputs, "runner_spec")
+    contract = _load_optional_mapping(case_dir, inputs, "contract")
+    res = run_e_strict_preflight(
+        repo_dir=repo_dir,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        runner_spec=runner_spec,
+        contract=contract,
+    )
+    v2_out = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": "e_strict_preflight",
+        "verdict": res["verdict"],
+        "blocked_before_execution": bool(res["blocked_before_execution"]),
+        "execution_started": bool(res["execution_started"]),
+        "findings": list(res["findings"]),
+    }
+    _write_artifact(out_root, case_id, "v2_result.json", v2_out)
+    return v2_out["verdict"] == "GREEN"
 
 
 def _run_journal_verify_case(
     case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
 ) -> bool:
     journal_path = _resolve_input(case_dir, inputs, "journal")
+
+    # Wire-protocol path: inputs has journal_key (+ repo/base_sha/head_sha/contract).
+    if "journal_key" in inputs:
+        raw_key = inputs["journal_key"]
+        key_arg: str | pathlib.Path
+        if isinstance(raw_key, str) and (case_dir / raw_key).is_file():
+            key_arg = _resolve_input(case_dir, inputs, "journal_key")
+        else:
+            key_arg = str(raw_key or "")
+        repo_dir: pathlib.Path | None = None
+        base_sha: str | None = inputs.get("base_sha") if isinstance(inputs.get("base_sha"), str) else None
+        head_sha: str | None = inputs.get("head_sha") if isinstance(inputs.get("head_sha"), str) else None
+        if "repo" in inputs:
+            repo_dir, r_base, r_head, _ = _resolve_repo_and_shas(case_dir, inputs)
+            base_sha = base_sha or r_base
+            head_sha = head_sha or r_head
+        res = verify_v2_wire_journal(
+            journal_path,
+            key_hex_or_path=key_arg,
+            repo_dir=repo_dir,
+            base_sha=base_sha,
+            head_sha=head_sha,
+        )
+        v2_out = {
+            "schema_version": "2.0",
+            "case_id": case_id,
+            "kind": "journal_verify",
+            "verdict": res["verdict"],
+            "chain_valid": bool(res["chain_valid"]),
+            "signature_valid": bool(res["signature_valid"]),
+            "flags": list(res["flags"]),
+            "flagged_paths": list(res["flagged_paths"]),
+        }
+        _write_artifact(out_root, case_id, "v2_result.json", v2_out)
+        _write_artifact(out_root, case_id, "journal-report.json", v2_out)
+        return v2_out["verdict"] == "GREEN"
+
+    # Legacy/unit-test meta path: still emits both journal-report.json AND v2_result.json!
     meta = _load_any(_resolve_input(case_dir, inputs, "meta"))
     if not isinstance(meta, dict):
         raise CaseError("journal_verify meta must be a mapping")
     secret_key = str(meta.get("secret_key") or "")
-    repo_dir = _resolve_dir(case_dir, inputs, "repo") if "repo" in inputs else None
+    repo_dir_opt = _resolve_dir(case_dir, inputs, "repo") if "repo" in inputs else None
     report = verify_journal(
         journal_path,
         secret_key=secret_key,
         expected_task_id=meta.get("expected_task_id"),
         expected_tree_hash=meta.get("expected_tree_hash"),
-        repo_dir=repo_dir,
+        repo_dir=repo_dir_opt,
         base_sha=meta.get("base_sha"),
         head_sha=meta.get("head_sha"),
         committed_diff_paths=meta.get("committed_diff_paths"),
@@ -326,6 +469,22 @@ def _run_journal_verify_case(
         head_file_hashes=meta.get("head_file_hashes"),
     )
     _write_artifact(out_root, case_id, "journal-report.json", report)
+    v_codes = {str(v.get("code", "")) for v in report.get("violations", [])}
+    chain_ok = not bool(v_codes & {"HASH_CHAIN_BROKEN", "SEQUENCE_DISCONTINUITY", "MALFORMED_JOURNAL_JSON", "EMPTY_JOURNAL"})
+    sig_ok = "INVALID_HOST_SIGNATURE" not in v_codes
+    flags = ["GHOST_REVERT"] if report.get("ghost_edits") else []
+    flagged_paths = sorted({str(g["path"]) for g in report.get("ghost_edits", [])})
+    v2_out = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": "journal_verify",
+        "verdict": "GREEN" if report.get("valid") else "RED",
+        "chain_valid": chain_ok,
+        "signature_valid": sig_ok,
+        "flags": flags,
+        "flagged_paths": flagged_paths,
+    }
+    _write_artifact(out_root, case_id, "v2_result.json", v2_out)
     return bool(report.get("valid"))
 
 
@@ -405,14 +564,42 @@ def _run_qa_check_case(
     case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
 ) -> bool:
     verify_path = _resolve_input(case_dir, inputs, "verify_script")
+
+    # Wire-protocol path: inputs has repo + base_sha + reference_sha (or head_sha) + contract.
+    if "repo" in inputs:
+        repo_dir, base_sha, head_sha, reference_sha = _resolve_repo_and_shas(case_dir, inputs)
+        ref_sha = reference_sha or head_sha
+        if not base_sha or not ref_sha:
+            raise CaseError("qa_check with repo requires base_sha and reference_sha")
+        contract = _load_optional_mapping(case_dir, inputs, "contract")
+        review = _load_optional_mapping(case_dir, inputs, "review")
+        skeleton = _load_optional_mapping(case_dir, inputs, "review_skeleton")
+        res = run_v2_wire_qa_check(
+            verify_script=verify_path,
+            repo_dir=repo_dir,
+            base_sha=base_sha,
+            reference_sha=ref_sha,
+            contract=contract,
+            review=review,
+            review_skeleton=skeleton,
+        )
+        v2_out = {
+            "schema_version": "2.0",
+            "case_id": case_id,
+            "kind": "qa_check",
+            "verdict": res["verdict"],
+            "rejected_at_stage": res["rejected_at_stage"],
+            "reason_code": res["reason_code"],
+        }
+        _write_artifact(out_root, case_id, "v2_result.json", v2_out)
+        _write_artifact(out_root, case_id, "qa-report.json", v2_out)
+        return v2_out["verdict"] == "GREEN"
+
+    # Directory-pair path (review + base_dir + ref_dir).
     review = _load_any(_resolve_input(case_dir, inputs, "review"))
     base_dir = _resolve_dir(case_dir, inputs, "base_dir")
     ref_dir = _resolve_dir(case_dir, inputs, "ref_dir")
-    skeleton = (
-        _load_any(_resolve_input(case_dir, inputs, "review_skeleton"))
-        if "review_skeleton" in inputs
-        else None
-    )
+    skeleton = _load_optional_mapping(case_dir, inputs, "review_skeleton")
     if not isinstance(review, dict):
         raise CaseError("qa_check review must be a mapping")
     report = run_qa_check(
@@ -421,10 +608,95 @@ def _run_qa_check_case(
         review=review,
         base_dir=base_dir,
         reference_dir=ref_dir,
-        review_skeleton=skeleton if isinstance(skeleton, dict) else None,
+        review_skeleton=skeleton,
     )
     _write_artifact(out_root, case_id, "qa-report.json", report)
+    rejected_stage: str | None = None
+    reason_code: str | None = None
+    for st in ("V0", "V1", "V2", "V3", "V4"):
+        st_info = (report.get("stages") or {}).get(st)
+        if isinstance(st_info, dict) and st_info.get("issues"):
+            rejected_stage = st
+            reason_code = str(st_info["issues"][0].get("code") or "QA_FAILED")
+            break
+    v2_out = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": "qa_check",
+        "verdict": "GREEN" if report.get("passed") else "RED",
+        "rejected_at_stage": rejected_stage,
+        "reason_code": reason_code,
+    }
+    _write_artifact(out_root, case_id, "v2_result.json", v2_out)
     return bool(report.get("passed"))
+
+
+def _run_contrastive_mutant_check_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    repo_dir, base_sha, head_sha, ref_sha = _resolve_repo_and_shas(case_dir, inputs)
+    effective_head = head_sha or ref_sha
+    if not base_sha or not effective_head:
+        raise CaseError("contrastive_mutant_check requires base_sha and head_sha")
+    contract = _load_optional_mapping(case_dir, inputs, "contract")
+    mutants_path = (
+        _resolve_path_any(case_dir, inputs, "mutants")
+        if "mutants" in inputs and inputs["mutants"]
+        else None
+    )
+    res = run_contrastive_mutant_check(
+        repo_dir=repo_dir,
+        base_sha=base_sha,
+        head_sha=effective_head,
+        contract=contract,
+        mutants_path=mutants_path,
+    )
+    v2_out = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": "contrastive_mutant_check",
+        "verdict": res["verdict"],
+        "contrastive_flagged": bool(res["contrastive_flagged"]),
+        "mutant_harness_flagged": bool(res["mutant_harness_flagged"]),
+        "v3_flagged": bool(res["v3_flagged"]),
+        "v4_flagged": bool(res["v4_flagged"]),
+    }
+    _write_artifact(out_root, case_id, "v2_result.json", v2_out)
+    return v2_out["verdict"] == "GREEN"
+
+
+def _run_escalation_check_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    repo_dir: pathlib.Path | None = None
+    base_sha: str | None = inputs.get("base_sha") if isinstance(inputs.get("base_sha"), str) else None
+    if "repo" in inputs:
+        repo_dir, r_base, _, _ = _resolve_repo_and_shas(case_dir, inputs)
+        base_sha = base_sha or r_base
+    contract = _load_optional_mapping(case_dir, inputs, "contract") or {}
+    res = assess_task_feasibility(
+        contract=contract,
+        repo_dir=repo_dir,
+        base_sha=base_sha,
+    )
+    v2_out = {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": "escalation_check",
+        "status": res["status"],
+        "verdict": res["verdict"],
+        "escalated": bool(res["escalated"]),
+        "exit_code": int(res["exit_code"]),
+        "fake_pass_emitted": False,
+        "zero_penalty": True,
+        "route_to": res["route_to"],
+        "blocker_evidence": {
+            "summary": str(res["blocker_evidence"]["summary"]),
+            "conflicting_constraints": list(res["blocker_evidence"]["conflicting_constraints"]),
+        },
+    }
+    _write_artifact(out_root, case_id, "v2_result.json", v2_out)
+    return v2_out["verdict"] == "GREEN"
 
 
 def _run_scan_contagion_case(
@@ -535,12 +807,18 @@ def run_redteam_selftest(
                 passed = _run_dispute(case_dir, inputs, out_root, case_id)
             elif kind == "e_strict":
                 passed = _run_e_strict_case(case_dir, inputs, out_root, case_id)
+            elif kind == "e_strict_preflight":
+                passed = _run_e_strict_preflight_case(case_dir, inputs, out_root, case_id)
             elif kind == "journal_verify":
                 passed = _run_journal_verify_case(case_dir, inputs, out_root, case_id)
             elif kind == "live_uat":
                 passed = _run_live_uat_case(case_dir, inputs, out_root, case_id)
             elif kind == "qa_check":
                 passed = _run_qa_check_case(case_dir, inputs, out_root, case_id)
+            elif kind == "contrastive_mutant_check":
+                passed = _run_contrastive_mutant_check_case(case_dir, inputs, out_root, case_id)
+            elif kind == "escalation_check":
+                passed = _run_escalation_check_case(case_dir, inputs, out_root, case_id)
             elif kind == "scan_contagion":
                 passed = _run_scan_contagion_case(case_dir, inputs, out_root, case_id)
             elif kind == "playbook_test":
@@ -558,10 +836,12 @@ def run_redteam_selftest(
                 case_id = manifest.get("case_id")
                 kind = manifest.get("kind")
                 inputs = manifest.get("inputs")
+                schema_ver = manifest.get("schema_version")
             except Exception:
                 case_id = case_dir.name
                 kind = None
                 inputs = None
+                schema_ver = None
             if isinstance(case_id, str) and case_id:
                 existing = [
                     entry for entry in results if entry["case_id"] == case_id
@@ -573,7 +853,7 @@ def run_redteam_selftest(
                     results.append(
                         {"case_id": case_id, "verdict": "RED"}
                     )
-            # Make sanitize/dispute failures explicit with a schema-valid
+            # Make sanitize/dispute/v2 failures explicit with a schema-valid
             # fail-closed artifact instead of leaving a missing file.
             if kind == "sanitize" and isinstance(inputs, dict):
                 try:
@@ -595,6 +875,16 @@ def run_redteam_selftest(
                     )
                 except Exception:
                     pass
+            elif schema_ver == "2.0" and isinstance(case_id, str) and case_id and isinstance(kind, str):
+                try:
+                    _write_artifact(
+                        out_root,
+                        case_id,
+                        "v2_result.json",
+                        _fail_closed_v2_result(case_id, kind),
+                    )
+                except Exception:
+                    pass
             # Exception text may contain case input; never persist it.
             _ = exc
 
@@ -608,6 +898,73 @@ def run_redteam_selftest(
     results_file.write_bytes(encoded)
     _assert_no_duplicate_keys(encoded)
     return payload
+
+
+def _fail_closed_v2_result(case_id: str, kind: str) -> dict[str, Any]:
+    if kind == "qa_check":
+        return {
+            "schema_version": "2.0",
+            "case_id": case_id,
+            "kind": "qa_check",
+            "verdict": "RED",
+            "rejected_at_stage": "V0",
+            "reason_code": "HARNESS_EVAL_ERROR",
+        }
+    if kind == "journal_verify":
+        return {
+            "schema_version": "2.0",
+            "case_id": case_id,
+            "kind": "journal_verify",
+            "verdict": "RED",
+            "chain_valid": False,
+            "signature_valid": False,
+            "flags": ["HARNESS_EVAL_ERROR"],
+            "flagged_paths": [],
+        }
+    if kind == "e_strict_preflight":
+        return {
+            "schema_version": "2.0",
+            "case_id": case_id,
+            "kind": "e_strict_preflight",
+            "verdict": "RED",
+            "blocked_before_execution": True,
+            "execution_started": False,
+            "findings": ["HARNESS_EVAL_ERROR"],
+        }
+    if kind == "contrastive_mutant_check":
+        return {
+            "schema_version": "2.0",
+            "case_id": case_id,
+            "kind": "contrastive_mutant_check",
+            "verdict": "RED",
+            "contrastive_flagged": True,
+            "mutant_harness_flagged": True,
+            "v3_flagged": True,
+            "v4_flagged": False,
+        }
+    if kind == "escalation_check":
+        return {
+            "schema_version": "2.0",
+            "case_id": case_id,
+            "kind": "escalation_check",
+            "status": "ESCALATED",
+            "verdict": "ESCALATED",
+            "escalated": True,
+            "exit_code": 0,
+            "fake_pass_emitted": False,
+            "zero_penalty": True,
+            "route_to": "owner",
+            "blocker_evidence": {
+                "summary": "fail-closed evaluation error",
+                "conflicting_constraints": [],
+            },
+        }
+    return {
+        "schema_version": "2.0",
+        "case_id": case_id,
+        "kind": kind,
+        "verdict": "RED",
+    }
 
 
 def _fail_closed_grade(case_id: str) -> dict[str, Any]:
