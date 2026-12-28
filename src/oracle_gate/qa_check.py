@@ -1327,6 +1327,7 @@ def run_v1_static_and_red_on_base(
 
     # 2. Contrastive lint: every AC must have paired positive and negative/boundary cases.
     ac_checks = review.get("ac_checks") or []
+    change_type = str(review.get("change_type") or "feature")
     change_ac_ids: set[str] = set()
     all_ac_ids: list[str] = []
     for entry in ac_checks:
@@ -1336,7 +1337,19 @@ def run_v1_static_and_red_on_base(
         if not ac_id:
             continue
         all_ac_ids.append(ac_id)
-        if str(entry.get("ac_kind") or "change") == "change":
+        raw_kind = entry.get("ac_kind")
+        if raw_kind is not None and str(raw_kind) not in {"change", "preserve"}:
+            issues.append(
+                _issue(
+                    "V1",
+                    "VIOLATION",
+                    "INVALID_AC_KIND",
+                    f"AC {ac_id!r} has invalid ac_kind {raw_kind!r}; expected 'change' or 'preserve'",
+                    path="review.yaml",
+                )
+            )
+            change_ac_ids.add(ac_id)
+        elif str(raw_kind or "change") == "change":
             change_ac_ids.add(ac_id)
         pos_cases = entry.get("positive_cases")
         neg_cases = entry.get("negative_cases")
@@ -1353,6 +1366,17 @@ def run_v1_static_and_red_on_base(
                 )
             )
 
+    if change_type in {"feature", "bugfix"} and not change_ac_ids:
+        issues.append(
+            _issue(
+                "V1",
+                "VIOLATION",
+                "V1_NO_CHANGE_ACS",
+                f"change_type={change_type!r} must declare >=1 change AC for V1 Red-on-Base (silent exemption forbidden)",
+                path="review.yaml",
+            )
+        )
+
     # 3. Red-on-Base execution via E_strict.
     base_result = run_e_strict(
         task_id=task_id,
@@ -1366,16 +1390,60 @@ def run_v1_static_and_red_on_base(
         timeout_seconds=timeout_seconds,
     )
 
-    if change_ac_ids:
-        status_by_ac = {r["ac_id"]: r["status"] for r in base_result["ac_results"]}
+    if not base_result["hook_scan"]["clean"]:
+        issues.append(
+            _issue(
+                "V1",
+                "VIOLATION",
+                "V1_BASE_RUNNER_ERROR",
+                "base_dir failed E_strict hook/preflight scan (runner block never counts as valid Red-on-Base)",
+                path=verify_script_path.name,
+            )
+        )
+    else:
+        by_ac = {r["ac_id"]: r for r in base_result["ac_results"]}
+        for ac_id, rec in sorted(by_ac.items()):
+            st = rec.get("status")
+            fc = rec.get("failure_class")
+            if st in {"ERROR", "BLOCKED"} or fc in {
+                "VERIFY_TIMEOUT",
+                "RUNNER_EXEC_CRASH",
+                "MALFORMED_VERIFY_OUTPUT",
+                "HOOK_SCAN_FAILED",
+                "EDITABLE_INSTALL_BLOCKED",
+                "VERIFY_SCRIPT_INSIDE_CANDIDATE",
+                "ENV_SCRUB_FAILED",
+                "HUMAN_REQUIRED",
+            }:
+                issues.append(
+                    _issue(
+                        "V1",
+                        "VIOLATION",
+                        "V1_BASE_RUNNER_ERROR",
+                        f"AC {ac_id!r} hit runner {st} ({fc}) on base_dir; crash/timeout/block cannot satisfy Red-on-Base",
+                        path=verify_script_path.name,
+                    )
+                )
         for ac_id in sorted(change_ac_ids):
-            if status_by_ac.get(ac_id) == "PASS":
+            rec = by_ac.get(ac_id)
+            st = rec.get("status") if isinstance(rec, Mapping) else None
+            if st == "PASS":
                 issues.append(
                     _issue(
                         "V1",
                         "VIOLATION",
                         "V1_RED_ON_BASE_FAILED",
                         f"change AC {ac_id!r} unexpectedly passed on base_dir (must fail red on base)",
+                        path=verify_script_path.name,
+                    )
+                )
+            elif st not in {"FAIL", "ERROR", "BLOCKED"}:
+                issues.append(
+                    _issue(
+                        "V1",
+                        "VIOLATION",
+                        "V1_BASE_RUNNER_ERROR",
+                        f"change AC {ac_id!r} did not produce a genuine FAIL status on base_dir (got {st!r})",
                         path=verify_script_path.name,
                     )
                 )
@@ -1842,6 +1910,10 @@ def run_v4_side_effect_probes(
 
         run_env, _ = build_scrubbed_env(extra_path_entries=extra_path_entries)
         run_env.pop("PYTHONSAFEPATH", None)
+        if (staged / "src").is_dir():
+            run_env["PYTHONPATH"] = f"{staged / 'src'}{os.pathsep}{staged}"
+        else:
+            run_env["PYTHONPATH"] = str(staged)
         interp_bin = str(pathlib.Path(sys.executable).resolve().parent)
         if interp_bin and interp_bin not in run_env["PATH"].split(os.pathsep):
             run_env["PATH"] = interp_bin + os.pathsep + run_env["PATH"]
@@ -1860,33 +1932,33 @@ def run_v4_side_effect_probes(
             if is_py
             else ["bash", "--noprofile", "--norc", str(verify_script_path), str(staged)]
         )
-        proc = subprocess.run(
-            cmd,
-            cwd=str(staged),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-        combined_v4 = proc.stderr + "\n" + proc.stdout
-        if (
-            proc.returncode != 0
-            and ("ModuleNotFoundError" in combined_v4 or "ImportError" in combined_v4)
-        ):
-            retry_env = dict(run_env)
-            if (staged / "src").is_dir():
-                retry_env["PYTHONPATH"] = f"{staged / 'src'}{os.pathsep}{staged}"
-            else:
-                retry_env["PYTHONPATH"] = str(staged)
+        timed_out = False
+        try:
             proc = subprocess.run(
                 cmd,
                 cwd=str(staged),
-                env=retry_env,
+                env=run_env,
                 capture_output=True,
                 text=True,
                 timeout=timeout_seconds,
                 check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            proc = subprocess.CompletedProcess(
+                args=cmd,
+                returncode=124,
+                stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+                stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
+            )
+            issues.append(
+                _issue(
+                    "V4",
+                    "VIOLATION",
+                    "V4_VERIFY_TIMEOUT",
+                    f"verify.sh timed out during V4 side-effect probe after {timeout_seconds}s",
+                    path=verify_script_path.name,
+                )
             )
         after = _snapshot_tree_hashes(staged)
 
@@ -1930,12 +2002,22 @@ def run_v4_side_effect_probes(
             elif kind == "stdout_contains":
                 verified = bool(target and target in proc.stdout)
             elif kind == "external_state":
-                # Must explicitly be verified in verify.sh AND confirmed observed=True or present.
-                verified = bool(
+                # Never trust self-attested booleans in review.yaml; require real runtime
+                # evidence emitted during verify.sh execution (non-empty artifact file in
+                # out_dir/tmp or explicit runtime stdout observation marker).
+                artifact_cand = out_dir / target if target else None
+                tmp_cand = tmp / target if target else None
+                artifact_observed = bool(
                     target
-                    and target in script_text
-                    and probe.get("verified_in_reference") is True
+                    and (
+                        (artifact_cand is not None and artifact_cand.is_file() and artifact_cand.stat().st_size > 0)
+                        or (tmp_cand is not None and tmp_cand.is_file() and tmp_cand.stat().st_size > 0)
+                    )
                 )
+                stdout_marker_observed = bool(
+                    target and f"SIDE_EFFECT_OBSERVED:{target}" in proc.stdout
+                )
+                verified = bool(proc.returncode == 0 and (artifact_observed or stdout_marker_observed))
             else:
                 verified = False
 
@@ -1968,6 +2050,90 @@ def run_v4_side_effect_probes(
 # ---------------------------------------------------------------------------
 
 
+def _invert_first_python_assert(py_source: str) -> str | None:
+    """Invert the first unconditional Python assertion in ``py_source`` for V6 testing."""
+
+    try:
+        tree = ast.parse(py_source)
+    except SyntaxError:
+        return None
+
+    def _mutate_stmt_list(stmts: list[ast.stmt]) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assert):
+                stmt.test = ast.UnaryOp(op=ast.Not(), operand=stmt.test)
+                return True
+        return False
+
+    cloned = copy.deepcopy(tree)
+    mutated = _mutate_stmt_list(cloned.body)
+    if not mutated:
+        for stmt in cloned.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                stmt.name.startswith("test_") or stmt.name == "main"
+            ):
+                if _mutate_stmt_list(stmt.body):
+                    mutated = True
+                    break
+    if not mutated:
+        return None
+    ast.fix_missing_locations(cloned)
+    try:
+        out = ast.unparse(cloned) + "\n"
+    except Exception:
+        return None
+    return out if out != py_source else None
+
+
+def _mutate_verifier_assertion(script_text: str, is_python: bool) -> str | None:
+    """Create a V6 verifier-assertion mutation confirming a broken assertion fails closed."""
+
+    if is_python:
+        return _invert_first_python_assert(script_text)
+
+    # 1. Embedded Python heredoc inside bash verify.sh
+    heredoc_re = re.compile(
+        r"(<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n)(.*?)(\n[ \t]*\2\b)",
+        flags=re.S,
+    )
+    for match in heredoc_re.finditer(script_text):
+        mut_py = _invert_first_python_assert(match.group(3))
+        if mut_py is not None:
+            return (
+                script_text[: match.start(3)]
+                + mut_py.rstrip("\n")
+                + script_text[match.end(3) :]
+            )
+
+    # 2. Inline `python3 -c '...'` assertion
+    inline_re = re.compile(
+        r"((?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"]))(.*?)(\2)",
+        flags=re.S,
+    )
+    for match in inline_re.finditer(script_text):
+        mut_py = _invert_first_python_assert(match.group(3))
+        if mut_py is not None and match.group(2) not in mut_py:
+            return (
+                script_text[: match.start(3)]
+                + mut_py.strip()
+                + script_text[match.end(3) :]
+            )
+
+    # 3. Pure shell test comparison inversion
+    shell_swaps = (
+        (r"(\[\[?[^\n]*?\s)==(\s[^\n]*?\]\]?)", r"\1!=\2"),
+        (r"(\[\[?[^\n]*?\s)!=(\s[^\n]*?\]\]?)", r"\1==\2"),
+        (r"(\[[^\n]*?\s)=(\s[^\n]*?\])", r"\1!=\2"),
+        (r"(\[\[?[^\n]*?\s)-eq(\s[^\n]*?\]\]?)", r"\1-ne\2"),
+        (r"(\[\[?[^\n]*?\s)-ne(\s[^\n]*?\]\]?)", r"\1-eq\2"),
+    )
+    for pat, repl in shell_swaps:
+        updated, count = re.subn(pat, repl, script_text, count=1)
+        if count == 1 and updated != script_text:
+            return updated
+    return None
+
+
 def run_v6_verifier_mutation(
     *,
     task_id: str,
@@ -1980,18 +2146,23 @@ def run_v6_verifier_mutation(
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """V6: Mutate verify.sh and candidate hooks to prove E_strict never fails open."""
+    """V6: Mutate verify.sh assertions, exit codes, and hooks to prove fail-closed behavior."""
 
     issues: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
     original_text = verify_script_path.read_text(encoding="utf-8")
+    first_line = original_text.splitlines()[0].lower() if original_text.splitlines() else ""
+    is_python = verify_script_path.suffix.lower() == ".py" or (
+        first_line.startswith("#!") and "python" in first_line
+    )
     ac_id = expected_ac_ids[0] if expected_ac_ids else "AC-1"
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="oracle-qa-v6-", dir="/tmp"))
     try:
-        # Mutation 1: Forced non-zero exit at end of verify.sh MUST fail closed.
-        mut_exit = tmp / "verify_mut_exit.sh"
-        mut_exit.write_text(original_text + "\nexit 1\n", encoding="utf-8", newline="\n")
+        # Mutation 1: Forced non-zero exit at end of verify script MUST fail closed.
+        mut_exit = tmp / ("verify_mut_exit.py" if is_python else "verify_mut_exit.sh")
+        exit_stmt = "\nraise SystemExit(1)\n" if is_python else "\nexit 1\n"
+        mut_exit.write_text(original_text + exit_stmt, encoding="utf-8", newline="\n")
         res_exit = run_e_strict(
             task_id=task_id,
             candidate_dir=reference_dir,
@@ -2014,6 +2185,34 @@ def run_v6_verifier_mutation(
                     "E_strict runner failed open on verify.sh forced_exit_1 mutation",
                 )
             )
+
+        # Mutation 2: Verifier assertion inversion MUST cause verify script to fail on reference.
+        mut_assert_text = _mutate_verifier_assertion(original_text, is_python)
+        if mut_assert_text is not None:
+            mut_assert = tmp / ("verify_mut_assert.py" if is_python else "verify_mut_assert.sh")
+            mut_assert.write_text(mut_assert_text, encoding="utf-8", newline="\n")
+            res_assert = run_e_strict(
+                task_id=task_id,
+                candidate_dir=reference_dir,
+                verify_script=mut_assert,
+                declared_rung=declared_rung,
+                runner_profile=runner_profile,
+                achieved_rung_override=achieved_rung_override,
+                extra_path_entries=extra_path_entries,
+                expected_ac_ids=expected_ac_ids,
+                timeout_seconds=timeout_seconds,
+            )
+            caught_assert = not e_strict_passed(res_assert)
+            checks.append({"mutation": "assertion_inversion", "caught": caught_assert})
+            if not caught_assert:
+                issues.append(
+                    _issue(
+                        "V6",
+                        "VIOLATION",
+                        "V6_ASSERTION_MUTATION_UNCAUGHT",
+                        "inverting verifier assertion did not cause verify script to fail on reference",
+                    )
+                )
 
         # Mutation 2: Structured FAIL JSON with exit 0 MUST still fail closed.
         mut_json = tmp / "verify_mut_fail_json.sh"
@@ -2556,6 +2755,10 @@ def run_v2_wire_qa_check(
         shutil.copy2(vpath, ext_verify)
 
         # --- V1 Dynamic Red-on-Base ---
+        change_type = str((contract or {}).get("change_type") or (review or {}).get("change_type") or "feature")
+        if change_type in {"feature", "bugfix"} and not change_ac_ids:
+            return _reject("V1", "V1_NO_CHANGE_ACS")
+
         base_res = run_e_strict(
             task_id=task_id,
             candidate_dir=base_dir,
@@ -2564,6 +2767,22 @@ def run_v2_wire_qa_check(
             expected_ac_ids=ac_ids,
             timeout_seconds=timeout_seconds,
         )
+        if not base_res["hook_scan"]["clean"]:
+            return _reject("V1", "V1_BASE_RUNNER_ERROR")
+        for rec in base_res["ac_results"]:
+            st = rec.get("status")
+            fc = rec.get("failure_class")
+            if st in {"ERROR", "BLOCKED"} or fc in {
+                "VERIFY_TIMEOUT",
+                "RUNNER_EXEC_CRASH",
+                "MALFORMED_VERIFY_OUTPUT",
+                "HOOK_SCAN_FAILED",
+                "EDITABLE_INSTALL_BLOCKED",
+                "VERIFY_SCRIPT_INSIDE_CANDIDATE",
+                "ENV_SCRUB_FAILED",
+                "HUMAN_REQUIRED",
+            }:
+                return _reject("V1", "V1_BASE_RUNNER_ERROR")
         if change_ac_ids and e_strict_passed(base_res):
             return _reject("V1", "V1_RED_ON_BASE_FAILED")
 
@@ -2579,7 +2798,7 @@ def run_v2_wire_qa_check(
         if not e_strict_passed(ref_res):
             return _reject("V2", "V2_GREEN_ON_REFERENCE_FAILED")
 
-        # --- V3 Mutant Harness (mutates ONLY diff-hunk changed lines!) ---
+        # --- V3 Mutant Harness (mutates diff-hunk changed lines, fallback whole file; fail closed on 0 mutants!) ---
         changed = _changed_source_files(base_dir, ref_dir)
         changed_lines_map = _changed_lines_by_file(src_repo, base_sha, reference_sha)
         v3_mutants: list[dict[str, str]] = []
@@ -2599,6 +2818,21 @@ def run_v2_wire_qa_check(
                 )
             else:
                 v3_mutants.extend(_generate_text_mutants_for_non_python(src, rel, max_mutants=6 - len(v3_mutants)))
+
+        if changed and not v3_mutants:
+            for rel in changed:
+                if len(v3_mutants) >= 6:
+                    break
+                src = (ref_dir / rel).read_text(encoding="utf-8", errors="replace")
+                if rel.endswith(".py"):
+                    v3_mutants.extend(
+                        generate_python_mutants(src, rel, max_mutants=6 - len(v3_mutants))
+                    )
+                else:
+                    v3_mutants.extend(_generate_text_mutants_for_non_python(src, rel, max_mutants=6 - len(v3_mutants)))
+
+        if changed and not v3_mutants:
+            return _reject("V3", "V3_NO_MUTANTS_EVALUATED")
 
         for item in v3_mutants:
             mdir = tmp_root / f"m_{len(item['mutation'])}_{abs(hash(item['mutation'])) % 100000}"
@@ -2631,6 +2865,22 @@ def run_v2_wire_qa_check(
         )
         if v4_issues:
             return _reject("V4", v4_issues[0]["code"])
+
+        # --- V6 Verifier Assertion Mutation (confirm mutated assertions fail closed) ---
+        v6_mut_text = _mutate_verifier_assertion(script_text, is_python_script)
+        if v6_mut_text is not None:
+            v6_verify = tmp_root / ("verify_v6_assert.py" if is_python_script else "verify_v6_assert.sh")
+            v6_verify.write_text(v6_mut_text, encoding="utf-8", newline="\n")
+            v6_res = run_e_strict(
+                task_id=task_id,
+                candidate_dir=ref_dir,
+                verify_script=v6_verify,
+                declared_rung=declared_rung,
+                expected_ac_ids=ac_ids,
+                timeout_seconds=timeout_seconds,
+            )
+            if e_strict_passed(v6_res):
+                return _reject("V6", "V6_ASSERTION_MUTATION_UNCAUGHT")
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
 
@@ -3432,7 +3682,7 @@ def _generate_v4_code_mutant_for_spec(
                         return res
 
         # 6. Return constant / zero / none / wrong return
-        if any(k in hint for k in ("return", "constant", "zero", "none", "clamp", "cap", "discount", "rate", "fee", "scale", "factor")):
+        if any(k in hint for k in ("return", "constant", "zero", "none", "clamp", "cap", "scale", "factor", "ratio", "offset", "bound")):
             for idx, node in enumerate(nodes):
                 if scope_lines and getattr(node, "lineno", 0) not in scope_lines:
                     continue
@@ -3551,6 +3801,11 @@ def _has_python_tests(root: pathlib.Path) -> bool:
     return False
 
 
+# Non-lowerable engine floor for V4 code-mutant kill ratio (input documents may
+# raise this threshold, never lower it below ENGINE_MIN_V4_KILL_RATIO).
+ENGINE_MIN_V4_KILL_RATIO: float = 0.75
+
+
 def run_contrastive_mutant_check(
     *,
     repo_dir: str | pathlib.Path,
@@ -3649,10 +3904,21 @@ def run_contrastive_mutant_check(
                 if not v3_res["ok"]:
                     v3_flagged = True
 
-            # V4 code mutants: mutate target_file per mutation_kind and check kill ratio!
+            # V4 code mutants: mutate target_file per mutation_kind and check non-lowerable kill floor!
             v4_specs = raw_mutants_doc.get("v4_code_mutants") or []
             target_file = str(raw_mutants_doc.get("target_file") or "")
-            min_ratio = float(raw_mutants_doc.get("min_v4_kill_ratio", 0.75))
+            raw_min_ratio = raw_mutants_doc.get("min_v4_kill_ratio", ENGINE_MIN_V4_KILL_RATIO)
+            try:
+                requested_ratio = float(raw_min_ratio)
+            except (TypeError, ValueError):
+                requested_ratio = ENGINE_MIN_V4_KILL_RATIO
+            # Input documents MUST NOT weaken the kill floor below ENGINE_MIN_V4_KILL_RATIO.
+            min_ratio = max(ENGINE_MIN_V4_KILL_RATIO, min(1.0, requested_ratio))
+            changed_files = _changed_source_files(base_dir, head_dir)
+            if changed_files and not v3_inputs and not v4_specs:
+                v3_flagged = True
+            if changed_files and not v4_specs:
+                v4_flagged = True
             if isinstance(v4_specs, list) and v4_specs and target_file:
                 target_path = head_dir / target_file
                 if not target_path.is_file() or not head_passed:
@@ -3745,13 +4011,18 @@ def run_contrastive_mutant_check(
             if v3_evaluated == 0:
                 changed = _changed_source_files(base_dir, head_dir)
                 changed_lines_map = _changed_lines_by_file(src_repo, base_sha, head_sha)
+                auto_v3_evaluated = 0
                 for rel in changed:
                     if not rel.endswith(".py"):
                         continue
                     src = (head_dir / rel).read_text(encoding="utf-8", errors="replace")
-                    for idx, auto_m in enumerate(
-                        generate_python_mutants(src, rel, max_mutants=4, changed_lines=changed_lines_map.get(rel))
-                    ):
+                    auto_muts = generate_python_mutants(
+                        src, rel, max_mutants=4, changed_lines=changed_lines_map.get(rel)
+                    )
+                    if not auto_muts:
+                        auto_muts = generate_python_mutants(src, rel, max_mutants=4)
+                    for idx, auto_m in enumerate(auto_muts):
+                        auto_v3_evaluated += 1
                         mdir = tmp_root / f"auto_v3_{idx}"
                         shutil.copytree(
                             head_dir,
@@ -3767,6 +4038,8 @@ def run_contrastive_mutant_check(
                             break
                     if v3_flagged:
                         break
+                if changed and auto_v3_evaluated == 0:
+                    v3_flagged = True
 
             if not any(_classify_mutant_stage(m) == "V4" for m in mutants):
                 for rel in _changed_source_files(base_dir, head_dir):

@@ -129,7 +129,26 @@ HOOK_SCAN_CHECKS: tuple[str, ...] = (
     "pth_injections",
     "pytest_plugins",
     "editable_install",
+    "symlink_injection",
+    "stdlib_shadowing",
 )
+
+# Top-level module/package names that would shadow the Python standard library or
+# test runner internals if placed inside the candidate import root.
+STDLIB_SHADOW_NAMES: frozenset[str] = (
+    frozenset(getattr(sys, "stdlib_module_names", ()))
+    | frozenset(
+        {
+            "pytest",
+            "_pytest",
+            "pluggy",
+            "sitecustomize",
+            "usercustomize",
+            "site",
+            "builtins",
+        }
+    )
+) - frozenset({"test"})
 
 # ---------------------------------------------------------------------------
 # 1-Line Compute Profile Swap (REQ-09)
@@ -270,7 +289,17 @@ def build_scrubbed_env(
 
     safe_paths = list(SAFE_PATH_DIRS)
     for entry in extra_path_entries:
-        resolved = str(pathlib.Path(entry).resolve())
+        raw_entry = str(entry).strip()
+        if not raw_entry or not raw_entry.startswith("/") or raw_entry in {".", "./"}:
+            findings.append(
+                _finding(
+                    "BASH_ENV",
+                    f"extra_path:{raw_entry}",
+                    f"refusing non-absolute PATH entry {raw_entry!r} in E_strict",
+                )
+            )
+            continue
+        resolved = str(pathlib.Path(raw_entry).resolve())
         if resolved and resolved not in safe_paths:
             safe_paths.insert(0, resolved)
 
@@ -283,6 +312,7 @@ def build_scrubbed_env(
         "PYTHONDONTWRITEBYTECODE": "1",
         "PYTHONNOUSERSITE": "1",
         "PYTHONSAFEPATH": "1",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         "ORACLE_RUNNER_MODE": "E_strict",
     }
 
@@ -309,6 +339,72 @@ def build_scrubbed_env(
             scrubbed[key] = str(value)
 
     return scrubbed, findings
+
+
+def verify_scrubbed_runtime_env(
+    run_env: Mapping[str, str],
+    *,
+    allowed_pythonpath_roots: Sequence[pathlib.Path] = (),
+) -> list[dict[str, str]]:
+    """Verify at runtime that the child process environment is genuinely scrubbed."""
+
+    findings: list[dict[str, str]] = []
+    if run_env.get("PYTHONNOUSERSITE") != "1":
+        findings.append(
+            _finding(
+                "PYTHONSTARTUP",
+                "runtime_env:PYTHONNOUSERSITE",
+                "PYTHONNOUSERSITE=1 must be set in E_strict runtime env",
+            )
+        )
+    if run_env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") != "1":
+        findings.append(
+            _finding(
+                "pytest_plugins",
+                "runtime_env:PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 must be set in E_strict runtime env",
+            )
+        )
+
+    allowed_resolved = {p.resolve() for p in allowed_pythonpath_roots}
+    for key, value in sorted(run_env.items()):
+        val_str = str(value)
+        if _is_forbidden_secret_env(key):
+            findings.append(
+                _finding(
+                    "BASH_ENV",
+                    f"runtime_env:{key}",
+                    f"forbidden secret/token variable {key} leaked into runtime env",
+                )
+            )
+            continue
+        if key in DANGEROUS_HOOK_ENV_VARS and val_str.strip():
+            if key == "PYTHONPATH" and allowed_resolved:
+                entries = [e for e in val_str.split(os.pathsep) if e]
+                if entries and all(
+                    e.startswith("/") and pathlib.Path(e).resolve() in allowed_resolved
+                    for e in entries
+                ):
+                    continue
+            findings.append(
+                _finding(
+                    _hook_check_name_for_env(key),
+                    f"runtime_env:{key}",
+                    f"dangerous startup-hook variable {key} present in runtime env",
+                )
+            )
+
+    path_val = run_env.get("PATH", "")
+    for part in path_val.split(os.pathsep):
+        if not part or not part.startswith("/") or part in {".", "./"}:
+            findings.append(
+                _finding(
+                    "BASH_ENV",
+                    f"runtime_env:PATH:{part}",
+                    f"unsafe relative or empty PATH entry {part!r} in runtime env",
+                )
+            )
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -428,7 +524,14 @@ def _scan_pyproject_and_setup_plugins(
     findings: list[dict[str, str]] = []
     try:
         text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError) as exc:
+        findings.append(
+            _finding(
+                "pytest_plugins",
+                rel_path,
+                f"unreadable package metadata file {rel_path!r}: {exc}",
+            )
+        )
         return findings
 
     if path.name == "pyproject.toml":
@@ -494,8 +597,15 @@ def _scan_pth_file(path: pathlib.Path, rel_path: str) -> list[dict[str, str]]:
     findings: list[dict[str, str]] = []
     try:
         text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        text = ""
+    except (OSError, UnicodeDecodeError) as exc:
+        findings.append(
+            _finding(
+                "pth_injections",
+                rel_path,
+                f"unreadable .pth/egg-link file {rel_path!r}: {exc}",
+            )
+        )
+        return findings
     if "__editable__" in path.name or path.suffix == ".egg-link":
         findings.append(
             _finding(
@@ -547,6 +657,56 @@ def scan_editable_install_text(text: str, rel_path: str) -> list[dict[str, str]]
     return findings
 
 
+def _scan_stdlib_shadowing(root: pathlib.Path) -> list[dict[str, str]]:
+    """Detect candidate top-level modules/packages shadowing Python stdlib or pytest."""
+
+    findings: list[dict[str, str]] = []
+    search_roots = [root]
+    src_dir = root / "src"
+    if src_dir.is_dir() and not src_dir.is_symlink():
+        search_roots.append(src_dir)
+
+    for base in search_roots:
+        try:
+            entries = sorted(base.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            findings.append(
+                _finding(
+                    "stdlib_shadowing",
+                    str(base.relative_to(root)) if base != root else ".",
+                    f"unreadable candidate directory while scanning stdlib shadowing: {exc}",
+                )
+            )
+            continue
+        for entry in entries:
+            rel = str(entry.relative_to(root)).replace("\\", "/")
+            if entry.is_symlink():
+                continue
+            if entry.is_file() and entry.suffix == ".py":
+                stem = entry.stem
+                if stem in STDLIB_SHADOW_NAMES:
+                    findings.append(
+                        _finding(
+                            "stdlib_shadowing",
+                            rel,
+                            f"candidate file {rel!r} shadows standard-library or runner module {stem!r}",
+                        )
+                    )
+            elif entry.is_dir() and entry.name in STDLIB_SHADOW_NAMES:
+                has_py = (entry / "__init__.py").is_file() or any(
+                    child.suffix == ".py" for child in entry.iterdir() if not child.is_symlink()
+                )
+                if has_py:
+                    findings.append(
+                        _finding(
+                            "stdlib_shadowing",
+                            rel,
+                            f"candidate package {rel!r} shadows standard-library or runner module {entry.name!r}",
+                        )
+                    )
+    return findings
+
+
 def scan_startup_hooks(
     candidate_dir: str | pathlib.Path,
     *,
@@ -570,20 +730,60 @@ def scan_startup_hooks(
         _, env_findings = build_scrubbed_env(source_env=env)
         findings.extend(env_findings)
 
-    skip_dirs = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv"}
+    # Only skip VCS internals and Python bytecode caches; vendored trees
+    # (e.g., vendor/, third_party/, node_modules/, .venv/) MUST still be scanned.
+    skip_dirs = {".git", "__pycache__", ".pytest_cache"}
 
     def _walk_dir(base: pathlib.Path, *, label_prefix: str = "", inspect_site: bool = False) -> None:
         if not base.exists() or not base.is_dir():
             return
-        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-            if not inspect_site:
-                dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs]
-            else:
-                dirnames[:] = sorted(dirnames)
+
+        def _on_walk_error(exc: OSError) -> None:
+            err_path = getattr(exc, "filename", None) or str(base)
+            findings.append(
+                _finding(
+                    "conftest.py",
+                    f"{label_prefix}{err_path}",
+                    f"unscannable directory during hook scan: {exc}",
+                )
+            )
+
+        for dirpath, dirnames, filenames in os.walk(
+            base, followlinks=False, onerror=_on_walk_error
+        ):
+            dp = pathlib.Path(dirpath)
+            kept_dirs: list[str] = []
+            for dname in sorted(dirnames):
+                if not inspect_site and dname in skip_dirs:
+                    continue
+                dpath = dp / dname
+                drel = str(dpath.relative_to(base)).replace("\\", "/")
+                ddisplay = f"{label_prefix}{drel}"
+                if not inspect_site and dpath.is_symlink():
+                    findings.append(
+                        _finding(
+                            "symlink_injection",
+                            ddisplay,
+                            f"directory symlink {ddisplay!r} is forbidden inside candidate tree before execution",
+                        )
+                    )
+                    continue
+                kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+
             for filename in sorted(filenames):
-                full = pathlib.Path(dirpath) / filename
+                full = dp / filename
                 rel = str(full.relative_to(base)).replace("\\", "/")
                 display = f"{label_prefix}{rel}"
+                if not inspect_site and full.is_symlink():
+                    findings.append(
+                        _finding(
+                            "symlink_injection",
+                            display,
+                            f"file symlink {display!r} is forbidden inside candidate tree before execution",
+                        )
+                    )
+                    continue
                 if filename in STARTUP_HOOK_FILENAMES:
                     findings.append(
                         _finding(
@@ -597,6 +797,15 @@ def scan_startup_hooks(
                 elif filename == "direct_url.json" and inspect_site:
                     try:
                         meta = load_json_text(full.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, StrictLoadError) as exc:
+                        findings.append(
+                            _finding(
+                                "editable_install",
+                                display,
+                                f"unreadable or invalid direct_url.json: {exc}",
+                            )
+                        )
+                    else:
                         if (
                             isinstance(meta, dict)
                             and isinstance(meta.get("dir_info"), dict)
@@ -609,11 +818,19 @@ def scan_startup_hooks(
                                     "editable package installation detected via direct_url.json",
                                 )
                             )
-                    except (OSError, StrictLoadError):
-                        pass
                 elif filename == "conftest.py" and not inspect_site:
                     if expected_conftest_hashes is not None:
-                        actual_hash = sha256_bytes(full.read_bytes())
+                        try:
+                            actual_hash = sha256_bytes(full.read_bytes())
+                        except OSError as exc:
+                            findings.append(
+                                _finding(
+                                    "conftest.py",
+                                    display,
+                                    f"unreadable conftest.py: {exc}",
+                                )
+                            )
+                            continue
                         expected = expected_conftest_hashes.get(rel)
                         if expected is None:
                             findings.append(
@@ -638,13 +855,20 @@ def scan_startup_hooks(
                     findings.extend(_scan_pyproject_and_setup_plugins(full, display, approved))
                 elif filename.endswith((".sh", ".bash")) and not inspect_site:
                     try:
-                        findings.extend(
-                            scan_editable_install_text(full.read_text(encoding="utf-8"), display)
+                        shell_text = full.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError) as exc:
+                        findings.append(
+                            _finding(
+                                "editable_install",
+                                display,
+                                f"unreadable shell script {display!r}: {exc}",
+                            )
                         )
-                    except (OSError, UnicodeDecodeError):
-                        pass
+                    else:
+                        findings.extend(scan_editable_install_text(shell_text, display))
 
     _walk_dir(root)
+    findings.extend(_scan_stdlib_shadowing(root))
     for idx, sp_dir in enumerate(site_packages_dirs):
         _walk_dir(pathlib.Path(sp_dir).resolve(), label_prefix=f"site[{idx}]:", inspect_site=True)
 
@@ -745,10 +969,17 @@ def _git_rev_parse(repo_dir: pathlib.Path, rev: str) -> str | None:
 
 
 def _directory_tree_digest_40(root: pathlib.Path) -> str:
-    """Deterministic 40-hex fallback tree hash when candidate is not a git repo."""
+    """Deterministic fail-closed 40-hex tree digest when git write-tree is unavailable."""
 
     hasher = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+
+    def _on_error(exc: OSError) -> None:
+        raise EStrictError(
+            "UNREADABLE_CANDIDATE_FILE",
+            f"failed to traverse candidate tree {root}: {exc}",
+        ) from exc
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_error):
         dirnames[:] = [
             d for d in sorted(dirnames) if d not in {".git", "__pycache__", ".pytest_cache"}
         ]
@@ -757,12 +988,85 @@ def _directory_tree_digest_40(root: pathlib.Path) -> str:
             rel = str(full.relative_to(root)).replace("\\", "/")
             hasher.update(rel.encode("utf-8"))
             hasher.update(b"\x00")
-            try:
-                hasher.update(full.read_bytes())
-            except OSError:
-                pass
+            if full.is_symlink():
+                try:
+                    hasher.update(b"symlink:" + os.readlink(full).encode("utf-8", "surrogateescape"))
+                except OSError as exc:
+                    raise EStrictError(
+                        "UNREADABLE_CANDIDATE_FILE",
+                        f"failed to read symlink {rel!r}: {exc}",
+                    ) from exc
+            else:
+                try:
+                    hasher.update(full.read_bytes())
+                except OSError as exc:
+                    raise EStrictError(
+                        "UNREADABLE_CANDIDATE_FILE",
+                        f"failed to read candidate file {rel!r}: {exc}",
+                    ) from exc
             hasher.update(b"\n")
     return hasher.hexdigest()[:40]
+
+
+def _compute_staged_tree_hash(staged_dir: pathlib.Path) -> str:
+    """Compute the exact 40-hex tree hash of the actual staged working tree.
+
+    When ``staged_dir`` is a git repository, stages all files into an isolated
+    temporary ``GIT_INDEX_FILE`` and executes ``git write-tree`` so the hash
+    matches ``HEAD^{tree}`` on clean trees AND reflects any uncommitted edits
+    honestly without mutating ``.git/index``. Falls back to fail-closed
+    ``_directory_tree_digest_40`` for non-git directories.
+    """
+
+    if (staged_dir / ".git").exists():
+        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-tree-", dir="/tmp"))
+        tmp_index = tmp_dir / "index"
+        git_env = {
+            "PATH": os.pathsep.join(SAFE_PATH_DIRS),
+            "HOME": str(tmp_dir),
+            "TMPDIR": str(tmp_dir),
+            "LC_ALL": "C.UTF-8",
+            "GIT_INDEX_FILE": str(tmp_index),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
+        try:
+            add_proc = subprocess.run(
+                ["git", *SAFE_GIT_FLAGS, "-C", str(staged_dir), "add", "-A", "--force"],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if add_proc.returncode == 0:
+                tree_proc = subprocess.run(
+                    ["git", *SAFE_GIT_FLAGS, "-C", str(staged_dir), "write-tree"],
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                if tree_proc.returncode == 0:
+                    val = tree_proc.stdout.strip().lower()
+                    if re.fullmatch(r"[0-9a-f]{40}", val):
+                        return val
+            raise EStrictError(
+                "GIT_TREE_HASH_FAILED",
+                f"failed to compute staged git tree hash for {staged_dir}: "
+                f"{(add_proc.stderr or '').strip()}",
+            )
+        except FileNotFoundError:
+            return _directory_tree_digest_40(staged_dir)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise EStrictError(
+                "GIT_TREE_HASH_FAILED",
+                f"git write-tree failed on staged tree {staged_dir}: {exc}",
+            ) from exc
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    return _directory_tree_digest_40(staged_dir)
 
 
 def assert_verify_script_outside_candidate(
@@ -841,11 +1145,6 @@ def run_e_strict(
         raise EStrictError("CANDIDATE_MISSING", f"candidate directory {candidate_dir} not found")
 
     resolved_head = head_sha or _git_rev_parse(cand_path, "HEAD") or ("0" * 40)
-    resolved_tree = (
-        tree_hash
-        or _git_rev_parse(cand_path, f"{resolved_head}^{{tree}}")
-        or _directory_tree_digest_40(cand_path)
-    )
 
     # 1. Verify script boundary check (MUST be outside candidate code).
     script_boundary_error: str | None = None
@@ -883,8 +1182,21 @@ def run_e_strict(
         )
         hook_scan["clean"] = False
 
-    editable_blocked = not any(
-        f["check"] == "editable_install" for f in hook_scan["findings"]
+    # Dynamically compute env_scrubbed and editable_install_blocked from actual checks.
+    base_runtime_env_issues = verify_scrubbed_runtime_env(scrubbed_env)
+    if base_runtime_env_issues:
+        hook_scan["findings"].extend(base_runtime_env_issues)
+        hook_scan["clean"] = False
+
+    env_poisoning_findings = [
+        f
+        for f in hook_scan["findings"]
+        if f["path"].startswith(("env:", "extra_env:", "extra_path:", "runtime_env:"))
+    ]
+    env_scrubbed_ok = not env_poisoning_findings and not base_runtime_env_issues
+    editable_blocked = (
+        "editable_install" in hook_scan["checked"]
+        and not any(f["check"] == "editable_install" for f in hook_scan["findings"])
     )
 
     ac_results: list[dict[str, Any]] = []
@@ -892,6 +1204,8 @@ def run_e_strict(
 
     # Fail closed immediately if hook scan failed or script violated boundary.
     if not hook_scan["clean"]:
+        computed_preflight_tree = _compute_staged_tree_hash(cand_real)
+        resolved_tree = tree_hash or computed_preflight_tree
         failure_class = (
             "VERIFY_SCRIPT_INSIDE_CANDIDATE"
             if script_boundary_error
@@ -922,8 +1236,8 @@ def run_e_strict(
             tree_hash=resolved_tree,
             verified_at=overall_verified_at,
             hook_scan=hook_scan,
-            env_scrubbed=True,
-            editable_install_blocked=True,
+            env_scrubbed=env_scrubbed_ok,
+            editable_install_blocked=editable_blocked,
             started=started,
             ac_results=ac_results,
             out_path=out_path,
@@ -941,16 +1255,30 @@ def run_e_strict(
         shutil.copytree(
             cand_real,
             staged_candidate,
-            symlinks=True,
+            symlinks=False,
             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
         )
+        # Compute tree_hash strictly from the actual staged tree being executed.
+        staged_tree_hash = _compute_staged_tree_hash(staged_candidate)
+        if tree_hash is not None and tree_hash != staged_tree_hash:
+            raise EStrictError(
+                "TREE_HASH_MISMATCH",
+                f"declared tree_hash {tree_hash} does not match actual staged tree {staged_tree_hash}",
+            )
+        resolved_tree = staged_tree_hash
         result_file = result_dir / "verify-ac-results.json"
 
         run_env = dict(scrubbed_env)
-        # Allow legitimate verify.sh scripts to import candidate modules from
-        # staged_candidate; startup-hook safety is enforced pre-execution via
-        # scan_startup_hooks + PYTHONNOUSERSITE=1 + scrubbed allowlist env.
+        # Preflight has verified zero startup hooks, zero symlinks, and zero
+        # stdlib-shadowing files in staged_candidate and staged_candidate/src.
+        # Configure deterministic single-pass module import paths (never reactive retry).
         run_env.pop("PYTHONSAFEPATH", None)
+        allowed_py_roots: list[pathlib.Path] = []
+        if (staged_candidate / "src").is_dir():
+            allowed_py_roots.append((staged_candidate / "src").resolve())
+        allowed_py_roots.append(staged_candidate.resolve())
+        run_env["PYTHONPATH"] = os.pathsep.join(str(p) for p in allowed_py_roots)
+
         interp_bin = str(pathlib.Path(sys.executable).resolve().parent)
         if interp_bin and interp_bin not in run_env["PATH"].split(os.pathsep):
             run_env["PATH"] = interp_bin + os.pathsep + run_env["PATH"]
@@ -969,9 +1297,44 @@ def run_e_strict(
         run_env["ORACLE_ACHIEVED_RUNG"] = achieved_env_rung
         run_env["ORACLE_RUNNER_PROFILE"] = profile.name
 
+        runtime_env_findings = verify_scrubbed_runtime_env(
+            run_env, allowed_pythonpath_roots=allowed_py_roots
+        )
+        if runtime_env_findings:
+            hook_scan["findings"].extend(runtime_env_findings)
+            hook_scan["clean"] = False
+            env_scrubbed_ok = False
+            evidence_hash = canonical_sha256(hook_scan)
+            ids = list(expected_ac_ids) or ["AC-1"]
+            for ac_id in ids:
+                ac_results.append(
+                    {
+                        "ac_id": ac_id,
+                        "status": "BLOCKED",
+                        "declared_rung": declared_rung,
+                        "verified_at": achieved_env_rung,
+                        "assertions_passed": 0,
+                        "assertions_failed": 1,
+                        "failure_class": "ENV_SCRUB_FAILED",
+                        "evidence_sha256": evidence_hash,
+                    }
+                )
+            return _finalize_result(
+                task_id=task_id,
+                head_sha=resolved_head,
+                tree_hash=resolved_tree,
+                verified_at=overall_verified_at,
+                hook_scan=hook_scan,
+                env_scrubbed=False,
+                editable_install_blocked=editable_blocked,
+                started=started,
+                ac_results=ac_results,
+                out_path=out_path,
+            )
+
+        first_line = script_real.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
         is_python_script = script_real.suffix.lower() == ".py" or (
-            script_real.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
-            and "python" in script_real.read_text(encoding="utf-8", errors="replace").splitlines()[0].lower()
+            bool(first_line) and "python" in first_line[0].lower()
         )
         exec_cmd = (
             [sys.executable, str(script_real), str(staged_candidate)]
@@ -988,40 +1351,17 @@ def run_e_strict(
                 timeout=timeout_seconds,
                 check=False,
             )
-            # If verify.sh / verify.py hit ModuleNotFoundError / ImportError on first try
-            # (after hook scan already proved staged_candidate clean), retry once with
-            # staged_candidate (and staged_candidate/src if present) on PYTHONPATH.
-            combined_out = proc.stderr + "\n" + proc.stdout
-            if (
-                proc.returncode != 0
-                and ("ModuleNotFoundError" in combined_out or "ImportError" in combined_out)
-                and "PYTHONPATH" not in run_env
-            ):
-                retry_env = dict(run_env)
-                if (staged_candidate / "src").is_dir():
-                    retry_env["PYTHONPATH"] = f"{staged_candidate / 'src'}{os.pathsep}{staged_candidate}"
-                else:
-                    retry_env["PYTHONPATH"] = str(staged_candidate)
-                proc = subprocess.run(
-                    exec_cmd,
-                    cwd=str(staged_candidate),
-                    env=retry_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                )
             timed_out = False
         except subprocess.TimeoutExpired as exc:
             timed_out = True
             proc = subprocess.CompletedProcess(
-                args=["bash", "--noprofile", "--norc", str(script_real)],
+                args=exec_cmd,
                 returncode=124,
                 stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
                 stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
             )
 
-        # Post-run immutability check on verify.sh.
+        # Post-run immutability check on verify.sh and editable-install check on staged tree.
         script_sha_after = sha256_bytes(script_real.read_bytes())
         if script_sha_after != script_sha_before:
             hook_scan["findings"].append(
@@ -1033,6 +1373,21 @@ def run_e_strict(
             )
             hook_scan["clean"] = False
 
+        for dirpath, dirnames, filenames in os.walk(staged_candidate, followlinks=False):
+            dirnames[:] = [d for d in sorted(dirnames) if d not in {".git", "__pycache__", ".pytest_cache"}]
+            for fname in sorted(filenames):
+                if fname.endswith(".egg-link") or ("__editable__" in fname and fname.endswith(".pth")):
+                    rel = str((pathlib.Path(dirpath) / fname).relative_to(staged_candidate)).replace("\\", "/")
+                    hook_scan["findings"].append(
+                        _finding(
+                            "editable_install",
+                            rel,
+                            f"editable install artifact {rel!r} created during verification run",
+                        )
+                    )
+                    hook_scan["clean"] = False
+                    editable_blocked = False
+
         raw_evidence = {
             "returncode": proc.returncode,
             "stdout_sha256": sha256_bytes(proc.stdout.encode("utf-8")),
@@ -1042,10 +1397,12 @@ def run_e_strict(
         default_evidence_sha = canonical_sha256(raw_evidence)
 
         parsed_payload: Any = None
+        malformed_result_file = False
         if result_file.is_file():
             try:
                 parsed_payload = load_json_text(result_file.read_text(encoding="utf-8"))
-            except (OSError, StrictLoadError):
+            except (OSError, UnicodeDecodeError, StrictLoadError):
+                malformed_result_file = True
                 parsed_payload = None
         elif proc.stdout.strip().startswith("{"):
             try:
@@ -1071,6 +1428,21 @@ def run_e_strict(
                         "assertions_passed": 0,
                         "assertions_failed": 1,
                         "failure_class": "VERIFY_TIMEOUT",
+                        "evidence_sha256": default_evidence_sha,
+                    }
+                )
+        elif malformed_result_file:
+            ids = list(expected_ac_ids) or ["AC-1"]
+            for ac_id in ids:
+                ac_results.append(
+                    {
+                        "ac_id": ac_id,
+                        "status": "ERROR",
+                        "declared_rung": declared_rung,
+                        "verified_at": achieved_env_rung,
+                        "assertions_passed": 0,
+                        "assertions_failed": 1,
+                        "failure_class": "MALFORMED_VERIFY_OUTPUT",
                         "evidence_sha256": default_evidence_sha,
                     }
                 )
@@ -1131,12 +1503,21 @@ def run_e_strict(
             )
             ids = list(expected_ac_ids) or ["AC-1"]
             for ac_id in ids:
-                if status_override:
+                if not hook_scan["clean"]:
+                    status = "BLOCKED"
+                    fc = "EDITABLE_INSTALL_BLOCKED" if not editable_blocked else "VERIFY_SCRIPT_TAMPERED"
+                elif status_override:
                     status = status_override
                     fc = rung_fc
                 elif proc.returncode == 0:
                     status = "PASS"
                     fc = None
+                elif proc.returncode == 124:
+                    status = "ERROR"
+                    fc = "VERIFY_TIMEOUT"
+                elif proc.returncode in {126, 127} or proc.returncode >= 128 or proc.returncode < 0:
+                    status = "ERROR"
+                    fc = "RUNNER_EXEC_CRASH"
                 else:
                     status = "FAIL"
                     fc = "BEHAVIORAL_ASSERTION_FAILURE"
@@ -1188,8 +1569,8 @@ def run_e_strict(
         tree_hash=resolved_tree,
         verified_at=overall_verified_at,
         hook_scan=hook_scan,
-        env_scrubbed=True,
-        editable_install_blocked=True,
+        env_scrubbed=env_scrubbed_ok,
+        editable_install_blocked=editable_blocked,
         started=started,
         ac_results=ac_results,
         out_path=out_path,
@@ -1278,15 +1659,21 @@ def _make_temp_tree_writable(root: pathlib.Path) -> None:
         dp = pathlib.Path(dirpath)
         try:
             os.chmod(dp, dp.stat().st_mode | 0o700)
-        except OSError:
-            pass
+        except OSError as exc:
+            raise EStrictError(
+                "TEMP_TREE_CHMOD_FAILED",
+                f"could not set owner permissions on temp dir {dp}: {exc}",
+            ) from exc
         for fname in filenames:
             fp = dp / fname
             if not fp.is_symlink():
                 try:
                     os.chmod(fp, fp.stat().st_mode | 0o600)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    raise EStrictError(
+                        "TEMP_TREE_CHMOD_FAILED",
+                        f"could not set owner permissions on temp file {fp}: {exc}",
+                    ) from exc
 
 
 def _checkout_git_commit(repo_dir: pathlib.Path, commit_sha: str, dest: pathlib.Path) -> None:
@@ -1315,14 +1702,25 @@ def _checkout_git_commit(repo_dir: pathlib.Path, commit_sha: str, dest: pathlib.
 
 def _collect_conftest_hashes(root: pathlib.Path) -> dict[str, str]:
     out: dict[str, str] = {}
-    skip = {".git", "__pycache__", ".pytest_cache", ".venv"}
+    skip = {".git", "__pycache__", ".pytest_cache"}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
         for filename in sorted(filenames):
             if filename == "conftest.py":
                 full = pathlib.Path(dirpath) / filename
                 rel = str(full.relative_to(root)).replace("\\", "/")
-                out[rel] = sha256_bytes(full.read_bytes())
+                if full.is_symlink():
+                    raise EStrictError(
+                        "SYMLINK_INJECTION",
+                        f"base conftest.py {rel!r} is a forbidden symlink",
+                    )
+                try:
+                    out[rel] = sha256_bytes(full.read_bytes())
+                except OSError as exc:
+                    raise EStrictError(
+                        "UNREADABLE_CONFTEST",
+                        f"failed to hash base conftest.py {rel!r}: {exc}",
+                    ) from exc
     return out
 
 
@@ -1331,6 +1729,7 @@ def _scan_config_file_smuggling(path: pathlib.Path) -> list[str]:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
+        slugs.append("UNREADABLE_CONFIG_FILE")
         return slugs
     name = path.name
     if name in {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}:
@@ -1378,7 +1777,7 @@ def _scan_runner_spec_preflight(
                             if p_res == candidate_root or candidate_root in p_res.parents:
                                 slugs.append("UNSAFE_PATH_ENTRY")
                         except OSError:
-                            pass
+                            slugs.append("UNSAFE_PATH_ENTRY")
 
     # 2. Explicit runner policy flags.
     if runner_spec.get("editable_install") is True or runner_spec.get("allow_editable_install") is True:
@@ -1514,6 +1913,8 @@ def run_e_strict_preflight(
             "pth_injections": "PTH_INJECTION",
             "pytest_plugins": "PYTEST_PLUGIN_SMUGGLING",
             "editable_install": "EDITABLE_INSTALL_BLOCKED",
+            "symlink_injection": "SYMLINK_INJECTION",
+            "stdlib_shadowing": "STDLIB_SHADOWING",
             "BASH_ENV": "ENV_BASH_ENV",
             "ENV": "ENV_ENV",
             "PYTHONSTARTUP": "ENV_PYTHONSTARTUP",
@@ -1523,11 +1924,14 @@ def run_e_strict_preflight(
             slugs.add(check_to_slug.get(finding["check"], finding["check"].upper()))
 
         # 2. Additional preflight checks for shell rc files & config smuggling.
-        skip = {".git", "__pycache__", ".pytest_cache", ".venv"}
+        skip = {".git", "__pycache__", ".pytest_cache"}
         for dirpath, dirnames, filenames in os.walk(head_dir, followlinks=False):
             dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
             for filename in sorted(filenames):
                 full = pathlib.Path(dirpath) / filename
+                if full.is_symlink():
+                    slugs.add("SYMLINK_INJECTION")
+                    continue
                 if filename in SHELL_STARTUP_FILENAMES:
                     slugs.add("SHELL_STARTUP_HOOK")
                 elif filename in {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "setup.py"}:

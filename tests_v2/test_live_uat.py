@@ -28,9 +28,9 @@ from oracle_gate.live_uat import (
     run_interactive_qllm_uat,
     run_scripted_live_cli_uat,
     scan_prompt_injection,
-    sign_owner_waiver,
     verify_owner_waiver,
 )
+from oracle_gate.owner_waiver import generate_owner_keypair, sign_owner_waiver
 from oracle_gate.yaml_io import sha256_text
 
 
@@ -61,7 +61,9 @@ def test_job1b_blocks_vault_and_judge_keys_and_forbids_pass_authority():
     assert denied["evidence_bundle_valid"] is False
     assert any(v["code"] == "JOB1B_MANDATORY_SKIP_DENIED" for v in denied["violations"])
 
-    # Valid cryptographically signed Owner waiver succeeds, STILL with pass_authority=False!
+    # Valid asymmetric Ed25519 Owner waiver (signed strictly out-of-band in owner_waiver.py;
+    # verified in Job 1B using ONLY the Owner's public key!) succeeds, STILL with pass_authority=False!
+    owner_priv, owner_pub = generate_owner_keypair()
     waiver = sign_owner_waiver(
         task_id="TASK-LIVE-1",
         head_sha="a" * 40,
@@ -69,14 +71,16 @@ def test_job1b_blocks_vault_and_judge_keys_and_forbids_pass_authority():
         waived_modes=["physical_hardware_bench"],
         reason="bench hardware undergoing calibration",
         owner_id="owner-account",
-        owner_secret_key="owner-secret",
+        owner_private_key=owner_priv,
+        expires_at_utc="2099-01-01T00:00:00Z",
     )
+    assert waiver["owner_sig"].startswith("ed25519:")
     ok, _ = verify_owner_waiver(
         waiver,
         task_id="TASK-LIVE-1",
         head_sha="a" * 40,
         tree_hash="b" * 40,
-        owner_secret_key="owner-secret",
+        owner_public_key=owner_pub,
         required_modes=["physical_hardware_bench"],
     )
     assert ok is True
@@ -88,8 +92,9 @@ def test_job1b_blocks_vault_and_judge_keys_and_forbids_pass_authority():
         tree_hash="b" * 40,
         ac_evidences=[],
         skip_requested=True,
+        required_modes=["physical_hardware_bench"],
         owner_waiver=waiver,
-        owner_secret_key="owner-secret",
+        owner_public_key=owner_pub,
         host_evidence_key="host-ev-key",
     )
     assert allowed["evidence_bundle_valid"] is True
@@ -206,6 +211,7 @@ def test_split_container_specs_enforce_physical_isolation_and_zero_keys():
     assert cpu_spec["vault_or_judge_keys_injected"] is False
     assert cpu_spec["pass_authority"] is False
     assert cpu_spec["container_a_sut"]["env"]["LIBGL_ALWAYS_SOFTWARE"] == "1"
+    assert "--network=none" in cpu_spec["container_a_sut"]["flags"]
     assert "Xvfb" in cpu_spec["container_a_sut"]["xvfb_command"]
     assert cpu_spec["container_b_qllm"]["sut_filesystem_access"] is False
     assert cpu_spec["container_b_qllm"]["sut_exec_access"] is False
@@ -213,6 +219,7 @@ def test_split_container_specs_enforce_physical_isolation_and_zero_keys():
     gpu_spec = build_split_container_specs(sut_image="sut:test", qllm_image="qllm:test", use_gpu=True)
     assert gpu_spec["achieved_rung"] == "real_gpu"
     assert "--gpus=all" in gpu_spec["container_a_sut"]["flags"]
+    assert "--network=none" in gpu_spec["container_a_sut"]["flags"]
 
 
 def test_interactive_qllm_real_subprocess_3way_delta_replay_and_injection_quarantine(tmp_path: pathlib.Path):

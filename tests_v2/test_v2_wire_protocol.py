@@ -1477,6 +1477,7 @@ def test_job1b_split_container_a_and_b_schema_v2_raf_canvas_snapshots_and_inject
                 "schema_version": "2.0",
                 "case_id": "raf-clean-01",
                 "kind": "job1b_split_canary",
+                "target_repo": "opaque/app",
                 "inputs": {"app_dir": "app_dir", "input_sequence": "input_sequence.json", "contract": "contract.yaml"},
             }
         ),
@@ -1527,6 +1528,7 @@ def test_job1b_split_container_a_and_b_schema_v2_raf_canvas_snapshots_and_inject
                 "schema_version": "2.0",
                 "case_id": "raf-frozen-02",
                 "kind": "job1b_split_canary",
+                "target_repo": "opaque/app",
                 "inputs": {"app_dir": "app_dir", "input_sequence": "input_sequence.json", "contract": "contract.yaml"},
             }
         ),

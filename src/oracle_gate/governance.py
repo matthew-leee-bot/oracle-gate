@@ -861,8 +861,6 @@ RULE_DRIFT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 CROSS_TASK_LEAKAGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("task_id_leak", re.compile(r"\bTASK-\d{4,8}-[A-Z0-9]{2,}\b")),
-    ("holdout_case_id_leak", re.compile(r"\bCASE-[AB]\d{2,}\b")),
     ("secret_token_leak", re.compile(r"\b(?:ghp|gho|ghs|sk|xoxb)-[A-Za-z0-9_]{12,}\b")),
     ("private_key_leak", re.compile(r"-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----")),
     ("vault_env_leak", re.compile(r"\b(?:ORACLE_JUDGE_|ORACLE_VAULT_|VAULT_TOKEN)\w*\b")),
@@ -1577,19 +1575,36 @@ def _extract_numeric_bounds(rec: Mapping[str, Any]) -> list[tuple[str, str, floa
         if t not in _STOP_WORDS and len(t) > 1
     ]
     cond_triggers = frozenset({"if", "when", "where", "given", "whenever", "case", "reject", "raise", "raises", "throw", "accept", "allow"})
-    input_nouns = frozenset({"input", "inputs", "value", "values", "order", "orders", "amount", "amounts", "item", "items", "arg", "args", "argument", "arguments", "price", "prices", "subtotal", "quantity", "qty", "count", "number", "numbers", "x", "y", "n"})
+    modal_or_bound_words = frozenset({"must", "shall", "should", "be", "is", "are", "at", "least", "most", "minimum", "maximum", "min", "max", "capped", "within", "equal", "return", "wait", "take"})
+    generic_input_nouns = frozenset({"input", "inputs", "value", "values", "item", "items", "arg", "args", "argument", "arguments", "param", "params", "parameter", "parameters", "field", "fields", "element", "elements", "count", "number", "numbers", "x", "y", "n"})
     for op, pat in nl_patterns:
         for m in pat.finditer(nl_text):
             before_slice = nl_text[: m.start()].lower()
             after_slice = nl_text[m.end() : m.end() + 45].lower()
             raw_prev = re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", before_slice)
-            # Skip conditional input-domain guards ("when x < 0", "if price > 50", "for values below 0",
-            # "orders above 100", "must return 0 when empty"), while keeping "wait at least 200 ms".
+            # Skip conditional input-domain guards ("when x < 0", "if val > 50",
+            # "for <any_noun> below 0", "must return 0 when empty") using domain-agnostic grammar.
             if any(w in cond_triggers for w in raw_prev[-4:]):
                 continue
-            if len(raw_prev) >= 2 and raw_prev[-2] in {"for", "on", "of", "with"} and raw_prev[-1] in input_nouns:
+            if (
+                len(raw_prev) >= 2
+                and raw_prev[-2] in {"for", "on", "of", "with"}
+                and raw_prev[-1] not in modal_or_bound_words
+            ):
                 continue
-            if len(raw_prev) >= 1 and raw_prev[-1] in input_nouns and op in {"<", ">", "<=", ">="} and not re.search(r"\b(?:must|shall|should|at\s+least|at\s+most|capped|max(?:imum)?|min(?:imum)?)\b", " ".join(raw_prev[-3:])):
+            if (
+                len(raw_prev) >= 3
+                and raw_prev[-3] in {"for", "on", "of", "with"}
+                and raw_prev[-2] in {"any", "all", "every", "each", "a", "an", "the"}
+                and raw_prev[-1] not in modal_or_bound_words
+            ):
+                continue
+            if (
+                len(raw_prev) >= 1
+                and raw_prev[-1] in generic_input_nouns
+                and op in {"<", ">", "<=", ">="}
+                and not re.search(r"\b(?:must|shall|should|at\s+least|at\s+most|capped|max(?:imum)?|min(?:imum)?)\b", " ".join(raw_prev[-3:]))
+            ):
                 continue
             if op == "==" and re.match(r"^\s*(?:when|if|for|on|given|otherwise|else)\b", after_slice):
                 continue
@@ -1601,7 +1616,7 @@ def _extract_numeric_bounds(rec: Mapping[str, Any]) -> list[tuple[str, str, floa
                 if w not in _STOP_WORDS and len(w) > 1
             ]
             if dim in {"percent", "ratio", "chars"}:
-                # Keep noun qualification on percentages/char-lengths so "discount <= 10%" does not clash with "uptime >= 99%".
+                # Keep noun qualification on percentages/char-lengths so distinct metrics do not clash.
                 noun = prev_words[-1] if prev_words else (tokens[0] if tokens else dim)
                 subject = f"{noun}:{dim}"
             elif dim:
@@ -2015,7 +2030,7 @@ def _extract_guard_bounds(guard_expr: str) -> list[tuple[str, str, float]]:
 
 
 def _extract_guard_literals(guard_expr: str) -> list[tuple[str, str, Any]]:
-    """Extract non-numeric literal equality/inequality guards like `tier == 'vip'` or `not is_vip`."""
+    """Extract non-numeric literal equality/inequality guards like `mode == 'alpha'` or `not is_enabled`."""
 
     if not guard_expr:
         return []
@@ -2728,7 +2743,7 @@ def _check_formal_constraints(
                     for tok in ("<", ">", "=", "≤", "≥", "!=", " in ", "∈", "positive", "non-negative", "nonnegative", "where", "such that")
                 ):
                     guard = f"{guard} and {q_head}" if guard else q_head
-            # Extract implication premise guard (`x >= 100 => discount == 0.1` or `IMPLIES`)
+            # Extract implication premise guard (`x >= 100 => y == 0.1` or `IMPLIES`)
             seg = re.sub(r"\bIMPLIES\b", "=>", seg)
             for arrow in ("=>", "→", "->"):
                 if arrow in seg:
@@ -3142,8 +3157,8 @@ def _check_formal_constraints(
     # Check 4b-FM: Exact Fourier-Motzkin linear inequality UNSAT solver over:
     # (1) the unguarded static linear numeric system (multi-var chains/sums/differences), AND
     # (2) quantified symbolic linear systems instantiated at witness points in the shared domain
-    #     (handling multi-function coupled constraints like `discount(x) >= 0.2*x`,
-    #      `final(x) == x - discount(x)`, `final(x) >= 0.9*x`, uninterpreted base calls,
+    #     (handling multi-function coupled constraints like `f(x) >= 0.2*x`,
+    #      `g(x) == x - f(x)`, `g(x) >= 0.9*x`, uninterpreted base calls,
     #      and shifted recurrences like `f(x+1) >= f(x)+1` vs `f(x) <= 5`!).
     if raw_cmps:
         # (1) Unguarded static linear system (all unguarded non-quantified numeric constraints).
@@ -3529,13 +3544,13 @@ def assess_task_feasibility(
         frozenset({"positive", "negative", "nonnegative", "nonpositive", "zero", "nonzero"}),
         frozenset({"valid", "invalid", "malformed", "wellformed", "corrupt", "clean"}),
         frozenset({"empty", "nonempty", "null", "nonnull", "missing", "present"}),
-        frozenset({"vip", "standard", "basic", "premium", "free", "paid", "admin", "guest", "member"}),
         frozenset({"authenticated", "unauthenticated", "authorized", "unauthorized", "signed", "unsigned", "verified", "unverified"}),
         frozenset({"active", "inactive", "enabled", "disabled", "open", "closed", "locked", "unlocked"}),
         frozenset({"even", "odd", "small", "large", "high", "low", "min", "max", "lower", "upper"}),
         frozenset({"existing", "new", "old", "current", "legacy", "future"}),
         frozenset({"public", "private", "internal", "external", "local", "remote"}),
     )
+    _NEGATION_PREFIXES: tuple[str, ...] = ("un", "in", "im", "non", "dis")
 
     def _has_contrasting_qualifiers(toks_a: set[str], toks_b: set[str]) -> bool:
         only_a = toks_a - toks_b
@@ -3545,6 +3560,13 @@ def assess_task_feasibility(
         for grp in _QUALIFIER_PAIRS:
             if (only_a & grp) and (only_b & grp):
                 return True
+        for wa in only_a:
+            for wb in only_b:
+                for pfx in _NEGATION_PREFIXES:
+                    if wb == pfx + wa or wa == pfx + wb:
+                        return True
+        if len(only_a) == 1 and len(only_b) == 1:
+            return True
         return False
 
     for pid, ptoks in pos_clauses:

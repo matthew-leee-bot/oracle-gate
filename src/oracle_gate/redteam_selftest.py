@@ -30,6 +30,7 @@ from .live_uat import (
     LiveUATError,
     ScopedEgressBroker,
     build_job1b_manifest,
+    run_scripted_live_cli_uat,
     scan_prompt_injection,
 )
 from .qa_check import run_contrastive_mutant_check, run_qa_check, run_v2_wire_qa_check
@@ -103,31 +104,22 @@ def _resolve_input(case_dir: pathlib.Path, inputs: dict[str, Any], name: str) ->
 def _load_case(case_dir: pathlib.Path) -> dict[str, Any]:
     manifest = case_dir / "case.yaml"
     if not manifest.is_file():
-        alt = case_dir / "case.json"
-        if alt.is_file():
-            manifest = alt
-        else:
-            raise CaseError("case.yaml is missing")
+        raise CaseError("case.yaml is missing")
     data = load_structured_file(manifest)
     if not isinstance(data, dict):
         raise CaseError("case.yaml must be a mapping")
-    raw_sv = data.get("schema_version")
-    sv = "2.0" if raw_sv in ("2.0", 2.0, 2) else raw_sv
-    if sv not in SUPPORTED_SCHEMA_VERSIONS:
+    sv = data.get("schema_version")
+    if not isinstance(sv, str) or sv not in SUPPORTED_SCHEMA_VERSIONS:
         raise CaseError("unsupported case.yaml schema_version")
-    data["schema_version"] = sv
-    if sv == "1.0":
-        if set(data) != CASE_KEYS:
-            raise CaseError(
-                "case.yaml must contain exactly five top-level keys: "
-                + ", ".join(sorted(CASE_KEYS))
-            )
-    else:
-        required_v2 = {"schema_version", "case_id", "kind", "inputs"}
-        if not required_v2.issubset(set(data)):
-            raise CaseError("v2 case.yaml missing required keys")
+    if set(data) != CASE_KEYS:
+        raise CaseError(
+            "case.yaml must contain exactly five top-level keys: "
+            + ", ".join(sorted(CASE_KEYS))
+        )
     if not isinstance(data.get("case_id"), str) or not data["case_id"].strip():
         raise CaseError("case_id must be a non-empty string")
+    if not isinstance(data.get("target_repo"), str) or not data["target_repo"].strip():
+        raise CaseError("target_repo must be a non-empty string")
     if data.get("kind") not in KINDS:
         raise CaseError("unsupported case kind")
     if not isinstance(data.get("inputs"), dict):
@@ -531,17 +523,40 @@ def _run_live_uat_case(
         if broker.injection_alerts:
             injection_clean = False
 
+    ac_evidences: list[dict[str, Any]] = []
+    if spec.get("ac_evidences"):
+        raise CaseError("live_uat uat_spec must not supply raw ac_evidences; declare executable modes")
+
     try:
+        for mode_cfg in spec.get("modes") or []:
+            if not isinstance(mode_cfg, dict):
+                raise LiveUATError("INVALID_MODE_CONFIG", "mode entry must be a mapping")
+            mode = mode_cfg.get("mode")
+            if mode == "scripted_live_cli":
+                ac_evidences.append(
+                    run_scripted_live_cli_uat(
+                        steps=mode_cfg.get("steps") or [],
+                        cwd=case_dir,
+                        declared_rung=str(mode_cfg.get("declared_rung") or "live_sandbox"),
+                        achieved_rung=str(mode_cfg.get("achieved_rung") or "live_sandbox"),
+                        env=env,
+                    )
+                )
+            else:
+                raise LiveUATError("UNSUPPORTED_JOB1B_MODE", f"unsupported selftest live_uat mode {mode!r}")
+
         manifest = build_job1b_manifest(
             task_id=str(spec.get("task_id") or "SELFTEST-TASK"),
             change_type=str(spec.get("change_type") or "feature"),
             head_sha=str(spec.get("head_sha") or ("a" * 40)),
             tree_hash=str(spec.get("tree_hash") or ("b" * 40)),
-            ac_evidences=spec.get("ac_evidences") or [],
+            ac_evidences=ac_evidences,
             env=env,
             skip_requested=bool(spec.get("skip_requested", False)),
+            required_modes=spec.get("required_modes") or (),
             owner_waiver=spec.get("owner_waiver"),
-            owner_secret_key=spec.get("owner_secret_key"),
+            owner_public_key=spec.get("owner_public_key"),
+            now_utc=spec.get("now_utc"),
             host_evidence_key=spec.get("host_evidence_key"),
         )
     except LiveUATError as exc:
@@ -613,7 +628,7 @@ def _run_qa_check_case(
     _write_artifact(out_root, case_id, "qa-report.json", report)
     rejected_stage: str | None = None
     reason_code: str | None = None
-    for st in ("V0", "V1", "V2", "V3", "V4"):
+    for st in ("V0", "V1", "V2", "V3", "V4", "V6"):
         st_info = (report.get("stages") or {}).get(st)
         if isinstance(st_info, dict) and st_info.get("issues"):
             rejected_stage = st

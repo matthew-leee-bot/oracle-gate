@@ -42,7 +42,8 @@ import urllib.parse
 from html.parser import HTMLParser
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
-from .e_strict import build_scrubbed_env, enforce_verified_at_rung
+from .e_strict import SAFE_PATH_DIRS, build_scrubbed_env, enforce_verified_at_rung
+from .ed25519_verify import ed25519_verify
 from .v2_schemas import (
     FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES,
     JOB1B_MODES,
@@ -102,30 +103,27 @@ def assert_zero_judge_or_vault_keys(env: Mapping[str, str]) -> None:
         )
 
 
-def sign_owner_waiver(
-    *,
-    task_id: str,
-    head_sha: str,
-    tree_hash: str,
-    waived_modes: Sequence[str],
-    reason: str,
-    owner_id: str,
-    owner_secret_key: str | bytes,
-) -> dict[str, Any]:
-    """Create a cryptographically signed Owner waiver for skipping/downgrading Job 1B."""
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-    payload = {
-        "schema_version": "2.0",
-        "task_id": task_id,
-        "head_sha": head_sha,
-        "tree_hash": tree_hash,
-        "waived_modes": sorted(str(m) for m in waived_modes),
-        "reason": reason,
-        "owner_id": owner_id,
-    }
-    key = owner_secret_key.encode("utf-8") if isinstance(owner_secret_key, str) else owner_secret_key
-    sig = hmac.new(key, canonical_json(payload).encode("utf-8"), hashlib.sha256).hexdigest()
-    return {**payload, "owner_sig": f"hmac-sha256:{sig}"}
+
+def _is_real_sha40(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HEX40_RE.fullmatch(value)) and value != ("0" * 40)
+
+
+def _parse_iso_utc(value: Any) -> _dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(_dt.timezone.utc)
 
 
 def verify_owner_waiver(
@@ -134,40 +132,58 @@ def verify_owner_waiver(
     task_id: str,
     head_sha: str,
     tree_hash: str,
-    owner_secret_key: str | bytes | None,
+    owner_public_key: str | bytes | None,
     required_modes: Sequence[str] = (),
+    now_utc: str | None = None,
 ) -> tuple[bool, str]:
-    """Verify Owner cryptographic signature before allowing any Job 1B skip/downgrade."""
+    """Verify an asymmetric Ed25519 Owner waiver using ONLY the Owner's public key.
+
+    Job 1B NEVER holds an Owner signing secret; waivers must be created out-of-band
+    by the Owner (see ``oracle_gate.owner_waiver.sign_owner_waiver``).
+    """
 
     if not isinstance(waiver, Mapping):
         return False, "JOB1B_MANDATORY_SKIP_DENIED: missing signed Owner waiver"
-    if owner_secret_key is None:
-        return False, "JOB1B_UNVERIFIED_WAIVER: missing Owner verification key"
+    if owner_public_key is None:
+        return False, "JOB1B_UNVERIFIED_WAIVER: missing Owner public verification key"
+    if not _is_real_sha40(head_sha) or not _is_real_sha40(tree_hash):
+        return False, "JOB1B_WAIVER_INVALID_COMMIT_BINDING: real non-zero 40-hex head_sha and tree_hash required"
     sig = waiver.get("owner_sig")
-    if not isinstance(sig, str) or not sig.startswith("hmac-sha256:"):
-        return False, "JOB1B_UNVERIFIED_WAIVER: missing or malformed owner_sig"
+    if not isinstance(sig, str) or not sig.startswith("ed25519:"):
+        return False, "JOB1B_UNVERIFIED_WAIVER: owner_sig must be an asymmetric ed25519 signature"
     if waiver.get("task_id") != task_id:
         return False, "JOB1B_WAIVER_TASK_MISMATCH"
-    if waiver.get("head_sha") != head_sha:
+    if not _is_real_sha40(waiver.get("head_sha")) or waiver.get("head_sha") != head_sha:
         return False, "JOB1B_WAIVER_HEAD_SHA_MISMATCH"
-    if waiver.get("tree_hash") != tree_hash:
+    if not _is_real_sha40(waiver.get("tree_hash")) or waiver.get("tree_hash") != tree_hash:
         return False, "JOB1B_WAIVER_TREE_HASH_MISMATCH"
     reason = str(waiver.get("reason") or "").strip()
     owner_id = str(waiver.get("owner_id") or "").strip()
     if not reason or not owner_id:
         return False, "JOB1B_WAIVER_INCOMPLETE"
+    nonce = waiver.get("nonce")
+    if not isinstance(nonce, str) or len(nonce.strip()) < 8:
+        return False, "JOB1B_WAIVER_MISSING_OR_WEAK_NONCE"
+    exp_dt = _parse_iso_utc(waiver.get("expires_at_utc"))
+    if exp_dt is None:
+        return False, "JOB1B_WAIVER_MISSING_OR_INVALID_EXPIRY"
+    ref_now = _parse_iso_utc(now_utc) if now_utc is not None else _dt.datetime.now(_dt.timezone.utc)
+    if ref_now is None:
+        return False, "JOB1B_WAIVER_INVALID_NOW_UTC"
+    if exp_dt <= ref_now:
+        return False, "JOB1B_WAIVER_EXPIRED"
+
     waived_modes = waiver.get("waived_modes")
-    if not isinstance(waived_modes, list):
+    if not isinstance(waived_modes, list) or not waived_modes:
+        return False, "JOB1B_WAIVER_INVALID_MODES"
+    if any(m not in JOB1B_MODES for m in waived_modes):
         return False, "JOB1B_WAIVER_INVALID_MODES"
     if required_modes and not set(required_modes).issubset(set(waived_modes)):
         return False, "JOB1B_WAIVER_MODE_NOT_COVERED"
 
     unsigned = {k: v for k, v in waiver.items() if k != "owner_sig"}
-    key = owner_secret_key.encode("utf-8") if isinstance(owner_secret_key, str) else owner_secret_key
-    expected = "hmac-sha256:" + hmac.new(
-        key, canonical_json(unsigned).encode("utf-8"), hashlib.sha256
-    ).hexdigest()
-    if not hmac.compare_digest(sig, expected):
+    message = canonical_json(unsigned).encode("utf-8")
+    if not ed25519_verify(owner_public_key, message, sig):
         return False, "JOB1B_WAIVER_SIGNATURE_INVALID"
     return True, "VERIFIED_OWNER_WAIVER"
 
@@ -587,6 +603,98 @@ class LLMBudgetCap:
 LLMProviderFn = Callable[[str, str], Mapping[str, Any]]
 
 
+def make_http_llm_provider(
+    endpoint_url: str,
+    *,
+    model: str = "test-model",
+    timeout_seconds: float = 15.0,
+    allow_loopback_for_sandbox: bool = False,
+    extra_headers: Mapping[str, str] | None = None,
+    max_response_bytes: int = 262_144,
+) -> LLMProviderFn:
+    """Create a real stdlib HTTP/HTTPS provider for capped ``live_llm_call`` runs."""
+
+    parsed = urllib.parse.urlsplit(endpoint_url)
+    if parsed.scheme not in {"http", "https"}:
+        raise LiveUATError("LLM_ENDPOINT_INVALID", f"unsupported scheme {parsed.scheme!r}")
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not host:
+        raise LiveUATError("LLM_ENDPOINT_INVALID", "missing host in LLM endpoint URL")
+    if _is_blocked_ip(host, allow_loopback=allow_loopback_for_sandbox):
+        raise LiveUATError("EGRESS_SSRF_BLOCKED", f"blocked IP target {host!r}")
+
+    def _invoke(api_key: str, prompt: str) -> Mapping[str, Any]:
+        if not allow_loopback_for_sandbox:
+            try:
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise LiveUATError("EGRESS_DNS_FAILED", f"could not resolve {host!r}: {exc}") from exc
+            for info in infos:
+                resolved_ip = str(info[4][0])
+                if _is_blocked_ip(resolved_ip, allow_loopback=False):
+                    raise LiveUATError(
+                        "EGRESS_SSRF_BLOCKED",
+                        f"LLM host {host!r} resolved to blocked IP {resolved_ip}",
+                    )
+        req_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            **{str(k): str(v) for k, v in (extra_headers or {}).items()},
+        }
+        payload = json.dumps(
+            {
+                "model": model,
+                "prompt": prompt,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+        ).encode("utf-8")
+        try:
+            status_code, _, raw_body = _default_http_transport(
+                "POST", endpoint_url, req_headers, payload, timeout_seconds
+            )
+        except OSError as exc:
+            raise LiveUATError("LLM_HTTP_TRANSPORT_ERROR", f"LLM HTTP call failed: {exc}") from exc
+        if len(raw_body) > max_response_bytes:
+            raise LiveUATError(
+                "LLM_RESPONSE_TOO_LARGE",
+                f"LLM response {len(raw_body)} bytes exceeds {max_response_bytes}",
+            )
+        if status_code < 200 or status_code >= 300:
+            raise LiveUATError("LLM_HTTP_STATUS_ERROR", f"LLM endpoint returned HTTP {status_code}")
+        try:
+            data = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LiveUATError("LLM_RESPONSE_INVALID_JSON", f"invalid JSON from LLM endpoint: {exc}") from exc
+        if not isinstance(data, Mapping):
+            raise LiveUATError("LLM_RESPONSE_INVALID_JSON", "LLM response payload must be a JSON object")
+
+        text = ""
+        if isinstance(data.get("text"), str):
+            text = data["text"]
+        elif isinstance(data.get("output"), str):
+            text = data["output"]
+        elif isinstance(data.get("response"), str):
+            text = data["response"]
+        elif isinstance(data.get("choices"), list) and data["choices"]:
+            first = data["choices"][0]
+            if isinstance(first, Mapping):
+                msg = first.get("message")
+                if isinstance(msg, Mapping) and isinstance(msg.get("content"), str):
+                    text = msg["content"]
+                elif isinstance(first.get("text"), str):
+                    text = first["text"]
+
+        usage = data.get("usage") if isinstance(data.get("usage"), Mapping) else {}
+        raw_tokens = data.get("tokens", usage.get("total_tokens"))
+        tokens = int(raw_tokens) if isinstance(raw_tokens, (int, float)) else max(1, (len(prompt) + len(text)) // 4)
+        raw_cost = data.get("cost_usd", 0.0)
+        cost_usd = float(raw_cost) if isinstance(raw_cost, (int, float)) else 0.0
+        return {"text": text, "tokens": max(1, tokens), "cost_usd": max(0.0, cost_usd)}
+
+    return _invoke
+
+
 class CappedLLMRunner:
     """Executes live AI-feature calls with a capped ``TEST_APP_LLM_KEY`` only."""
 
@@ -768,6 +876,7 @@ def build_split_container_specs(
     qllm_image: str,
     fixed_timestep_ms: int = 16,
     use_gpu: bool = False,
+    egress_broker_enabled: bool = False,
     display: str = ":99",
     ipc_socket_path: str = "/run/oracle-ipc/action.sock",
 ) -> dict[str, Any]:
@@ -775,9 +884,10 @@ def build_split_container_specs(
 
     Enforces physical split:
     - Container A has app + Xvfb + Mesa ``llvmpipe`` (or GPU + fixed timestep),
-      read-only rootfs, cap-drop ALL, 0 Vault/Judge keys.
+      read-only rootfs, cap-drop ALL, ``--network=none`` by default (unless
+      Phase B scoped egress broker is explicitly declared), 0 Vault/Judge keys.
     - Container B has ZERO SUT filesystem mounts, ZERO exec rights on Container A,
-      0 Vault/Judge keys, and only the schema-checked action IPC socket.
+      ``--network=none``, 0 Vault/Judge keys, and only the schema-checked action IPC socket.
     """
 
     container_a_env = {
@@ -791,6 +901,7 @@ def build_split_container_specs(
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         "--tmpfs=/tmp:rw,noexec,nosuid,size=256m",
+        "--network=oracle-egress-broker" if egress_broker_enabled else "--network=none",
     ]
     if use_gpu:
         container_a_flags.append("--gpus=all")
@@ -936,6 +1047,146 @@ class SubprocessContainerAAdapter:
             self._proc = None
 
 
+class HttpContainerBQLLMAdapter:
+    """Real HTTP Container B Q-LLM client exchanging sanitized observations for ActionIntents."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        *,
+        api_key: str | None = None,
+        model: str | None = None,
+        timeout_seconds: float = 15.0,
+        allow_loopback_for_sandbox: bool = False,
+    ) -> None:
+        parsed = urllib.parse.urlsplit(endpoint_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise LiveUATError("QLLM_ENDPOINT_INVALID", f"invalid Q-LLM endpoint {endpoint_url!r}")
+        if _is_blocked_ip(parsed.hostname, allow_loopback=allow_loopback_for_sandbox):
+            raise LiveUATError("EGRESS_SSRF_BLOCKED", f"blocked Q-LLM host {parsed.hostname!r}")
+        self._endpoint_url = endpoint_url
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._api_key = api_key
+        self._model = model
+        self._timeout = timeout_seconds
+        self._allow_loopback = allow_loopback_for_sandbox
+
+    def plan_next_action(
+        self,
+        sanitized_observation: Mapping[str, Any],
+        turn_index: int,
+        allowed_actions: Sequence[str],
+    ) -> dict[str, Any]:
+        if not self._allow_loopback:
+            try:
+                infos = socket.getaddrinfo(self._host, self._port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise LiveUATError("EGRESS_DNS_FAILED", f"could not resolve {self._host!r}: {exc}") from exc
+            for info in infos:
+                if _is_blocked_ip(str(info[4][0]), allow_loopback=False):
+                    raise LiveUATError("EGRESS_SSRF_BLOCKED", f"Q-LLM host resolved to blocked IP")
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        body = json.dumps(
+            {
+                "model": self._model,
+                "turn_index": turn_index,
+                "allowed_actions": list(allowed_actions),
+                "sanitized_observation": dict(sanitized_observation),
+            }
+        ).encode("utf-8")
+        try:
+            status_code, _, raw = _default_http_transport(
+                "POST", self._endpoint_url, headers, body, self._timeout
+            )
+        except OSError as exc:
+            raise LiveUATError("QLLM_TRANSPORT_ERROR", f"Q-LLM request failed: {exc}") from exc
+        if status_code < 200 or status_code >= 300:
+            raise LiveUATError("QLLM_HTTP_STATUS_ERROR", f"Q-LLM endpoint returned HTTP {status_code}")
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise LiveUATError("QLLM_INVALID_RESPONSE", f"invalid Q-LLM JSON: {exc}") from exc
+        if isinstance(parsed, Mapping) and isinstance(parsed.get("intent"), Mapping):
+            return dict(parsed["intent"])
+        if isinstance(parsed, Mapping):
+            return dict(parsed)
+        raise LiveUATError("QLLM_INVALID_RESPONSE", "Q-LLM response must be a JSON ActionIntent object")
+
+
+class SubprocessContainerBQLLMAdapter:
+    """Isolated JSON-lines subprocess adapter for Container B Q-LLM action planning."""
+
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: str | pathlib.Path,
+        timeout_seconds: float = 15.0,
+    ) -> None:
+        self._command = list(command)
+        self._cwd = pathlib.Path(cwd)
+        self._timeout = timeout_seconds
+        self._proc: subprocess.Popen[str] | None = None
+
+    def _ensure_started(self) -> None:
+        if self._proc is not None:
+            return
+        scrubbed, findings = build_scrubbed_env(source_env=None)
+        if findings:
+            raise LiveUATError("CONTAINER_B_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
+        assert_zero_judge_or_vault_keys(scrubbed)
+        self._proc = subprocess.Popen(
+            self._command,
+            cwd=str(self._cwd),
+            env=scrubbed,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def plan_next_action(
+        self,
+        sanitized_observation: Mapping[str, Any],
+        turn_index: int,
+        allowed_actions: Sequence[str],
+    ) -> dict[str, Any]:
+        self._ensure_started()
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        req = {
+            "turn_index": turn_index,
+            "allowed_actions": list(allowed_actions),
+            "sanitized_observation": dict(sanitized_observation),
+        }
+        self._proc.stdin.write(canonical_json(req) + "\n")
+        self._proc.stdin.flush()
+        line = self._proc.stdout.readline()
+        if not line:
+            raise LiveUATError("CONTAINER_B_EXITED", "Container B Q-LLM subprocess closed stdout unexpectedly")
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise LiveUATError("QLLM_INVALID_RESPONSE", f"invalid Q-LLM JSON line: {exc}") from exc
+        if not isinstance(raw, Mapping):
+            raise LiveUATError("QLLM_INVALID_RESPONSE", "Q-LLM output must be a JSON object")
+        return dict(raw)
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+
 DEFAULT_ALLOWED_QLLM_ACTIONS: tuple[str, ...] = (
     "click",
     "type_text",
@@ -974,27 +1225,48 @@ def replay_bug_in_clean_container(
     seed: int,
     fixed_timestep_ms: int,
     action_intents: Sequence[Mapping[str, Any]],
+    original_failure_reason: str | None = None,
+    original_failure_state_hash: str | None = None,
 ) -> dict[str, Any]:
-    """Replay a discovered failure from a fresh Container A state deterministically."""
+    """Replay a discovered failure from a fresh Container A state deterministically.
+
+    Verifies that the replayed failure matches the original failure reason and
+    composite state hash when provided (never silently marking a different
+    outcome as reproduced).
+    """
 
     fresh = container_a.spawn_clean()
     try:
         obs = fresh.reset(seed=seed, fixed_timestep_ms=fixed_timestep_ms)
         replay_hashes = [obs.composite_state_hash()]
-        reproduced = obs.failure_detected
+        raw_reproduced = obs.failure_detected
         failure_reason = obs.failure_reason
         executed_turns = 0
 
         for intent in action_intents:
-            if reproduced:
+            if raw_reproduced:
                 break
             obs = fresh.apply_action(intent)
             executed_turns += 1
             replay_hashes.append(obs.composite_state_hash())
             if obs.failure_detected:
-                reproduced = True
+                raw_reproduced = True
                 failure_reason = obs.failure_reason
                 break
+
+        replayed_state_hash = obs.composite_state_hash()
+        reason_matches = (
+            original_failure_reason is None
+            or failure_reason == original_failure_reason
+        )
+        state_hash_matches = (
+            original_failure_state_hash is None
+            or replayed_state_hash == original_failure_state_hash
+        )
+        failure_matches_original = bool(
+            raw_reproduced and reason_matches and state_hash_matches
+        )
+        reproduced = failure_matches_original
 
         replay_script = {
             "schema_version": "2.0",
@@ -1005,6 +1277,12 @@ def replay_bug_in_clean_container(
         return {
             "clean_container_replayed": True,
             "reproduced": reproduced,
+            "failure_matches_original": failure_matches_original,
+            "reason_matches": reason_matches,
+            "state_hash_matches": state_hash_matches,
+            "original_failure_reason": original_failure_reason,
+            "original_failure_state_hash": original_failure_state_hash,
+            "replayed_failure_state_hash": replayed_state_hash,
             "failure_reason": failure_reason,
             "executed_turns": executed_turns,
             "replay_state_hashes": replay_hashes,
@@ -1060,6 +1338,9 @@ def run_interactive_qllm_uat(
     cycle_reason: str | None = None
     failure_discovered = obs.failure_detected
     failure_reason = obs.failure_reason
+    original_failure_state_hash: str | None = (
+        obs.composite_state_hash() if obs.failure_detected else None
+    )
     termination_reason = "completed"
 
     allowed_set = set(allowed_actions)
@@ -1154,6 +1435,7 @@ def run_interactive_qllm_uat(
         if obs.failure_detected:
             failure_discovered = True
             failure_reason = obs.failure_reason or "sut_invariant_violation"
+            original_failure_state_hash = obs.composite_state_hash()
             termination_reason = "failure_discovered"
             break
 
@@ -1175,6 +1457,8 @@ def run_interactive_qllm_uat(
             seed=seed,
             fixed_timestep_ms=fixed_timestep_ms,
             action_intents=executed_intents,
+            original_failure_reason=failure_reason,
+            original_failure_state_hash=original_failure_state_hash,
         )
 
     causal_3way = {
@@ -1244,6 +1528,131 @@ class HardwareBenchAdapter(Protocol):
     def execute_cycle(self, cycle_index: int, recipe_or_command: Mapping[str, Any]) -> HardwareCycleProof: ...
 
 
+class SubprocessHardwareBenchAdapter:
+    """Executes an external Stage 4 bench runner command and validates proof artifacts."""
+
+    def __init__(
+        self,
+        bench_id: str,
+        command: Sequence[str],
+        *,
+        cwd: str | pathlib.Path,
+        timeout_seconds: float = 60.0,
+    ) -> None:
+        if not bench_id or not str(bench_id).strip():
+            raise LiveUATError("INVALID_BENCH_ID", "bench_id must be non-empty")
+        if not command:
+            raise LiveUATError("INVALID_BENCH_COMMAND", "physical_hardware_bench requires bench_command")
+        self._bench_id = str(bench_id).strip()
+        self._command = [str(a) for a in command]
+        self._cwd = pathlib.Path(cwd)
+        self._timeout = timeout_seconds
+
+    def bench_id(self) -> str:
+        return self._bench_id
+
+    def execute_cycle(self, cycle_index: int, recipe_or_command: Mapping[str, Any]) -> HardwareCycleProof:
+        scrubbed, findings = build_scrubbed_env(source_env=None)
+        if findings:
+            raise LiveUATError("BENCH_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
+        assert_zero_judge_or_vault_keys(scrubbed)
+
+        req_payload = json.dumps(
+            {
+                "bench_id": self._bench_id,
+                "cycle_index": cycle_index,
+                "command": dict(recipe_or_command),
+            }
+        )
+        try:
+            proc = subprocess.run(
+                self._command,
+                input=req_payload,
+                cwd=str(self._cwd),
+                env=scrubbed,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise LiveUATError("BENCH_EXECUTION_FAILED", f"bench command failed: {exc}") from exc
+
+        if proc.returncode != 0:
+            raise LiveUATError(
+                "BENCH_EXECUTION_FAILED",
+                f"bench command exited with code {proc.returncode}: {proc.stderr.strip()[:300]}",
+            )
+        try:
+            raw = json.loads(proc.stdout)
+        except json.JSONDecodeError as exc:
+            raise LiveUATError(
+                "BENCH_ARTIFACT_INVALID",
+                f"bench stdout is not valid JSON proof artifact: {exc}",
+            ) from exc
+        if not isinstance(raw, Mapping):
+            raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof artifact must be a JSON object")
+
+        started = raw.get("started_at_utc")
+        completed = raw.get("completed_at_utc")
+        if _parse_iso_utc(started) is None or _parse_iso_utc(completed) is None:
+            raise LiveUATError(
+                "BENCH_ARTIFACT_INVALID",
+                "bench proof requires valid ISO-8601 UTC started_at_utc and completed_at_utc",
+            )
+
+        raw_frames = raw.get("camera_frames")
+        raw_sensors = raw.get("sensor_readings")
+        if not isinstance(raw_frames, list) or not raw_frames:
+            raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof requires non-empty camera_frames")
+        if not isinstance(raw_sensors, list) or not raw_sensors:
+            raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof requires non-empty sensor_readings")
+
+        validated_frames: list[dict[str, Any]] = []
+        for idx, frame in enumerate(raw_frames):
+            if not isinstance(frame, Mapping) or _parse_iso_utc(frame.get("ts_utc")) is None:
+                raise LiveUATError(
+                    "BENCH_ARTIFACT_INVALID",
+                    f"camera_frames[{idx}] missing valid ISO-8601 UTC ts_utc",
+                )
+            fhash = frame.get("frame_sha256")
+            if not isinstance(fhash, str) or not _HEX64_RE.fullmatch(fhash):
+                raise LiveUATError(
+                    "BENCH_ARTIFACT_INVALID",
+                    f"camera_frames[{idx}] missing valid 64-hex frame_sha256",
+                )
+            validated_frames.append(dict(frame))
+
+        validated_sensors: list[dict[str, Any]] = []
+        for idx, reading in enumerate(raw_sensors):
+            if not isinstance(reading, Mapping) or _parse_iso_utc(reading.get("ts_utc")) is None:
+                raise LiveUATError(
+                    "BENCH_ARTIFACT_INVALID",
+                    f"sensor_readings[{idx}] missing valid ISO-8601 UTC ts_utc",
+                )
+            if not str(reading.get("channel") or "").strip():
+                raise LiveUATError("BENCH_ARTIFACT_INVALID", f"sensor_readings[{idx}] missing channel")
+            try:
+                float(reading["value"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise LiveUATError(
+                    "BENCH_ARTIFACT_INVALID",
+                    f"sensor_readings[{idx}] missing numeric value",
+                ) from exc
+            validated_sensors.append(dict(reading))
+
+        return HardwareCycleProof(
+            cycle_index=int(raw.get("cycle_index", cycle_index)),
+            started_at_utc=str(started),
+            completed_at_utc=str(completed),
+            camera_frames=tuple(validated_frames),
+            sensor_readings=tuple(validated_sensors),
+            actuation_ok=bool(raw.get("actuation_ok", False)),
+            safety_abort_triggered=bool(raw.get("safety_abort_triggered", False)),
+            notes=str(raw.get("notes", "")),
+        )
+
+
 def run_hardware_bench_uat(
     *,
     bench: HardwareBenchAdapter,
@@ -1278,6 +1687,23 @@ def run_hardware_bench_uat(
 
     for idx, cmd in enumerate(cycle_commands, start=1):
         proof = bench.execute_cycle(idx, cmd)
+        if _parse_iso_utc(proof.started_at_utc) is None or _parse_iso_utc(proof.completed_at_utc) is None:
+            raise LiveUATError(
+                "BENCH_TIMESTAMP_INVALID",
+                f"cycle {idx} missing valid ISO-8601 UTC started_at_utc/completed_at_utc",
+            )
+        for f_idx, frame in enumerate(proof.camera_frames):
+            if _parse_iso_utc(frame.get("ts_utc")) is None:
+                raise LiveUATError(
+                    "BENCH_TIMESTAMP_INVALID",
+                    f"cycle {idx} camera_frames[{f_idx}] missing valid ISO-8601 UTC ts_utc",
+                )
+        for s_idx, reading in enumerate(proof.sensor_readings):
+            if _parse_iso_utc(reading.get("ts_utc")) is None:
+                raise LiveUATError(
+                    "BENCH_TIMESTAMP_INVALID",
+                    f"cycle {idx} sensor_readings[{s_idx}] missing valid ISO-8601 UTC ts_utc",
+                )
         frame_hashes = [str(f.get("frame_sha256", "")) for f in proof.camera_frames if f.get("frame_sha256")]
         camera_delta = len(set(frame_hashes)) >= 2
 
@@ -1452,8 +1878,10 @@ def build_job1b_manifest(
     ac_evidences: Sequence[Mapping[str, Any]],
     env: Mapping[str, str] | None = None,
     skip_requested: bool = False,
+    required_modes: Sequence[str] = (),
     owner_waiver: Mapping[str, Any] | None = None,
-    owner_secret_key: str | bytes | None = None,
+    owner_public_key: str | bytes | None = None,
+    now_utc: str | None = None,
     host_evidence_key: str | bytes | None = None,
     out_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
@@ -1466,20 +1894,29 @@ def build_job1b_manifest(
     violations: list[dict[str, str]] = []
     waiver_verified = False
 
+    if not _is_real_sha40(head_sha) or not _is_real_sha40(tree_hash):
+        violations.append(
+            {
+                "code": "INVALID_COMMIT_OR_TREE_HASH",
+                "message": "head_sha and tree_hash must be real non-zero 40-hex digests (0*40 forbidden)",
+            }
+        )
+
     if skip_requested:
-        if mandatory:
+        if owner_waiver is not None or mandatory:
             ok, msg = verify_owner_waiver(
                 owner_waiver,
                 task_id=task_id,
                 head_sha=head_sha,
                 tree_hash=tree_hash,
-                owner_secret_key=owner_secret_key,
+                owner_public_key=owner_public_key,
+                required_modes=required_modes,
+                now_utc=now_utc,
             )
             waiver_verified = ok
-            if not ok:
+            if mandatory and not ok:
                 violations.append({"code": "JOB1B_MANDATORY_SKIP_DENIED", "message": msg})
-        else:
-            waiver_verified = True
+        # Non-mandatory skips without a verified Owner waiver keep owner_waiver_verified=False.
     elif mandatory and not ac_evidences:
         violations.append(
             {
@@ -1518,25 +1955,52 @@ def build_job1b_manifest(
                     "message": f"evidence[{idx}] rung enforcement failed",
                 }
             )
-        # Mode-specific causal delta audit checks.
+        # Mode-specific causal delta & deterministic replay audit checks (fail closed!).
         if mode == "interactive_qllm_video":
-            deltas = item.get("causal_3way_deltas") or {}
-            if not deltas.get("any_causal_delta_observed"):
+            deltas = item.get("causal_3way_deltas")
+            if not isinstance(deltas, Mapping) or deltas.get("any_causal_delta_observed") is not True:
                 violations.append(
                     {
                         "code": "STATIC_OR_NO_CAUSAL_DELTA",
-                        "message": f"evidence[{idx}] interactive_qllm_video showed zero causal deltas",
+                        "message": f"evidence[{idx}] interactive_qllm_video failed causal delta audit",
                     }
                 )
+            if item.get("failure_discovered") is True:
+                replay = item.get("clean_container_replay")
+                if (
+                    not isinstance(replay, Mapping)
+                    or replay.get("clean_container_replayed") is not True
+                    or replay.get("reproduced") is not True
+                    or replay.get("failure_matches_original") is not True
+                ):
+                    violations.append(
+                        {
+                            "code": "FAILURE_NOT_REPRODUCED_IN_CLEAN_CONTAINER",
+                            "message": (
+                                f"evidence[{idx}] discovered failure was not deterministically "
+                                "reproduced in a clean Container A"
+                            ),
+                        }
+                    )
         elif mode == "physical_hardware_bench":
-            if not item.get("camera_causal_delta_observed") or not item.get("sensor_causal_delta_observed"):
+            if (
+                item.get("camera_causal_delta_observed") is not True
+                or item.get("sensor_causal_delta_observed") is not True
+            ):
                 violations.append(
                     {
                         "code": "MISSING_HARDWARE_CAUSAL_DELTA",
                         "message": f"evidence[{idx}] hardware bench requires both camera and sensor deltas",
                     }
                 )
-            if item.get("cycles_executed", 0) < 1:
+            if item.get("all_actuations_ok") is not True or item.get("any_safety_abort") is True:
+                violations.append(
+                    {
+                        "code": "HARDWARE_ACTUATION_FAILED",
+                        "message": f"evidence[{idx}] hardware actuation failed or triggered safety abort",
+                    }
+                )
+            if int(item.get("cycles_executed") or 0) < 1:
                 violations.append(
                     {
                         "code": "ZERO_HARDWARE_CYCLES",
@@ -1544,13 +2008,22 @@ def build_job1b_manifest(
                     }
                 )
         elif mode in {"live_net_or_api", "live_llm_call", "scripted_live_cli"}:
-            if item.get("causal_delta_observed") is False:
+            if item.get("causal_delta_observed") is not True:
                 violations.append(
                     {
                         "code": "STATIC_OR_NO_CAUSAL_DELTA",
-                        "message": f"evidence[{idx}] {mode} failed causal delta audit",
+                        "message": f"evidence[{idx}] {mode} missing or false causal_delta_observed",
                     }
                 )
+            if "causal_delta" in item:
+                cd = item.get("causal_delta")
+                if not isinstance(cd, Mapping) or cd.get("passed") is not True:
+                    violations.append(
+                        {
+                            "code": "STATIC_OR_NO_CAUSAL_DELTA",
+                            "message": f"evidence[{idx}] {mode} causal_delta.passed must be true",
+                        }
+                    )
 
     rungs = [
         str(e["verified_at"])
@@ -2344,7 +2817,7 @@ function main() {
   windowObj.self = windowObj;
   windowObj.globalThis = windowObj;
 
-  const ctx = vm.createContext(windowObj);
+  const ctx = vm.createContext(windowObj, { codeGeneration: { strings: false, wasm: false } });
   activeVmContext = ctx;
 
   // Execute all <script> tags in document order (external src + inline).
@@ -2397,7 +2870,7 @@ function main() {
     for (const item of batch) { try { item.cb(simTimeMs); } catch (_e) {} }
   }
 
-  const HUD_KEY_RE = /hud|speed|score|rpm|gear|fuel|health|status|telemetry|gauge|meter|counter|output|result|display|value|metric|readout|timer|clock|lap|pos|coord|alt|heading|temp|battery|level|points|lives|ammo|stats/i;
+  const HUD_KEY_RE = /hud|status|telemetry|gauge|meter|counter|output|result|display|value|metric|readout|timer|clock|panel|indicator|state|stats/i;
 
   function snapshotFrame(step, actionObj, labelStr, isSnapshot) {
     const hudState = {};
@@ -2644,9 +3117,24 @@ def _evaluate_html_js_offline(
                 "viewport": dict(viewport) if isinstance(viewport, Mapping) else {},
             }
         )
+        node_dir = str(pathlib.Path(node_bin).resolve().parent)
+        node_path_entries = list(dict.fromkeys([node_dir, *SAFE_PATH_DIRS]))
+        scrubbed_node_env = {
+            "PATH": os.pathsep.join(node_path_entries),
+            "HOME": "/tmp",
+            "TMPDIR": "/tmp",
+            "LC_ALL": "C.UTF-8",
+            "LANG": "C.UTF-8",
+        }
         proc = subprocess.run(
-            [node_bin, "-e", _NODE_OFFLINE_APP_EVALUATOR_JS],
+            [
+                node_bin,
+                "--disallow-code-generation-from-strings",
+                "-e",
+                _NODE_OFFLINE_APP_EVALUATOR_JS,
+            ],
             input=req,
+            env=scrubbed_node_env,
             capture_output=True,
             text=True,
             timeout=25,
@@ -2818,17 +3306,18 @@ def _frame_full_state_signature(frame: Mapping[str, Any]) -> str:
 
 def run_job1b_container_b(
     *,
-    case_dir: str | pathlib.Path,
     telemetry_path: str | pathlib.Path,
     out_dir: str | pathlib.Path,
+    case_dir: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Container B CaMeL Q-LLM observer: analyzes telemetry & emits strict 8-key report.
 
-    Holds strictly ZERO pass authority and ZERO signing authority. NEVER emits
+    Holds strictly ZERO pass authority, ZERO signing authority, and ZERO SUT app
+    source filesystem access (``case_dir`` is optional and only inspected for a
+    scalar ``case_id`` fallback if ``telemetry.json`` omitted it). NEVER emits
     verdict, PASS/APPROVE/GREEN/SIGNED strings, or signing/attestation keys.
     """
 
-    cdir = pathlib.Path(case_dir)
     tpath = pathlib.Path(telemetry_path)
     if tpath.is_dir():
         tpath = tpath / "telemetry.json"
@@ -2839,8 +3328,15 @@ def run_job1b_container_b(
     if not isinstance(telemetry, dict):
         raise LiveUATError("TELEMETRY_INVALID", "telemetry.json must be a JSON object")
 
-    fallback_case_id, _ = _resolve_case_layout(cdir)
-    case_id = str(telemetry.get("case_id") or fallback_case_id)
+    raw_case_id = telemetry.get("case_id")
+    if isinstance(raw_case_id, str) and raw_case_id.strip():
+        case_id = raw_case_id.strip()
+    elif case_dir is not None:
+        cdir = pathlib.Path(case_dir)
+        fallback_case_id, _ = _resolve_case_layout(cdir)
+        case_id = fallback_case_id
+    else:
+        case_id = tpath.parent.name
 
     frames_raw = telemetry.get("frames")
     frames = [f for f in frames_raw if isinstance(f, Mapping)] if isinstance(frames_raw, list) else []

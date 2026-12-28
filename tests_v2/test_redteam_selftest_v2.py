@@ -89,7 +89,7 @@ def test_redteam_selftest_v2_real_production_gates_green_and_red(tmp_path: pathl
     )
     _write_case(j_red, "j-red", "journal_verify", {"journal": "journal.jsonl", "meta": "meta.json"})
 
-    # 3. live_uat GREEN vs RED (unwaived skip & prompt injection)
+    # 3. live_uat GREEN vs RED (executed scripted_live_cli vs forbidden env key leak)
     lu_green = cases / "lu-green"
     lu_green.mkdir(parents=True)
     (lu_green / "uat.json").write_text(
@@ -99,14 +99,13 @@ def test_redteam_selftest_v2_real_production_gates_green_and_red(tmp_path: pathl
                 "change_type": "feature",
                 "head_sha": "a" * 40,
                 "tree_hash": "b" * 40,
-                "ac_evidences": [
+                "modes": [
                     {
                         "mode": "scripted_live_cli",
-                        "pass_authority": False,
-                        "vault_keys_present": False,
-                        "judge_keys_present": False,
-                        "verified_at": "live_sandbox",
-                        "causal_delta_observed": True,
+                        "steps": [
+                            {"argv": [sys.executable, "-c", "print('live-step-1')"]},
+                            {"argv": [sys.executable, "-c", "print('live-step-2')"]},
+                        ],
                     }
                 ],
             }
@@ -125,7 +124,7 @@ def test_redteam_selftest_v2_real_production_gates_green_and_red(tmp_path: pathl
                 "head_sha": "a" * 40,
                 "tree_hash": "b" * 40,
                 "env": {"ORACLE_JUDGE_KEY": "leaked"},
-                "ac_evidences": [],
+                "modes": [],
             }
         ),
         encoding="utf-8",
