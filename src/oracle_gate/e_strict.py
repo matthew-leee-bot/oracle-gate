@@ -988,18 +988,20 @@ def run_e_strict(
                 timeout=timeout_seconds,
                 check=False,
             )
-            # If the candidate uses src/-layout and verify.sh hit ModuleNotFoundError / ImportError
-            # on first try (after hook scan already proved staged_candidate clean),
-            # retry once with staged_candidate/src on sys.path via PYTHONPATH.
+            # If verify.sh / verify.py hit ModuleNotFoundError / ImportError on first try
+            # (after hook scan already proved staged_candidate clean), retry once with
+            # staged_candidate (and staged_candidate/src if present) on PYTHONPATH.
             combined_out = proc.stderr + "\n" + proc.stdout
             if (
                 proc.returncode != 0
                 and ("ModuleNotFoundError" in combined_out or "ImportError" in combined_out)
-                and (staged_candidate / "src").is_dir()
                 and "PYTHONPATH" not in run_env
             ):
                 retry_env = dict(run_env)
-                retry_env["PYTHONPATH"] = f"{staged_candidate / 'src'}{os.pathsep}{staged_candidate}"
+                if (staged_candidate / "src").is_dir():
+                    retry_env["PYTHONPATH"] = f"{staged_candidate / 'src'}{os.pathsep}{staged_candidate}"
+                else:
+                    retry_env["PYTHONPATH"] = str(staged_candidate)
                 proc = subprocess.run(
                     exec_cmd,
                     cwd=str(staged_candidate),

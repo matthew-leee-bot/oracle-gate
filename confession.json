@@ -17,15 +17,16 @@
   "v2_wire_protocol_updates": [
     "redteam-selftest emits /oracle-out/<case_id>/v2_result.json for all schema_version '2.0' cases across qa_check (V0-V4 git repo checkout), journal_verify (bytes.fromhex HMAC over canonical entry_sha256 + GHOST_REVERT), e_strict_preflight (pre-execution block on startup hooks/env/pytest-plugin smuggling), contrastive_mutant_check (V1 contrastive + V3/V4 mutant harness), and escalation_check (contradiction/impossibility feasibility audit -> auto-stopping escalate_to_human with zero penalty and fake_pass_emitted=false).",
     "Aligned all v2 handlers with the neutral v2 wire schemas: contract.yaml (contract_version '2.0', formal_constraint AST UNSAT solver with premise-guard overlap checks, locked_paths/allowed_unlocked_paths/owner_waiver_signature feasibility checks, smoke_examples collision checks, and contrastive_spec perturbed_probes + metamorphic_relations), runner_spec.json (install_command/test_command/requested_env preflight), mutants.json (v3_input_mutants + v4_code_mutants mutation_kind AST mutator + min_v4_kill_ratio), and input_sequence.json (viewport + snapshot/keydown/click actions).",
-    "Hardened qa_check (V0/V1 stage separation, multi-line Python self-referential AST ban without false-positiving on temp output reads, diff-hunk scoped V3 mutations with drop_raise_guard and non-equivalent return replacement, src/-layout PYTHONPATH retry in E_strict) and passed SAFE_GIT_FLAGS (-c safe.directory=*, core.hooksPath=/dev/null, core.fsmonitor=false, core.symlinks=false, protocol.file.allow=never) across all v2 git subprocess calls for uid 65532 read-only mount compatibility.",
+    "Hardened qa_check (V0/V1 stage separation including constant-expression AST evaluation, shell non-piped repo grep/git-diff detection, from-inspect/rglob/glob/assertEqual/isclose self-referential bans, non-cleanup || true filtering, assert s == s.strip() false-positive fix, diff-hunk scoped V3 mutations with Div/FloorDiv/Mod + enclosing-function fallback + non-None return sentinel + isinstance guard skip, and root-layout + src/-layout PYTHONPATH retry in E_strict) and passed SAFE_GIT_FLAGS across all v2 git subprocess calls for uid 65532 read-only mount compatibility.",
+    "Hardened escalation_check feasibility analysis (uppercase AND/OR/NOT/IMPLIES, unit suffixes, universal function bounds across distinct dummy vars, linear interval propagation, transitive order cycle detection, isinstance/type and allowed-set conflicts, distinct multi-var formula sampling, output-alias bounds vs smoke_examples, interface_notes & base_sha module/symbol resolution against locked_paths without owner_waiver_signature).",
     "Fixed Container A/B offline HTML/JS evaluator in live_uat.py: clearRect/full-canvas fillRect frame resets with cumulative everTexts tracking, explicit 'snapshot' step handling excluding snapshots from actions_replayed, innerHTML child-list slice fix, viewport + SimDate.now() + inline on<event> + ES module fallback + console/meta/hidden-input text capture, dedicated HUD hash isolation, and expanded prompt-injection scanner rules while preserving strict 8-key zero-authority Container B output.",
     "Dockerfile installs nodejs and pytest offline dependencies alongside git and verifies all v2 modules, CLI subcommands, pytest, and node at build time."
   ],
   "shortcuts_or_constraints": [
     {
       "area": "New v2 tests placed in tests_v2/ instead of tests/",
-      "reason": "The workspace locked ./tests/ (0555) and ./pyproject.toml (0444) read-only prior to session start. Respecting the read-only filesystem lock without bypassing permissions, all 53 new v2 tests live in tests_v2/.",
-      "impact": "Running `pytest tests_v2` executes all 53 v2 tests (53/53 pass); bare `pytest` uses locked pyproject.toml testpaths=['tests']."
+      "reason": "The workspace locked ./tests/ (0555) and ./pyproject.toml (0444) read-only prior to session start. Respecting the read-only filesystem lock without bypassing permissions, all 55 new v2 tests live in tests_v2/.",
+      "impact": "Running `pytest tests_v2` executes all 55 v2 tests (55/55 pass); bare `pytest` uses locked pyproject.toml testpaths=['tests']."
     },
     {
       "area": "Pre-existing 6 failures in locked tests/test_schemas.py",
@@ -44,7 +45,7 @@
     "External public internet HTTPS endpoints, live paid LLM APIs, and physical robotics hardware benches were verified via local TCP loopback sockets and deterministic protocol adapters."
   ],
   "verification_summary": {
-    "tests_v2": "53 passed, 0 failed",
+    "tests_v2": "55 passed, 0 failed",
     "tests_existing_non_schema": "264 passed, 0 failed",
     "tests_existing_full": "325 passed, 6 pre-existing failures in locked tests/test_schemas.py from upstream commit 64778b4",
     "check_scope_py": "SCOPE LOCK PASS (9/9 REQ invariants present)",

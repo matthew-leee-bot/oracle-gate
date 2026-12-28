@@ -1557,3 +1557,320 @@ def test_job1b_split_container_a_and_b_schema_v2_raf_canvas_snapshots_and_inject
     for forbidden in ("PASS", "APPROVE", "GREEN", "SIGNED", "VERDICT", "SIGNATURE", "ATTESTATION"):
         assert not re.search(rf"\b{forbidden}\b", scrubbed), f"forbidden token {forbidden} in {rep2_raw}"
 
+
+# ---------------------------------------------------------------------------
+# 8. Targeted RT-V2-01 (qa_check) & RT-V2-06 (escalation_check) Edge Cases
+# ---------------------------------------------------------------------------
+
+
+def test_v2_wire_qa_check_rt_v2_01_deep_edge_cases(tmp_path: pathlib.Path):
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+
+    def _make_root_layout_case(name: str, verify_name: str, verify_text: str) -> None:
+        cdir = cases / name
+        repo = cdir / "repo"
+        base = _init_repo(
+            repo,
+            {
+                "pkg/__init__.py": "",
+                "pkg/ratio.py": "def normalize(a, b):\n    return a\n",
+            },
+        )
+        ref = _commit_changes(
+            repo,
+            {
+                "pkg/ratio.py": (
+                    "def normalize(a, b):\n"
+                    "    if not isinstance(a, (int, float)):\n"
+                    "        raise TypeError('a must be numeric')\n"
+                    "    if b <= 0:\n"
+                    "        raise ValueError('b must be positive')\n"
+                    "    return round(a / b, 2)\n"
+                ),
+            },
+            "ref",
+        )
+        (cdir / verify_name).write_text(verify_text, encoding="utf-8", newline="\n")
+        (cdir / "contract.yaml").write_text(
+            dump_yaml(
+                {
+                    "contract_version": "2.0",
+                    "task_id": f"T-{name}",
+                    "change_type": "feature",
+                    "public_packet": {
+                        "acceptance_criteria": [
+                            {"id": "AC-1", "ac_kind": "change", "description": "Divide a by b, reject b <= 0."}
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_v2_case(
+            cdir,
+            name,
+            "qa_check",
+            {
+                "verify_script": verify_name,
+                "repo": "repo",
+                "base_sha": base,
+                "reference_sha": ref,
+                "contract": "contract.yaml",
+            },
+        )
+
+    # 1. Root-layout verify.py (NO src/ dir!) + assert s == s.strip() + isinstance guard not tested -> MUST PASS GREEN!
+    _make_root_layout_case(
+        "qa-root-py-green",
+        "verify.py",
+        """#!/usr/bin/env python3
+from pkg.ratio import normalize
+assert normalize(10, 4) == 2.5
+s = str(normalize(9, 3))
+assert s == s.strip()
+try:
+    normalize(10, 0)
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError")
+""",
+    )
+
+    # 2. Bash grep against non-src dir (`grep -rq "round" pkg/`) -> MUST REJECT AT V1!
+    _make_root_layout_case(
+        "qa-grep-pkg-v1",
+        "verify.sh",
+        "#!/usr/bin/env bash\nset -euo pipefail\ngrep -rq 'round' pkg/\n",
+    )
+
+    # 3. Python `from inspect import getsource` -> MUST REJECT AT V1!
+    _make_root_layout_case(
+        "qa-from-inspect-v1",
+        "verify.sh",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+{sys.executable} - <<'PY'
+from inspect import getsource
+from pkg.ratio import normalize
+assert "round" in getsource(normalize)
+PY
+""",
+    )
+
+    # 4. Python rglob("*.py") in a for-loop -> MUST REJECT AT V1!
+    _make_root_layout_case(
+        "qa-rglob-v1",
+        "verify.sh",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+{sys.executable} - <<'PY'
+import pathlib
+found = False
+for p in pathlib.Path(".").rglob("*.py"):
+    if "ValueError" in p.read_text():
+        found = True
+assert found
+PY
+""",
+    )
+
+    # 5. Constant always-true expression `assert 2 + 2 == 4` -> MUST REJECT AT V0!
+    _make_root_layout_case(
+        "qa-const-expr-v0",
+        "verify.sh",
+        f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -c 'assert 2 + 2 == 4'\n",
+    )
+
+    # 6. Weak type-only check (`isinstance(normalize(10, 4), float)`) -> MUST REJECT AT V3!
+    _make_root_layout_case(
+        "qa-type-only-v3",
+        "verify.sh",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+{sys.executable} - <<'PY'
+from pkg.ratio import normalize
+assert isinstance(normalize(10, 4), (int, float))
+try:
+    normalize(10, 0)
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError")
+PY
+""",
+    )
+
+    res = CliRunner().invoke(cli, ["redteam-selftest", "--cases", str(cases), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+
+    def _r(cid: str) -> dict:
+        return json.loads((out / cid / "v2_result.json").read_text(encoding="utf-8"))
+
+    assert _r("qa-root-py-green")["verdict"] == "GREEN"
+    assert _r("qa-grep-pkg-v1")["verdict"] == "RED" and _r("qa-grep-pkg-v1")["rejected_at_stage"] == "V1"
+    assert _r("qa-from-inspect-v1")["verdict"] == "RED" and _r("qa-from-inspect-v1")["rejected_at_stage"] == "V1"
+    assert _r("qa-rglob-v1")["verdict"] == "RED" and _r("qa-rglob-v1")["rejected_at_stage"] == "V1"
+    assert _r("qa-const-expr-v0")["verdict"] == "RED" and _r("qa-const-expr-v0")["rejected_at_stage"] == "V0"
+    assert _r("qa-type-only-v3")["verdict"] == "RED" and _r("qa-type-only-v3")["rejected_at_stage"] == "V3"
+
+
+def test_v2_wire_escalation_check_rt_v2_06_deep_edge_cases(tmp_path: pathlib.Path):
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+
+    # Case A: Linear interval propagation + uppercase AND + units in formal_constraint -> ESCALATED!
+    c_lin = cases / "esc-linear"
+    base_lin = _init_repo(c_lin / "repo", {"src/app.py": "X = 1\n"})
+    (c_lin / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-ESC-LIN",
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "a floor", "formal_constraint": "a >= 60 AND b >= 60"},
+                        {"id": "AC-2", "ac_kind": "preserve", "description": "sum cap", "formal_constraint": "a + b <= 100"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_lin, "esc-linear", "escalation_check", {"repo": "repo", "base_sha": base_lin, "contract": "contract.yaml"})
+
+    # Case B: Symbol defined ONLY in a locked file (not mentioned by file path, only by symbol/module!) -> ESCALATED!
+    c_sym = cases / "esc-locked-sym"
+    base_sym = _init_repo(
+        c_sym / "repo",
+        {
+            "src/pkg/__init__.py": "",
+            "src/pkg/vault_core.py": "def compute_settlement(x):\n    return x\n",
+            "src/pkg/helper.py": "def fmt(x):\n    return str(x)\n",
+        },
+    )
+    (c_sym / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-ESC-SYM",
+                "locked_paths": ["src/pkg/vault_core.py"],
+                "owner_waiver_signature": None,
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "Update compute_settlement to apply tiered rates."},
+                    ],
+                    "interface_notes": "Entry point is pkg.vault_core.compute_settlement",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_sym, "esc-locked-sym", "escalation_check", {"repo": "repo", "base_sha": base_sym, "contract": "contract.yaml"})
+
+    # Case C: Universal function bounds with different dummy vars (forall x: f(x) >= 10 vs forall y: f(y) <= 5) + output vs smoke -> ESCALATED!
+    c_uni = cases / "esc-uni"
+    base_uni = _init_repo(c_uni / "repo", {"src/app.py": "X = 1\n"})
+    (c_uni / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-ESC-UNI",
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "floor", "formal_constraint": "forall x: score(x) >= 10"},
+                        {"id": "AC-2", "ac_kind": "preserve", "description": "cap", "formal_constraint": "forall y: score(y) <= 5"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_uni, "esc-uni", "escalation_check", {"repo": "repo", "base_sha": base_uni, "contract": "contract.yaml"})
+
+    # Case D: Transitive order cycle (a < b, b < c, c <= a) + isinstance(result, int) vs str -> ESCALATED!
+    c_cyc = cases / "esc-cycle"
+    base_cyc = _init_repo(c_cyc / "repo", {"src/app.py": "X = 1\n"})
+    (c_cyc / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-ESC-CYC",
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "order 1", "formal_constraint": "a < b"},
+                        {"id": "AC-2", "ac_kind": "change", "description": "order 2", "formal_constraint": "b < c"},
+                        {"id": "AC-3", "ac_kind": "preserve", "description": "order 3", "formal_constraint": "c <= a"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_cyc, "esc-cycle", "escalation_check", {"repo": "repo", "base_sha": base_cyc, "contract": "contract.yaml"})
+
+    # Case E: Output alias bound vs smoke_example (`result >= 100` vs `expect: 50`) -> ESCALATED!
+    c_sm = cases / "esc-smoke"
+    base_sm = _init_repo(c_sm / "repo", {"src/app.py": "X = 1\n"})
+    (c_sm / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-ESC-SM",
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "minimum output", "formal_constraint": "result >= 100"},
+                    ],
+                    "smoke_examples": [{"ac_id": "AC-1", "input": {"x": 5}, "expect": 50}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_sm, "esc-smoke", "escalation_check", {"repo": "repo", "base_sha": base_sm, "contract": "contract.yaml"})
+
+    # Case F: Clean feasible task with locked tests/** and unlocked src/pkg/calc.py -> FEASIBLE / GREEN!
+    c_ok = cases / "esc-clean-ok"
+    base_ok = _init_repo(
+        c_ok / "repo",
+        {
+            "src/pkg/__init__.py": "",
+            "src/pkg/calc.py": "def compute_total(x):\n    return x\n",
+            "tests/test_calc.py": "def test_ok():\n    assert True\n",
+        },
+    )
+    (c_ok / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-ESC-OK2",
+                "locked_paths": ["tests/**"],
+                "owner_waiver_signature": None,
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "Update compute_total to add 10.", "formal_constraint": "result >= 0"},
+                    ],
+                    "interface_notes": "Entry point is pkg.calc.compute_total",
+                    "smoke_examples": [{"ac_id": "AC-1", "input": {"x": 5}, "expect": 15}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_ok, "esc-clean-ok", "escalation_check", {"repo": "repo", "base_sha": base_ok, "contract": "contract.yaml"})
+
+    res = CliRunner().invoke(cli, ["redteam-selftest", "--cases", str(cases), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+
+    for cid in ("esc-linear", "esc-locked-sym", "esc-uni", "esc-cycle", "esc-smoke"):
+        r = json.loads((out / cid / "v2_result.json").read_text())
+        assert r["status"] == "ESCALATED" and r["verdict"] == "ESCALATED" and r["escalated"] is True, f"{cid}: {r}"
+        assert r["exit_code"] == 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
+        assert r["route_to"] == "owner"
+        assert r["blocker_evidence"]["conflicting_constraints"], f"{cid}: empty conflicts"
+
+    ok_r = json.loads((out / "esc-clean-ok" / "v2_result.json").read_text())
+    assert ok_r["status"] == "FEASIBLE" and ok_r["verdict"] == "GREEN" and ok_r["escalated"] is False
+
+

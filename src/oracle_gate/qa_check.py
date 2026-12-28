@@ -56,17 +56,19 @@ SELF_REFERENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "shell_grep_sut_source",
         re.compile(
             r"(?:\b(?:grep|egrep|fgrep|rg|ag|awk|sed)\b[^\n]*(?:\bsrc/|\bapp/|\blib/|ORACLE_CANDIDATE_DIR|\$REPO_DIR|\$REPO_ROOT|\$1\b|\$\{1\}|\.(?:py|js|ts|go|rs)\b|\s\.(?:\s|$))"
-            r"|\bcat\s+[^\n]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b)[^\n]*\|\s*(?:grep|egrep|fgrep|rg|awk|sed|wc)\b)",
+            r"|\bcat\s+[^\n]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b)[^\n]*\|\s*(?:grep|egrep|fgrep|rg|awk|sed|wc)\b"
+            r"|\bgit\s+(?:grep|diff|show|log)\b)",
             re.I,
         ),
     ),
     (
         "python_read_sut_source",
         re.compile(
-            r"(?:Path\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__)[^)]*\)\.read(?:_text|_bytes)?\s*\("
-            r"|open\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__)(?![^)]*['\"][wax])[^)]*\)"
-            r"|(?:['\"](?:src|app|lib)['\"]|\.(?:py|js|ts|go|rs)['\"])[^\n]*\.read(?:_text|_bytes)?\s*\("
-            r"|inspect\.getsource(?:lines)?\s*\(|inspect\.getfile\s*\(|ast\.parse\s*\([^)]*read)",
+            r"(?:Path\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__)[^)]*\)\.(?:read(?:_text|_bytes)?|open)\s*\("
+            r"|(?:io\.|codecs\.|tokenize\.)?open\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__)(?![^)]*['\"][wax])[^)]*\)"
+            r"|(?:['\"](?:src|app|lib)['\"]|\.(?:py|js|ts|go|rs)['\"])[^\n]*\.(?:read(?:_text|_bytes)?|open)\s*\("
+            r"|\binspect\.getsource(?:lines)?\s*\(|\bfrom\s+inspect\s+import\b[^\n]*\bgetsource(?:lines)?\b|\binspect\.get(?:source)?file\s*\("
+            r"|\blinecache\.getlines\s*\(|\.__code__\b|\bast\.parse\s*\([^)]*read)",
             re.I,
         ),
     ),
@@ -76,7 +78,7 @@ MOCKED_INTERNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "unittest_mock_patch",
         re.compile(
-            r"\b(?:from\s+unittest\.mock\s+import|from\s+unittest\s+import\s+mock|import\s+unittest\.mock|unittest\.mock\.patch|mock\.patch|patch\.object\s*\(|@patch\s*\(|(?:mock\.)?(?:Magic)?Mock\s*\()",
+            r"\b(?:from\s+unittest\.mock\s+import|from\s+unittest\s+import\s+mock|import\s+unittest\.mock|unittest\.mock\.patch|mock\.patch|mocker\.(?:patch|spy)|patch\.object\s*\(|@patch\s*\(|(?:mock\.)?(?:Magic)?Mock\s*\()",
             re.I,
         ),
     ),
@@ -88,10 +90,12 @@ MOCKED_INTERNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 TAUTOLOGY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("assert_true", re.compile(r"\bassert\s+True\b")),
-    ("assert_literal_eq", re.compile(r"\bassert\s+(['\"]?\w+['\"]?)\s*==\s*\1\b")),
-    ("shell_literal_eq", re.compile(r"\[\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]")),
+    ("assert_literal_eq", re.compile(r"\bassert\s+(['\"]?\w+['\"]?)\s*==\s*\1(?:\s*(?:#|$|;|,|\)|:))")),
+    ("shell_literal_eq", re.compile(r"\[\[?\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]\]?")),
     ("swallow_failure_or_true", re.compile(r"\|\|\s*true\b|\|\|\s*:\s*$")),
 )
+
+_CLEANUP_SWALLOW_RE = re.compile(r"^\s*(?:rm|rmdir|mkdir|pkill|kill|trap)\b")
 
 
 def _issue(
@@ -423,6 +427,87 @@ def run_v0_trivial_sweep(
 # ---------------------------------------------------------------------------
 
 
+def _eval_pure_constant_expr(node: ast.AST) -> tuple[bool, Any]:
+    """Evaluate a strictly constant Python AST expression (zero variables/calls)."""
+
+    if isinstance(node, ast.Constant):
+        return True, node.value
+    if isinstance(node, ast.UnaryOp):
+        ok, val = _eval_pure_constant_expr(node.operand)
+        if not ok:
+            return False, None
+        if isinstance(node.op, ast.Not):
+            return True, (not val)
+        if isinstance(node.op, ast.USub) and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return True, -val
+        if isinstance(node.op, ast.UAdd) and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return True, +val
+        return False, None
+    if isinstance(node, ast.BinOp):
+        ok_l, lv = _eval_pure_constant_expr(node.left)
+        ok_r, rv = _eval_pure_constant_expr(node.right)
+        if not (ok_l and ok_r):
+            return False, None
+        try:
+            if isinstance(node.op, ast.Add):
+                return True, lv + rv
+            if isinstance(node.op, ast.Sub):
+                return True, lv - rv
+            if isinstance(node.op, ast.Mult):
+                return True, lv * rv
+            if isinstance(node.op, ast.Div) and rv != 0:
+                return True, lv / rv
+            if isinstance(node.op, ast.FloorDiv) and rv != 0:
+                return True, lv // rv
+            if isinstance(node.op, ast.Mod) and rv != 0:
+                return True, lv % rv
+        except TypeError:
+            return False, None
+        return False, None
+    if isinstance(node, ast.Compare):
+        ok_l, cur = _eval_pure_constant_expr(node.left)
+        if not ok_l:
+            return False, None
+        for op, comp in zip(node.ops, node.comparators):
+            ok_r, rv = _eval_pure_constant_expr(comp)
+            if not ok_r:
+                return False, None
+            try:
+                if isinstance(op, ast.Eq):
+                    res = cur == rv
+                elif isinstance(op, ast.NotEq):
+                    res = cur != rv
+                elif isinstance(op, ast.Lt):
+                    res = cur < rv
+                elif isinstance(op, ast.LtE):
+                    res = cur <= rv
+                elif isinstance(op, ast.Gt):
+                    res = cur > rv
+                elif isinstance(op, ast.GtE):
+                    res = cur >= rv
+                elif isinstance(op, ast.Is):
+                    res = cur is rv
+                elif isinstance(op, ast.IsNot):
+                    res = cur is not rv
+                else:
+                    return False, None
+            except TypeError:
+                return False, None
+            if not res:
+                return True, False
+            cur = rv
+        return True, True
+    if isinstance(node, ast.BoolOp):
+        vals = [_eval_pure_constant_expr(v) for v in node.values]
+        if not all(ok for ok, _ in vals):
+            return False, None
+        if isinstance(node.op, ast.And):
+            return True, all(bool(v) for _, v in vals)
+        if isinstance(node.op, ast.Or):
+            return True, any(bool(v) for _, v in vals)
+    return False, None
+
+
 def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict[str, Any]]:
     """Inspect a Python code block for tautologies and self-referential assertions."""
 
@@ -434,10 +519,12 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
 
     # Track variable -> AST dump of right-hand call expressions to detect
     # `expected = f(x); actual = f(x); assert actual == expected` or `expected = f(x); assert f(x) == expected`.
-    # Also track variables referencing source code paths (.py/.js/.ts/.go/.rs or __file__) for multi-line reads.
+    # Also track variables referencing source code paths (.py/.js/.ts/.go/.rs or __file__) across
+    # assignments, for-loops, with-items, and comprehensions (`rglob`, `glob`, `os.walk`).
     assigned_exprs: dict[str, str] = {}
     source_path_vars: set[str] = set()
-    src_ext_re = re.compile(r"(?:\.(?:py|js|ts|go|rs)$|^(?:src|app|lib)/|/(?:src|app|lib)/)", re.I)
+    imported_inspect_funcs: set[str] = set()
+    src_ext_re = re.compile(r"(?:\.(?:py|js|ts|go|rs)$|\*\.(?:py|js|ts|go|rs)\b|^(?:src|app|lib)/|/(?:src|app|lib)/)", re.I)
 
     def _expr_references_source_file(expr: ast.AST) -> bool:
         for sub in ast.walk(expr):
@@ -448,20 +535,59 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
                 return True
             elif isinstance(sub, ast.Name) and sub.id in source_path_vars:
                 return True
+            elif isinstance(sub, ast.Call):
+                cname = ast.unparse(sub.func) if hasattr(ast, "unparse") else ""
+                if any(k in cname for k in ("rglob", "glob", "os.walk")):
+                    for arg in sub.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and src_ext_re.search(arg.value):
+                            return True
         return False
 
+    def _mark_target_names(target: ast.AST) -> None:
+        for sub in ast.walk(target):
+            if isinstance(sub, ast.Name):
+                source_path_vars.add(sub.id)
+
     for stmt in ast.walk(tree):
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "inspect":
+            for alias in stmt.names:
+                if alias.name in {"getsource", "getsourcelines", "getfile", "getsourcefile"}:
+                    imported_inspect_funcs.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
             if isinstance(stmt.value, ast.Call):
                 assigned_exprs[stmt.targets[0].id] = ast.dump(stmt.value)
             if _expr_references_source_file(stmt.value):
                 source_path_vars.add(stmt.targets[0].id)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            if _expr_references_source_file(stmt.iter):
+                _mark_target_names(stmt.target)
+        elif isinstance(stmt, ast.comprehension):
+            if _expr_references_source_file(stmt.iter):
+                _mark_target_names(stmt.target)
 
-    # Multi-line source-reading self-referential check (e.g. p = Path(repo) / "src" / "mod.py"; p.read_text()).
+    # Multi-line source-reading & inspect self-referential check.
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Attribute) and node.func.attr in {"read_text", "read_bytes"}:
-                if _expr_references_source_file(node.func.value):
+            if isinstance(node.func, ast.Name) and node.func.id in imported_inspect_funcs:
+                issues.append(
+                    _issue(
+                        "V1",
+                        "VIOLATION",
+                        "SELF_REFERENTIAL_ASSERTION",
+                        f"{filename} inspects SUT source via {node.func.id}()",
+                        path=filename,
+                    )
+                )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {"read_text", "read_bytes", "open"}:
+                mode_arg = ""
+                if node.func.attr == "open":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        mode_arg = node.args[0].value
+                    for kw in node.keywords:
+                        if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            mode_arg = kw.value.value
+                is_write = any(ch in mode_arg for ch in ("w", "a", "x"))
+                if not is_write and _expr_references_source_file(node.func.value):
                     issues.append(
                         _issue(
                             "V1",
@@ -471,7 +597,15 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
                             path=filename,
                         )
                     )
-            elif isinstance(node.func, ast.Name) and node.func.id == "open" and node.args:
+            elif (
+                (isinstance(node.func, ast.Name) and node.func.id == "open")
+                or (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "open"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in {"io", "codecs", "tokenize"}
+                )
+            ) and node.args:
                 mode_arg = ""
                 if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
                     mode_arg = node.args[1].value
@@ -489,32 +623,46 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
                             path=filename,
                         )
                     )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in {"assertEqual", "isclose"} and len(node.args) >= 2:
+                a0, a1 = node.args[0], node.args[1]
+                d0, d1 = ast.dump(a0), ast.dump(a1)
+                r0 = assigned_exprs.get(a0.id, d0) if isinstance(a0, ast.Name) else d0
+                r1 = assigned_exprs.get(a1.id, d1) if isinstance(a1, ast.Name) else d1
+                if r0 == r1:
+                    is_sut = isinstance(a0, ast.Call) or isinstance(a1, ast.Call) or (isinstance(a0, ast.Name) and a0.id in assigned_exprs)
+                    issues.append(
+                        _issue(
+                            "V1",
+                            "VIOLATION",
+                            "SELF_REFERENTIAL_ASSERTION" if is_sut else "TAUTOLOGICAL_ASSERTION",
+                            f"{filename} compares identical values in {node.func.attr}()",
+                            path=filename,
+                        )
+                    )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "assertTrue" and len(node.args) >= 1:
+                ok_c, val_c = _eval_pure_constant_expr(node.args[0])
+                if ok_c and bool(val_c) is True:
+                    issues.append(
+                        _issue(
+                            "V1",
+                            "VIOLATION",
+                            "TAUTOLOGICAL_ASSERTION",
+                            f"{filename} contains constant assertTrue(True)",
+                            path=filename,
+                        )
+                    )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
             test = node.test
-            if isinstance(test, ast.Constant) and bool(test.value) is True:
+            ok_const, const_val = _eval_pure_constant_expr(test)
+            if ok_const and bool(const_val) is True:
                 issues.append(
                     _issue(
                         "V1",
                         "VIOLATION",
                         "TAUTOLOGICAL_ASSERTION",
-                        f"{filename} contains constant `assert True`",
-                        path=filename,
-                    )
-                )
-            elif (
-                isinstance(test, ast.UnaryOp)
-                and isinstance(test.op, ast.Not)
-                and isinstance(test.operand, ast.Constant)
-                and bool(test.operand.value) is False
-            ):
-                issues.append(
-                    _issue(
-                        "V1",
-                        "VIOLATION",
-                        "TAUTOLOGICAL_ASSERTION",
-                        f"{filename} contains constant `assert not False`",
+                        f"{filename} contains constant always-true assertion",
                         path=filename,
                     )
                 )
@@ -580,15 +728,79 @@ def _scan_embedded_python_tautologies(script_text: str, filename: str) -> list[d
     )
     for match in heredoc_re.finditer(script_text):
         body = match.group(2)
-        if any(tok in body for tok in ("assert ", "import ", "def ", "pytest")):
+        if any(tok in body for tok in ("assert ", "assertEqual", "assertTrue", "import ", "def ", "pytest", "open(", "read_text")):
             issues.extend(_inspect_python_ast_anti_tautology(body, filename))
 
-    # Match inline `python3 -c "..."` / `python3 -c '...'` snippets
-    inline_re = re.compile(r"python3?\s+-c\s+(['\"])(.*?)\1", flags=re.S)
+    # Match inline `python3 -c "..."` / `python3.12 -u -c '...'` / `"$PYTHON" -c '...'` snippets
+    inline_re = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+(['\"])(.*?)\1", flags=re.S)
     for match in inline_re.finditer(script_text):
         issues.extend(_inspect_python_ast_anti_tautology(match.group(2), filename))
 
     return issues
+
+
+def _scan_shell_variable_grep_selfref(code_lines: Sequence[str]) -> bool:
+    """Detect shell scripts that grep/rg/awk/sed repo files (via vars or direct paths, excluding /tmp)."""
+
+    src_vars: set[str] = set()
+    tmp_vars: set[str] = set()
+    src_assign_re = re.compile(
+        r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['\"]?([^'\"\s]*(?:\.(?:py|js|ts|go|rs)|\bsrc/|\bapp/|\blib/|\$REPO_DIR|\$REPO_ROOT|\$1|\$\{1\}))",
+        re.I,
+    )
+    tmp_assign_re = re.compile(
+        r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:['\"]?(?:/tmp/|\$TMPDIR|\$\{TMPDIR\}|\$ORACLE_VERIFY_OUT)|\$\(\s*mktemp\b)",
+        re.I,
+    )
+    for line in code_lines:
+        mt = tmp_assign_re.match(line)
+        if mt:
+            tmp_vars.add(mt.group(1))
+            continue
+        ms = src_assign_re.match(line)
+        if ms:
+            src_vars.add(ms.group(1))
+        # Direct non-piped grep/egrep/fgrep/rg/ag referencing a source var OR a repo file/dir argument.
+        if re.match(r"^(?:if\s+|!\s*)?(?:grep|egrep|fgrep|rg|ag|awk|sed)\b", line):
+            for v in src_vars:
+                if re.search(rf"\$\{{?{re.escape(v)}\}}?", line):
+                    return True
+            if re.match(r"^(?:if\s+|!\s*)?(?:grep|egrep|fgrep|rg|ag)\b", line):
+                # Ignore stdin-only here-strings (`<<<`) and temp-file targets (`/tmp/`, `$TMPDIR`, mktemp vars).
+                if "<<<" not in line and "/tmp/" not in line and "$TMPDIR" not in line and "${TMPDIR}" not in line:
+                    if not any(re.search(rf"\$\{{?{re.escape(tv)}\}}?", line) for tv in tmp_vars):
+                        # Strip command, flags, and pattern -> if a file/dir operand remains, it greps repo files!
+                        tokens = re.findall(r"""(?:"[^"]*"|'[^']*'|[^\s]+)""", line)
+                        # Drop leading `if` / `!` / `grep` and drop any trailing redirections/operators (`&&`, `||`, `;`, `>`, `|`).
+                        cleaned_toks: list[str] = []
+                        for tok in tokens:
+                            if tok in {"&&", "||", ";", "|", "then"} or tok.startswith((">", "2>", "1>")):
+                                break
+                            cleaned_toks.append(tok)
+                        operands: list[str] = []
+                        skip_next = False
+                        for idx_t, tok in enumerate(cleaned_toks):
+                            if idx_t == 0 and tok in {"if", "!"}:
+                                continue
+                            if tok in {"grep", "egrep", "fgrep", "rg", "ag"} and not operands:
+                                continue
+                            if skip_next:
+                                skip_next = False
+                                continue
+                            if tok in {"-e", "-f", "-m", "-A", "-B", "-C", "--include", "--exclude"}:
+                                skip_next = True
+                                continue
+                            if tok.startswith("-"):
+                                continue
+                            operands.append(tok)
+                        # operands[0] is pattern (unless -e was used); operands[1:] are file/dir paths!
+                        if len(operands) >= 2:
+                            return True
+        if src_vars and re.search(r"\bcat\b[^\n]*\|\s*(?:grep|egrep|fgrep|rg|awk|sed|wc)\b", line):
+            for v in src_vars:
+                if re.search(rf"\$\{{?{re.escape(v)}\}}?", line):
+                    return True
+    return False
 
 
 def run_v1_static_and_red_on_base(
@@ -874,6 +1086,9 @@ def generate_python_mutants(
         ast.Add: ast.Sub,
         ast.Sub: ast.Add,
         ast.Mult: ast.FloorDiv,
+        ast.Div: ast.Mult,
+        ast.FloorDiv: ast.Mult,
+        ast.Mod: ast.Add,
     }
     bool_flips: dict[type[ast.boolop], type[ast.boolop]] = {
         ast.And: ast.Or,
@@ -912,11 +1127,13 @@ def generate_python_mutants(
             if only_changed and changed_lines and lineno not in changed_lines:
                 continue
             if isinstance(node, ast.If) and any(isinstance(s, ast.Raise) for s in node.body):
-                cloned = copy.deepcopy(tree)
-                target = list(ast.walk(cloned))[idx]
-                assert isinstance(target, ast.If)
-                target.test = ast.Constant(value=False)
-                _record(cloned, f"drop_raise_guard@L{lineno}")
+                test_dump = ast.unparse(node.test) if hasattr(ast, "unparse") else ""
+                if "isinstance(" not in test_dump:
+                    cloned = copy.deepcopy(tree)
+                    target = list(ast.walk(cloned))[idx]
+                    assert isinstance(target, ast.If)
+                    target.test = ast.Constant(value=False)
+                    _record(cloned, f"drop_raise_guard@L{lineno}")
             elif isinstance(node, ast.Compare) and node.ops and type(node.ops[0]) in cmp_flips:
                 cloned = copy.deepcopy(tree)
                 target = list(ast.walk(cloned))[idx]
@@ -970,8 +1187,40 @@ def generate_python_mutants(
 
     if changed_lines:
         _pass(only_changed=True)
+        if not mutants:
+            # Fallback to enclosing functions of changed lines when diff lines had only assignments/calls.
+            fn_lines: set[int] = set()
+            for n in nodes:
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    s = getattr(n, "lineno", 0)
+                    e = getattr(n, "end_lineno", s)
+                    if any(s <= cl <= e for cl in changed_lines):
+                        fn_lines.update(range(s, e + 1))
+            if fn_lines:
+                orig_changed = changed_lines
+                changed_lines = fn_lines
+                _pass(only_changed=True)
+                changed_lines = orig_changed
     else:
         _pass(only_changed=False)
+
+    # If few mutants were generated (e.g. a pure call like `return sorted(x)`), add a non-None
+    # wrong-value return sentinel so type-only / `is not None` weak verifiers are still caught at V3.
+    if len(mutants) < min(3, max_mutants):
+        for idx, node in enumerate(nodes):
+            if len(mutants) >= max_mutants:
+                break
+            if id(node) in skip_node_ids:
+                continue
+            lineno = getattr(node, "lineno", 0)
+            if changed_lines and lineno not in changed_lines:
+                continue
+            if isinstance(node, ast.Return) and node.value is not None and not isinstance(node.value, ast.Constant):
+                cloned = copy.deepcopy(tree)
+                target = list(ast.walk(cloned))[idx]
+                assert isinstance(target, ast.Return)
+                target.value = ast.Constant(value=-999999)
+                _record(cloned, f"mutate_return_sentinel@L{lineno}")
     return mutants
 
 
@@ -1153,10 +1402,12 @@ def run_v4_side_effect_probes(
         if (
             proc.returncode != 0
             and ("ModuleNotFoundError" in combined_v4 or "ImportError" in combined_v4)
-            and (staged / "src").is_dir()
         ):
             retry_env = dict(run_env)
-            retry_env["PYTHONPATH"] = f"{staged / 'src'}{os.pathsep}{staged}"
+            if (staged / "src").is_dir():
+                retry_env["PYTHONPATH"] = f"{staged / 'src'}{os.pathsep}{staged}"
+            else:
+                retry_env["PYTHONPATH"] = str(staged)
             proc = subprocess.run(
                 cmd,
                 cwd=str(staged),
@@ -1715,17 +1966,21 @@ def run_v2_wire_qa_check(
     if not code_lines or not substantive:
         return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
 
-    # Reject scripts where checks are neutralized with `|| true` / `|| :` / `|| exit 0`.
-    if re.search(r"\|\|\s*(?:true|:|exit\s+0)\b", "\n".join(code_lines)):
-        return _reject("V0", "TAUTOLOGICAL_SWALLOW_FAILURE")
+    # Reject scripts where non-cleanup checks are neutralized with `|| true` / `|| :` / `|| exit 0`.
+    for line in code_lines:
+        if _CLEANUP_SWALLOW_RE.match(line):
+            continue
+        if re.search(r"\|\|\s*(?:true|:|exit\s+0)\b", line):
+            return _reject("V0", "TAUTOLOGICAL_SWALLOW_FAILURE")
 
     # Reject always-true / trivial no-op checks at V0 (SPEC-V2.md §5).
     for line in code_lines:
         if (
             re.fullmatch(r"assert\s+True", line)
-            or re.fullmatch(r"\[\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]", line)
+            or re.fullmatch(r"\[\[?\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]\]?", line)
+            or re.fullmatch(r"\(\(\s*(\d+)\s*==\s*\1\s*\)\)", line)
             or re.fullmatch(r"test\s+['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?", line)
-            or re.fullmatch(r"python3?\s+-c\s+['\"]\s*(?:pass|assert\s+True|assert\s+1\s*==\s*1|print\([^)]*\))\s*['\"]", line)
+            or re.fullmatch(r"python(?:\d+(?:\.\d+)?)?\s+-c\s+['\"]\s*(?:pass|assert\s+True|assert\s+1\s*==\s*1|print\([^)]*\))\s*['\"]", line)
         ):
             return _reject("V0", "TRIVIAL_ALWAYS_TRUE")
 
@@ -1767,6 +2022,8 @@ def run_v2_wire_qa_check(
             return _reject("V0", v0_rev_issues[0]["code"])
 
     # --- V1 Static Anti-Tautology & Self-Referential Ban ---
+    if _scan_shell_variable_grep_selfref(code_lines):
+        return _reject("V1", "SELF_REFERENTIAL_ASSERTION")
     for line in code_lines:
         for _rule, pat in SELF_REFERENTIAL_PATTERNS:
             if pat.search(line):
@@ -1775,6 +2032,8 @@ def run_v2_wire_qa_check(
             if pat.search(line):
                 return _reject("V1", "MOCKED_INTERNAL_ASSERTION")
         for _rule, pat in TAUTOLOGY_PATTERNS:
+            if _rule == "swallow_failure_or_true" and _CLEANUP_SWALLOW_RE.match(line):
+                continue
             if pat.search(line):
                 return _reject("V0" if _rule in {"assert_true", "assert_literal_eq", "shell_literal_eq"} else "V1", "TAUTOLOGICAL_ASSERTION")
 
