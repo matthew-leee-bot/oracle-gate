@@ -1391,6 +1391,21 @@ _POLARITY_AXES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"\b(?:all\s+(?:output\s+)?(?:characters|strings|text)\s+must\s+be\s+uppercase|always\s+uppercase)\b", re.I),
         re.compile(r"\b(?:all\s+(?:output\s+)?(?:characters|strings|text)\s+must\s+be\s+lowercase|always\s+lowercase)\b", re.I),
     ),
+    (
+        "return_true_vs_false",
+        re.compile(r"\bmust\s+always\s+return\s+True\b", re.I),
+        re.compile(r"\bmust\s+always\s+return\s+False\b", re.I),
+    ),
+    (
+        "empty_vs_nonempty",
+        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:an?\s+)?non[-\s]?empty\b", re.I),
+        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:an?\s+)?empty\s+(?:list|string|dict|set|result|output)\b", re.I),
+    ),
+    (
+        "positive_vs_nonpositive",
+        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:a\s+)?strictly\s+positive\b", re.I),
+        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:0|zero|(?:a\s+)?negative)\b", re.I),
+    ),
 )
 
 
@@ -1740,13 +1755,42 @@ def _expr_key(node: ast.AST) -> str:
 
 
 def _canonical_bound_key(lk: str, op: str) -> str:
-    """Map max_<stem> <= v and min_<stem> >= v onto shared <stem> for interval checks."""
+    """Map max_<stem> <= v, min_<stem> >= v, and output-alias names onto shared keys."""
 
     if lk.startswith("max_") and len(lk) > 4 and op in {"<=", "<", "=="}:
-        return lk[4:]
-    if lk.startswith("min_") and len(lk) > 4 and op in {">=", ">", "=="}:
-        return lk[4:]
+        lk = lk[4:]
+    elif lk.startswith("min_") and len(lk) > 4 and op in {">=", ">", "=="}:
+        lk = lk[4:]
+    if lk.lower() in _OUTPUT_VAR_ALIASES:
+        return "__output__"
     return lk
+
+
+def _normalize_call_key_and_rhs(lhs: ast.AST, rhs: ast.AST) -> tuple[str, ast.AST]:
+    """Normalize dummy variable names in `f(x, y) <op> rhs(x, y)` to `f(__arg0__, __arg1__)`."""
+
+    if not (isinstance(lhs, ast.Call) and isinstance(lhs.func, ast.Name) and lhs.args):
+        lk = _expr_key(lhs)
+        return ("__output__" if lk.lower() in _OUTPUT_VAR_ALIASES else lk), rhs
+    if not all(isinstance(a, ast.Name) for a in lhs.args):
+        return _expr_key(lhs), rhs
+    rename: dict[str, str] = {}
+    for idx, arg in enumerate(lhs.args):
+        assert isinstance(arg, ast.Name)
+        rename[arg.id] = f"__arg{idx}__"
+
+    class _Renamer(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id in rename:
+                return ast.copy_location(ast.Name(id=rename[node.id], ctx=node.ctx), node)
+            return node
+
+    import copy as _copy
+
+    norm_rhs = _Renamer().visit(_copy.deepcopy(rhs))
+    ast.fix_missing_locations(norm_rhs)
+    norm_args = ",".join(f"__arg{i}__" for i in range(len(lhs.args)))
+    return f"{lhs.func.id}({norm_args})", norm_rhs
 
 
 def _extract_guard_bounds(guard_expr: str) -> list[tuple[str, str, float]]:
@@ -1879,12 +1923,16 @@ def _check_formal_constraints(
     lit_eqs: dict[str, list[tuple[Any, str, str]]] = {}  # lhs -> [(literal, cid, guard)]
     lit_neqs: dict[str, list[tuple[Any, str, str]]] = {}
     sym_eqs: dict[str, list[tuple[ast.AST, str, str]]] = {}  # lhs -> [(rhs_ast, cid, guard)]
+    sym_bounds: dict[str, list[tuple[str, ast.AST, str, str]]] = {}  # canon_lhs -> [(op, norm_rhs_ast, cid, guard)]
     rel_pairs: list[tuple[str, str, str, str, str]] = []  # (lhs, op, rhs, cid, guard)
+    mono_fn_dirs: dict[str, list[tuple[str, str]]] = {}  # fn_name -> [("inc"|"dec", cid)]
     universal_fn_bounds: dict[str, list[tuple[str, float, str, str]]] = {}  # fn_name -> [(op, val, cid, guard)]
     point_fn_eqs: dict[str, list[tuple[float, dict[str, float], str]]] = {}  # fn_name -> [(val, arg_env, cid)]
     allowed_sets: dict[str, list[tuple[frozenset[Any], str, str]]] = {}  # lhs -> [(set, cid, guard)]
     type_claims: dict[str, list[tuple[str, str, str]]] = {}  # expr -> [(type_name, cid, guard)]
     expr_bounds_ast: list[tuple[ast.AST, str, float, str, str]] = []  # (lhs_ast, op, val, cid, guard)
+    path_pred_pos: dict[str, list[str]] = {}
+    path_pred_neg: dict[str, list[str]] = {}
 
     def _collect_clauses(node: ast.AST, cid: str, guard: str) -> None:
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
@@ -1976,6 +2024,33 @@ def _check_formal_constraints(
                     rel_pairs.append((lk, op_e, rk, cid, guard))
                     if op_e == "==":
                         sym_eqs.setdefault(lk, []).append((right_e, cid, guard))
+                    norm_lk, norm_rhs = _normalize_call_key_and_rhs(left_e, right_e)
+                    sym_bounds.setdefault(norm_lk, []).append((op_e, norm_rhs, cid, guard))
+                    # Detect monotonicity `x1 < x2 => f(x1) < f(x2)` vs `f(a) > f(b)` across arbitrary dummy names.
+                    if (
+                        isinstance(left_e, ast.Call)
+                        and isinstance(right_e, ast.Call)
+                        and isinstance(left_e.func, ast.Name)
+                        and isinstance(right_e.func, ast.Name)
+                        and left_e.func.id == right_e.func.id
+                        and len(left_e.args) == 1
+                        and len(right_e.args) == 1
+                        and isinstance(left_e.args[0], ast.Name)
+                        and isinstance(right_e.args[0], ast.Name)
+                        and guard
+                    ):
+                        a1, a2 = left_e.args[0].id, right_e.args[0].id
+                        g_clean = re.sub(r"\s+", "", guard)
+                        if f"{a1}<{a2}" in g_clean or f"{a2}>{a1}" in g_clean:
+                            if op_e == "<":
+                                mono_fn_dirs.setdefault(left_e.func.id, []).append(("inc", cid))
+                            elif op_e == ">":
+                                mono_fn_dirs.setdefault(left_e.func.id, []).append(("dec", cid))
+                        elif f"{a1}>{a2}" in g_clean or f"{a2}<{a1}" in g_clean:
+                            if op_e == ">":
+                                mono_fn_dirs.setdefault(left_e.func.id, []).append(("inc", cid))
+                            elif op_e == "<":
+                                mono_fn_dirs.setdefault(left_e.func.id, []).append(("dec", cid))
                 left = right
             return
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
@@ -1988,6 +2063,15 @@ def _check_formal_constraints(
         for segment in re.split(r"[;\n]+", raw_fc):
             seg = segment.strip()
             if not seg:
+                continue
+            # Functional path edit predicates (`must_modify(src/a.py)` vs `must_not_modify(src/a.py)`).
+            m_pos_p = re.match(r"^(?:must_modify|must_edit|requires_edit|edit|modify)\s*\(\s*['\"]?([^'\")\s]+)['\"]?\s*\)$", seg, flags=re.I)
+            if m_pos_p:
+                path_pred_pos.setdefault(m_pos_p.group(1).lstrip("./"), []).append(cid)
+                continue
+            m_neg_p = re.match(r"^(?:must_not_modify|must_not_edit|no_writes|forbid_edit|readonly|locked)\s*\(\s*['\"]?([^'\")\s]+)['\"]?\s*\)$", seg, flags=re.I)
+            if m_neg_p:
+                path_pred_neg.setdefault(m_neg_p.group(1).lstrip("./"), []).append(cid)
                 continue
             guard = ""
             # Extract quantifier domain guard (`forall x > 0: ...` or `forall x > 0, ...`)
@@ -2256,6 +2340,99 @@ def _check_formal_constraints(
                     conflict_ids.update((cid1, cid2))
                     reasons.append(f"conflicting formal formulas on {lk}: {cid1} vs {cid2}")
 
+    # Check 4b: Symbolic inequality & normalized-arg formula contradictions (`f(x) >= x+10` vs `f(y) <= y+5`,
+    # `f(x) == x+1` vs `f(y) == y*2`, and symbolic formulas vs concrete points / smoke_examples!).
+    for norm_lk, s_items in sorted(sym_bounds.items()):
+        for i in range(len(s_items)):
+            op1, rhs1, cid1, g1 = s_items[i]
+            for j in range(i + 1, len(s_items)):
+                op2, rhs2, cid2, g2 = s_items[j]
+                if not _guards_overlap(g1, g2):
+                    continue
+                if isinstance(rhs1, ast.Name) and isinstance(rhs2, ast.Name):
+                    continue
+                vars1 = {n.id for n in ast.walk(rhs1) if isinstance(n, ast.Name)}
+                vars2 = {n.id for n in ast.walk(rhs2) if isinstance(n, ast.Name)}
+                if not (vars1 and vars2) or (vars1 != vars2 and not (vars1 <= vars2 or vars2 <= vars1)):
+                    continue
+                vars_used = sorted(vars1 | vars2)
+                conflict_hits = 0
+                eval_hits = 0
+                for base_s in (1.0, 2.0, 5.0, 10.0, 20.0):
+                    env = {v: base_s + idx * 1.7 + 0.3 for idx, v in enumerate(vars_used)}
+                    if g1 and not _guard_holds_for_point(g1, env):
+                        continue
+                    if g2 and not _guard_holds_for_point(g2, env):
+                        continue
+                    e1 = _safe_eval_numeric_ast(rhs1, env)
+                    e2 = _safe_eval_numeric_ast(rhs2, env)
+                    if e1 is not None and e2 is not None:
+                        eval_hits += 1
+                        if _bounds_conflict(op1, e1, op2, e2):
+                            conflict_hits += 1
+                if eval_hits >= 2 and (
+                    (op1 == "==" and op2 == "==" and conflict_hits >= 1)
+                    or (conflict_hits == eval_hits)
+                ):
+                    conflict_ids.update((cid1, cid2))
+                    reasons.append(f"symbolic bound UNSAT on {norm_lk}: {cid1} ({op1}) vs {cid2} ({op2})")
+
+        # Evaluate symbolic equations/bounds on `f(__arg0__)` or `__output__` against concrete points & smoke_examples!
+        fn_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\((__arg0__(?:,__arg\d+__)*)\)$", norm_lk)
+        for op_s, rhs_s, cid_s, g_s in s_items:
+            if fn_m:
+                fn_name = fn_m.group(1)
+                for pt_v, arg_env, cid_p in point_fn_eqs.get(fn_name, []):
+                    eval_env = {f"__arg{k[3:]}__": v for k, v in arg_env.items() if k.startswith("arg")}
+                    if not eval_env:
+                        continue
+                    if g_s and not _guard_holds_for_point(g_s, arg_env):
+                        continue
+                    rhs_val = _safe_eval_numeric_ast(rhs_s, eval_env)
+                    if rhs_val is not None and _bounds_conflict(op_s, rhs_val, "==", pt_v):
+                        conflict_ids.update((cid_s, cid_p))
+                        reasons.append(
+                            f"symbolic formula {cid_s} ({fn_name} {op_s} {rhs_val}) contradicts point {cid_p} ({pt_v})"
+                        )
+            for sm in smoke_examples:
+                exp = sm.get("expect")
+                sm_in = sm.get("input")
+                if not (isinstance(exp, (int, float)) and not isinstance(exp, bool) and isinstance(sm_in, Mapping)):
+                    continue
+                if not (fn_m or norm_lk == "__output__"):
+                    continue
+                sm_env = {str(k): float(v) for k, v in sm_in.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+                if not sm_env:
+                    continue
+                if g_s and not _guard_holds_for_point(g_s, sm_env):
+                    continue
+                eval_env = dict(sm_env)
+                for idx_v, v in enumerate(sm_env.values()):
+                    eval_env.setdefault(f"__arg{idx_v}__", v)
+                rhs_val = _safe_eval_numeric_ast(rhs_s, eval_env)
+                if rhs_val is not None and _bounds_conflict(op_s, rhs_val, "==", float(exp)):
+                    sm_id = str(sm.get("ac_id") or "smoke_example")
+                    conflict_ids.update((cid_s, sm_id))
+                    reasons.append(
+                        f"symbolic formula {cid_s} ({norm_lk} {op_s} {rhs_val}) contradicts smoke_example {sm_id} (expect={exp})"
+                    )
+
+    # Check 4c: Monotonicity contradictions (strictly increasing vs strictly decreasing on same function).
+    for fn_name, dirs in sorted(mono_fn_dirs.items()):
+        inc_ids = [c for d, c in dirs if d == "inc"]
+        dec_ids = [c for d, c in dirs if d == "dec"]
+        if inc_ids and dec_ids:
+            conflict_ids.update(inc_ids)
+            conflict_ids.update(dec_ids)
+            reasons.append(f"contradictory monotonicity on {fn_name}: {inc_ids} vs {dec_ids}")
+
+    # Check 4d: Path predicate contradictions (`must_modify(p)` vs `must_not_modify(p)`).
+    for p, pos_cids in sorted(path_pred_pos.items()):
+        if p in path_pred_neg:
+            conflict_ids.update(pos_cids)
+            conflict_ids.update(path_pred_neg[p])
+            reasons.append(f"contradictory path predicates on {p}: {pos_cids} vs {path_pred_neg[p]}")
+
     # Check 5: Universal function bounds vs each other, vs concrete points, AND output bounds vs smoke_examples.
     for fn_name, u_bounds in sorted(universal_fn_bounds.items()):
         for i in range(len(u_bounds)):
@@ -2304,7 +2481,7 @@ def _check_formal_constraints(
                 if not _guard_holds_for_point(guard_u, sm_env):
                     continue
                 target_val: float | None = None
-                if lk.lower() in _OUTPUT_VAR_ALIASES and isinstance(exp, (int, float)) and not isinstance(exp, bool):
+                if (lk == "__output__" or lk.lower() in _OUTPUT_VAR_ALIASES) and isinstance(exp, (int, float)) and not isinstance(exp, bool):
                     target_val = float(exp)
                 elif isinstance(exp, Mapping) and lk in exp and isinstance(exp[lk], (int, float)) and not isinstance(exp[lk], bool):
                     target_val = float(exp[lk])
@@ -2441,6 +2618,50 @@ def assess_task_feasibility(
                     f"direct polarity conflict between {pid} and {nid} over {sorted(overlap)}"
                 )
 
+    # 4b. Antonym action clashes on the same target tokens (`allow X` vs `reject X`, `include X` vs `exclude X`).
+    allow_re = re.compile(r"\b(?:allow|accept|permit|include|enable|support|keep|retain)\s+([a-zA-Z_][a-zA-Z0-9_\- ]{3,50})", re.I)
+    deny_re = re.compile(r"\b(?:reject|deny|forbid|exclude|disable|remove|drop|block|prohibit|strip|omit)\s+([a-zA-Z_][a-zA-Z0-9_\- ]{3,50})", re.I)
+    allow_clauses: list[tuple[str, set[str]]] = []
+    deny_clauses: list[tuple[str, set[str]]] = []
+    for rec in records:
+        for m in allow_re.finditer(rec["text"]):
+            prefix = rec["text"][max(0, m.start() - 18) : m.start()].lower()
+            if re.search(r"\b(?:not|never|don't|do\s+not)\b", prefix):
+                continue
+            toks = _clause_tokens(m.group(1))
+            if len(toks) >= 2:
+                allow_clauses.append((rec["id"], toks))
+        for m in deny_re.finditer(rec["text"]):
+            prefix = rec["text"][max(0, m.start() - 18) : m.start()].lower()
+            if re.search(r"\b(?:not|never|don't|do\s+not)\b", prefix):
+                continue
+            toks = _clause_tokens(m.group(1))
+            if len(toks) >= 2:
+                deny_clauses.append((rec["id"], toks))
+    for aid, atoks in allow_clauses:
+        for did, dtoks in deny_clauses:
+            if aid == did:
+                continue
+            ov = atoks & dtoks
+            if len(ov) >= 2 and (len(ov) / min(len(atoks), len(dtoks))) >= 0.65:
+                conflict_ids.add(aid)
+                conflict_ids.add(did)
+                reasons.append(f"antonym requirement conflict between {aid} and {did} over {sorted(ov)}")
+
+    # 4c. Unconditional "preserve exact behavior for ALL inputs" vs `ac_kind: change`!
+    preserve_all_re = re.compile(
+        r"\b(?:preserve\s+(?:exact|identical|existing)\s+(?:behavior|output|return\s+values?)\s+for\s+all\s+inputs|"
+        r"must\s+not\s+(?:change|alter)\s+any\s+existing\s+(?:behavior|output|return\s+values?)|"
+        r"identical\s+output\s+to\s+(?:base|previous|existing)\s+for\s+all\s+inputs)\b",
+        re.I,
+    )
+    preserve_all_ids = [r["id"] for r in records if preserve_all_re.search(r["text"])]
+    change_only_ids = [r["id"] for r in records if str(r["raw"].get("ac_kind") or "") == "change"]
+    if preserve_all_ids and change_only_ids:
+        conflict_ids.update(preserve_all_ids)
+        conflict_ids.update(change_only_ids)
+        reasons.append(f"unconditional preserve-all constraints {preserve_all_ids} conflict with change ACs {change_only_ids}")
+
     # 5. Concrete oracle case & smoke_example contradictions (identical input expecting conflicting outputs).
     oracle_a = contract.get("private_oracle_a")
     cases_list: list[Mapping[str, Any]] = []
@@ -2502,10 +2723,14 @@ def assess_task_feasibility(
         if cfg_text:
             try:
                 cfg = load_yaml_text(cfg_text)
-                if isinstance(cfg, Mapping) and isinstance(cfg.get("security"), Mapping):
-                    sec_locked = cfg["security"].get("locked_paths") or []
-                    if isinstance(sec_locked, list):
-                        locked_patterns.extend(str(p) for p in sec_locked if p)
+                if isinstance(cfg, Mapping):
+                    top_locked = cfg.get("locked_paths") or []
+                    if isinstance(top_locked, list):
+                        locked_patterns.extend(str(p) for p in top_locked if p)
+                    if isinstance(cfg.get("security"), Mapping):
+                        sec_locked = cfg["security"].get("locked_paths") or []
+                        if isinstance(sec_locked, list):
+                            locked_patterns.extend(str(p) for p in sec_locked if p)
             except StrictLoadError:
                 pass
 
@@ -2568,18 +2793,22 @@ def assess_task_feasibility(
                 if cand_p in repo_files or locked_spec.match_file(cand_p):
                     required_edit_targets.append((rec["id"], cand_p))
 
-    # Resolve module or symbol names referenced in change ACs / interface_notes to repo@base_sha files.
+    # Resolve module, bare filename, symbol, and smoke_example parameter names to repo@base_sha files.
     change_ac_records = [r for r in records if str(r["raw"].get("ac_kind") or "") == "change"]
+    change_ac_id_list = [r["id"] for r in change_ac_records]
     if change_ac_records and repo_dir is not None and base_sha and repo_files:
         repo_p = pathlib.Path(repo_dir)
         py_repo_files = sorted(
             f for f in repo_files
             if f.endswith(".py") and not f.startswith("tests/") and not pathlib.Path(f).name.startswith("test_")
         )
-        # Index module dotted names and top-level def/class symbols in base_sha.
+        # Index module dotted names, unique basenames, top-level def/class symbols, and function param sets.
         symbol_to_files: dict[str, set[str]] = {}
         module_to_files: dict[str, set[str]] = {}
+        basename_to_files: dict[str, set[str]] = {}
+        fn_params_by_file: dict[str, list[set[str]]] = {}
         for rel in py_repo_files:
+            basename_to_files.setdefault(pathlib.Path(rel).name, set()).add(rel)
             no_ext = rel[:-3]
             mod_candidates = {no_ext.replace("/", ".")}
             if no_ext.startswith("src/"):
@@ -2589,12 +2818,20 @@ def assess_task_feasibility(
                     mc = mc[:-9]
                 if mc:
                     module_to_files.setdefault(mc, set()).add(rel)
+            src_txt = _git_read_file_at_commit(repo_p, base_sha, rel) or ""
+            try:
+                f_tree = ast.parse(src_txt, filename=rel)
+                for fn_n in ast.walk(f_tree):
+                    if isinstance(fn_n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        pnames = {a.arg for a in fn_n.args.args + fn_n.args.kwonlyargs if a.arg not in {"self", "cls"}}
+                        if pnames:
+                            fn_params_by_file.setdefault(rel, []).append(pnames)
+            except SyntaxError:
+                pass
             if _is_locked_without_waiver(rel):
-                src_txt = _git_read_file_at_commit(repo_p, base_sha, rel) or ""
                 for sym_m in re.finditer(r"^(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b", src_txt, flags=re.M):
                     if not sym_m.group(1).startswith("_"):
                         symbol_to_files.setdefault(sym_m.group(1), set()).add(rel)
-        # Also mark unlocked definitions so we only flag symbols defined EXCLUSIVELY in locked files.
         unlocked_symbols: set[str] = set()
         for rel in py_repo_files:
             if not _is_locked_without_waiver(rel):
@@ -2610,12 +2847,135 @@ def assess_task_feasibility(
                     if all(_is_locked_without_waiver(f) for f in files_set):
                         for lf in sorted(files_set):
                             required_edit_targets.append((rec["id"], lf))
+            for bname, files_set in basename_to_files.items():
+                if bname in {"__init__.py", "setup.py"}:
+                    continue
+                if re.search(rf"(?<![A-Za-z0-9_/.-]){re.escape(bname)}(?![A-Za-z0-9_])", txt):
+                    if all(_is_locked_without_waiver(f) for f in files_set):
+                        for lf in sorted(files_set):
+                            required_edit_targets.append((rec["id"], lf))
             for sym_name, files_set in symbol_to_files.items():
                 if sym_name in unlocked_symbols or len(sym_name) < 4:
                     continue
                 if re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym_name)}(?:\s*\(|[`'\"]|\b)", txt):
                     for lf in sorted(files_set):
                         required_edit_targets.append((rec["id"], lf))
+
+        # Check if smoke_example parameter sets match ONLY locked files in repo@base_sha.
+        for sm in smoke_examples:
+            sm_in = sm.get("input")
+            sm_ac = str(sm.get("ac_id") or "")
+            if not isinstance(sm_in, Mapping) or len(sm_in) < 2:
+                continue
+            if sm_ac and sm_ac not in change_ac_id_list:
+                continue
+            keys_set = {str(k) for k in sm_in}
+            matching_files = [
+                rel for rel, psets in fn_params_by_file.items()
+                if any(keys_set <= ps for ps in psets)
+            ]
+            if matching_files and all(_is_locked_without_waiver(f) for f in matching_files):
+                for lf in sorted(matching_files):
+                    required_edit_targets.append((sm_ac or change_ac_id_list[0], lf))
+
+        # 6b. Static AST check of LOCKED test files in repo@base_sha vs smoke_examples & formal_constraint!
+        locked_test_files = sorted(
+            f for f in repo_files
+            if f.endswith(".py")
+            and (f.startswith("tests/") or pathlib.Path(f).name.startswith("test_") or pathlib.Path(f).name.endswith("_test.py"))
+            and _is_locked_without_waiver(f)
+        )
+        preserve_ac_ids = [r["id"] for r in records if str(r["raw"].get("ac_kind") or "") == "preserve"]
+        if locked_test_files and smoke_examples:
+            locked_assertions: list[tuple[str, str, list[Any], dict[str, Any], Any]] = []  # (test_file, fn_name, pos_args, kw_args, expected_val)
+            for tf in locked_test_files:
+                t_src = _git_read_file_at_commit(repo_p, base_sha, tf) or ""
+                try:
+                    t_tree = ast.parse(t_src, filename=tf)
+                except SyntaxError:
+                    continue
+                for node in ast.walk(t_tree):
+                    call_node: ast.Call | None = None
+                    exp_node: ast.AST | None = None
+                    if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq):
+                        if isinstance(node.test.left, ast.Call):
+                            call_node, exp_node = node.test.left, node.test.comparators[0]
+                        elif isinstance(node.test.comparators[0], ast.Call):
+                            call_node, exp_node = node.test.comparators[0], node.test.left
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "assertEqual" and len(node.args) >= 2:
+                        if isinstance(node.args[0], ast.Call):
+                            call_node, exp_node = node.args[0], node.args[1]
+                        elif isinstance(node.args[1], ast.Call):
+                            call_node, exp_node = node.args[1], node.args[0]
+                    if call_node is None or exp_node is None:
+                        continue
+                    ok_e, exp_v = _const_literal(exp_node)
+                    if not ok_e:
+                        continue
+                    pos_c = [_const_literal(a) for a in call_node.args]
+                    kw_c = [(kw.arg, _const_literal(kw.value)) for kw in call_node.keywords if kw.arg]
+                    if not all(ok for ok, _ in pos_c) or not all(ok for _, (ok, _) in kw_c):
+                        continue
+                    fn_nm = (
+                        call_node.func.id
+                        if isinstance(call_node.func, ast.Name)
+                        else (call_node.func.attr if isinstance(call_node.func, ast.Attribute) else "")
+                    )
+                    if fn_nm:
+                        locked_assertions.append(
+                            (tf, fn_nm, [v for _, v in pos_c], {k: v for k, (_, v) in kw_c}, exp_v)
+                        )
+            contract_text_blob = " ".join(r["text"] for r in records)
+            cspec = contract.get("contrastive_spec")
+            if isinstance(cspec, Mapping) and cspec.get("entry_function"):
+                contract_text_blob += " " + str(cspec["entry_function"])
+            all_repo_fns: set[str] = set()
+            for rel in py_repo_files:
+                rsrc = _git_read_file_at_commit(repo_p, base_sha, rel) or ""
+                for fm in re.finditer(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)\b", rsrc, flags=re.M):
+                    if not fm.group(1).startswith("_"):
+                        all_repo_fns.add(fm.group(1))
+            for sm in smoke_examples:
+                if "input" not in sm or "expect" not in sm:
+                    continue
+                sm_in = sm["input"]
+                sm_exp = sm["expect"]
+                sm_ac = str(sm.get("ac_id") or (change_ac_id_list[0] if change_ac_id_list else "smoke_example"))
+                if not isinstance(sm_in, Mapping):
+                    continue
+                sm_vals = list(sm_in.values())
+                for tf, fn_nm, pos_args, kw_args, lock_exp in locked_assertions:
+                    # Only compare assertions on functions actually referenced by the contract (or sole repo fn).
+                    fn_referenced = bool(
+                        re.search(rf"(?<![A-Za-z0-9_]){re.escape(fn_nm)}(?![A-Za-z0-9_])", contract_text_blob)
+                        or (len(all_repo_fns) == 1 and fn_nm in all_repo_fns)
+                    )
+                    if not fn_referenced:
+                        continue
+                    # Match either identical keyword args or identical positional arg tuple when count matches.
+                    matched_input = False
+                    if kw_args and not pos_args and dict(sm_in) == kw_args:
+                        matched_input = True
+                    elif pos_args and not kw_args and len(pos_args) == len(sm_vals) and pos_args == sm_vals:
+                        matched_input = True
+                    if matched_input:
+                        same_val = (
+                            (type(lock_exp) is type(sm_exp) and lock_exp == sm_exp)
+                            or (
+                                isinstance(lock_exp, (int, float))
+                                and isinstance(sm_exp, (int, float))
+                                and not isinstance(lock_exp, bool)
+                                and not isinstance(sm_exp, bool)
+                                and abs(float(lock_exp) - float(sm_exp)) <= 1e-9
+                            )
+                        )
+                        if not same_val:
+                            conflict_ids.add(sm_ac)
+                            conflict_ids.add(f"locked_test:{tf}")
+                            conflict_ids.update(preserve_ac_ids)
+                            reasons.append(
+                                f"{sm_ac} expects {sm_exp!r} for {dict(sm_in)!r}, contradicting locked test {tf} ({fn_nm} == {lock_exp!r})"
+                            )
 
     # Also detect explicit "must not modify <path>" constraints in contract vs edit targets!
     no_edit_re = re.compile(
@@ -2636,32 +2996,44 @@ def assess_task_feasibility(
     allowed_spec = _pathspec.PathSpec.from_lines("gitwildmatch", allowed_globs) if allowed_globs else None
 
     for cid, target_p in required_edit_targets:
+        eff_cids = change_ac_id_list if (cid.startswith("INTERFACE") and change_ac_id_list) else [cid]
         if target_p in forbid_edit_by_path:
-            conflict_ids.add(cid)
+            conflict_ids.update(eff_cids)
             conflict_ids.update(forbid_edit_by_path[target_p])
             reasons.append(f"{cid} requires editing {target_p!r}, forbidden by {forbid_edit_by_path[target_p]}")
         elif _is_locked_without_waiver(target_p):
-            conflict_ids.add(cid)
+            conflict_ids.update(eff_cids)
             conflict_ids.add(f"locked_path:{target_p}")
             reasons.append(f"{cid} requires modifying locked path {target_p!r} without owner waiver")
         elif allowed_spec is not None and not allowed_spec.match_file(target_p):
-            conflict_ids.add(cid)
+            conflict_ids.update(eff_cids)
             conflict_ids.add("allowed_path_globs")
             reasons.append(f"{cid} requires editing {target_p!r}, outside allowed_path_globs")
         elif repo_files and target_p not in repo_files and allowed_spec is not None and not allowed_spec.match_file(target_p):
-            conflict_ids.add(cid)
+            conflict_ids.update(eff_cids)
             reasons.append(f"{cid} targets nonexistent path {target_p!r} blocked by allowed_path_globs")
 
-    # If contract has change ACs and EVERY code file in base repo is locked without waiver -> infeasible!
+    # If contract has change ACs and EVERY non-trivial code file in base repo is locked without waiver -> infeasible!
     change_ac_ids = [r["id"] for r in records if str(r["raw"].get("ac_kind") or "") == "change"]
     if change_ac_ids and repo_files:
+        repo_p = pathlib.Path(repo_dir) if repo_dir is not None else None
         code_exts = (".py", ".js", ".ts", ".mjs", ".cjs", ".go", ".rs", ".java", ".c", ".cpp", ".rb")
-        code_files = [
-            f for f in repo_files
-            if f.endswith(code_exts)
-            and not f.startswith("tests/")
-            and not pathlib.Path(f).name.startswith("test_")
-        ]
+        code_files: list[str] = []
+        for f in sorted(repo_files):
+            if not f.endswith(code_exts):
+                continue
+            fname = pathlib.Path(f).name
+            if f.startswith("tests/") or fname.startswith("test_") or fname.endswith("_test.py") or fname == "setup.py":
+                continue
+            if fname == "__init__.py" and repo_p is not None and base_sha:
+                init_txt = (_git_read_file_at_commit(repo_p, base_sha, f) or "").strip()
+                if not init_txt or all(
+                    ln.strip().startswith(("#", "from ", "import ", "__all__"))
+                    for ln in init_txt.splitlines()
+                    if ln.strip()
+                ):
+                    continue
+            code_files.append(f)
         if code_files and all(_is_locked_without_waiver(f) for f in code_files):
             conflict_ids.update(change_ac_ids)
             conflict_ids.add("locked_paths:all_code_locked")

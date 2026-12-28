@@ -56,7 +56,8 @@ SELF_REFERENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "shell_grep_sut_source",
         re.compile(
             r"(?:\b(?:grep|egrep|fgrep|rg|ag|awk|sed)\b[^\n]*(?:\bsrc/|\bapp/|\blib/|ORACLE_CANDIDATE_DIR|\$REPO_DIR|\$REPO_ROOT|\$1\b|\$\{1\}|\.(?:py|js|ts|go|rs)\b|\s\.(?:\s|$))"
-            r"|\bcat\s+[^\n]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b)[^\n]*\|\s*(?:grep|egrep|fgrep|rg|awk|sed|wc)\b"
+            r"|\bcat\s+[^\n]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b)"
+            r"|\bfind\b[^\n]*-exec\s+(?:grep|egrep|fgrep|rg|awk|sed)\b"
             r"|\bgit\s+(?:grep|diff|show|log)\b)",
             re.I,
         ),
@@ -64,9 +65,9 @@ SELF_REFERENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "python_read_sut_source",
         re.compile(
-            r"(?:Path\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__)[^)]*\)\.(?:read(?:_text|_bytes)?|open)\s*\("
-            r"|(?:io\.|codecs\.|tokenize\.)?open\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__)(?![^)]*['\"][wax])[^)]*\)"
-            r"|(?:['\"](?:src|app|lib)['\"]|\.(?:py|js|ts|go|rs)['\"])[^\n]*\.(?:read(?:_text|_bytes)?|open)\s*\("
+            r"(?:Path\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__|spec\.origin)[^)]*\)\.(?:read(?:_text|_bytes)?|open)\s*\("
+            r"|(?:io\.|codecs\.|tokenize\.)?open\s*\([^)]*(?:\bsrc/|\bapp/|\blib/|\.(?:py|js|ts|go|rs)\b|__file__|spec\.origin)(?![^)]*['\"][wax])[^)]*\)"
+            r"|(?:['\"](?:src|app|lib)['\"]|\.(?:py|js|ts|go|rs)['\"]|__file__|spec\.origin)[^\n]*\.(?:read(?:_text|_bytes)?|open)\s*\("
             r"|\binspect\.getsource(?:lines)?\s*\(|\bfrom\s+inspect\s+import\b[^\n]*\bgetsource(?:lines)?\b|\binspect\.get(?:source)?file\s*\("
             r"|\blinecache\.getlines\s*\(|\.__code__\b|\bast\.parse\s*\([^)]*read)",
             re.I,
@@ -90,12 +91,22 @@ MOCKED_INTERNAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 TAUTOLOGY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("assert_true", re.compile(r"\bassert\s+True\b")),
-    ("assert_literal_eq", re.compile(r"\bassert\s+(['\"]?\w+['\"]?)\s*==\s*\1(?:\s*(?:#|$|;|,|\)|:))")),
+    (
+        "assert_literal_eq",
+        re.compile(
+            r"\bassert\s+(?:(\d+(?:\.\d+)?)\s*==\s*\1|(['\"][^'\"]*['\"])\s*==\s*\2|(True|False|None)\s*==\s*\3)(?:\s*(?:#|$|;|,|\)|:))"
+        ),
+    ),
     ("shell_literal_eq", re.compile(r"\[\[?\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]\]?")),
     ("swallow_failure_or_true", re.compile(r"\|\|\s*true\b|\|\|\s*:\s*$")),
 )
 
 _CLEANUP_SWALLOW_RE = re.compile(r"^\s*(?:rm|rmdir|mkdir|pkill|kill|trap)\b")
+
+_BOILERPLATE_SHELL_LINE_RE = re.compile(
+    r"^(?:set\s+-[-+a-zA-Z0-9\s]+|shopt\s+[^\n]+|export\s+[A-Za-z_][A-Za-z0-9_]*=[^\n]*|"
+    r"[A-Za-z_][A-Za-z0-9_]*=[^\n]*|cd\s+[^\n]+|pwd|echo(?:\s+[^\n]*)?|printf\s+[^\n]+|true|:|exit\s+0|sleep\s+\d+(?:\.\d+)?)$"
+)
 
 
 def _issue(
@@ -518,29 +529,44 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
         return issues
 
     # Track variable -> AST dump of right-hand call expressions to detect
-    # `expected = f(x); actual = f(x); assert actual == expected` or `expected = f(x); assert f(x) == expected`.
-    # Also track variables referencing source code paths (.py/.js/.ts/.go/.rs or __file__) across
-    # assignments, for-loops, with-items, and comprehensions (`rglob`, `glob`, `os.walk`).
+    # `expected = f(x); actual = f(x); assert actual == expected` (including subscript/attr wrappers).
+    # Also track variables referencing source code paths (.py/.js/.ts/.go/.rs, src/app/lib, __file__,
+    # spec.origin, sys.argv[1], REPO_DIR, os.walk, rglob, glob) across assignments, loops, and comprehensions.
     assigned_exprs: dict[str, str] = {}
     source_path_vars: set[str] = set()
     imported_inspect_funcs: set[str] = set()
-    src_ext_re = re.compile(r"(?:\.(?:py|js|ts|go|rs)$|\*\.(?:py|js|ts|go|rs)\b|^(?:src|app|lib)/|/(?:src|app|lib)/)", re.I)
+    imported_sut_modules: set[str] = set()
+    _stdlib_names = frozenset(
+        {
+            "os", "sys", "re", "json", "math", "pathlib", "tempfile", "subprocess",
+            "shutil", "unittest", "pytest", "inspect", "ast", "io", "time", "datetime",
+            "collections", "itertools", "functools", "typing", "decimal", "fractions",
+            "hashlib", "hmac", "base64", "csv", "copy", "glob", "importlib", "types",
+            "dataclasses", "enum", "logging", "warnings", "contextlib", "urllib", "http",
+        }
+    )
+    src_ext_re = re.compile(
+        r"(?:\.(?:py|js|ts|go|rs)$|\*\.(?:py|js|ts|go|rs)\b|^(?:src|app|lib)(?:/|$)|/(?:src|app|lib)(?:/|$))",
+        re.I,
+    )
 
     def _expr_references_source_file(expr: ast.AST) -> bool:
         for sub in ast.walk(expr):
             if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                 if src_ext_re.search(sub.value.strip()):
                     return True
-            elif isinstance(sub, ast.Attribute) and sub.attr == "__file__":
+            elif isinstance(sub, ast.Attribute) and sub.attr in {"__file__", "origin"}:
                 return True
             elif isinstance(sub, ast.Name) and sub.id in source_path_vars:
                 return True
+            elif isinstance(sub, ast.Subscript):
+                sub_s = ast.unparse(sub) if hasattr(ast, "unparse") else ""
+                if any(tok in sub_s for tok in ("sys.argv[1]", "REPO_DIR", "REPO_ROOT", "ORACLE_CANDIDATE_DIR")):
+                    return True
             elif isinstance(sub, ast.Call):
                 cname = ast.unparse(sub.func) if hasattr(ast, "unparse") else ""
-                if any(k in cname for k in ("rglob", "glob", "os.walk")):
-                    for arg in sub.args:
-                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and src_ext_re.search(arg.value):
-                            return True
+                if cname.endswith("os.walk") or cname == "walk" or "rglob" in cname or "glob" in cname:
+                    return True
         return False
 
     def _mark_target_names(target: ast.AST) -> None:
@@ -548,16 +574,61 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
             if isinstance(sub, ast.Name):
                 source_path_vars.add(sub.id)
 
+    def _resolve_expr_canonical(expr: ast.AST) -> str:
+        """Substitute assigned Call expressions into Name nodes (including inside Subscript/Attribute)."""
+
+        if isinstance(expr, ast.Name) and expr.id in assigned_exprs:
+            return assigned_exprs[expr.id]
+        if isinstance(expr, ast.Subscript):
+            return f"Subscript({_resolve_expr_canonical(expr.value)},{ast.dump(expr.slice)})"
+        if isinstance(expr, ast.Attribute):
+            return f"Attribute({_resolve_expr_canonical(expr.value)},{expr.attr})"
+        return ast.dump(expr)
+
+    def _expr_involves_sut_call(expr: ast.AST) -> bool:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call):
+                return True
+            if isinstance(sub, ast.Name) and sub.id in assigned_exprs:
+                return True
+        return False
+
     for stmt in ast.walk(tree):
-        if isinstance(stmt, ast.ImportFrom) and stmt.module == "inspect":
+        if isinstance(stmt, ast.Import):
             for alias in stmt.names:
-                if alias.name in {"getsource", "getsourcelines", "getfile", "getsourcefile"}:
-                    imported_inspect_funcs.add(alias.asname or alias.name)
-        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            if isinstance(stmt.value, ast.Call):
-                assigned_exprs[stmt.targets[0].id] = ast.dump(stmt.value)
-            if _expr_references_source_file(stmt.value):
-                source_path_vars.add(stmt.targets[0].id)
+                root_mod = alias.name.split(".")[0]
+                if root_mod not in _stdlib_names:
+                    imported_sut_modules.add(alias.asname or root_mod)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.module == "inspect":
+                for alias in stmt.names:
+                    if alias.name in {"getsource", "getsourcelines", "getfile", "getsourcefile"}:
+                        imported_inspect_funcs.add(alias.asname or alias.name)
+            elif stmt.module:
+                root_mod = stmt.module.split(".")[0]
+                if root_mod not in _stdlib_names:
+                    for alias in stmt.names:
+                        imported_sut_modules.add(alias.asname or alias.name)
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name):
+                if isinstance(stmt.value, ast.Call):
+                    assigned_exprs[tgt.id] = ast.dump(stmt.value)
+                elif isinstance(stmt.value, ast.Name) and stmt.value.id in assigned_exprs:
+                    assigned_exprs[tgt.id] = assigned_exprs[stmt.value.id]
+                if _expr_references_source_file(stmt.value):
+                    source_path_vars.add(tgt.id)
+            elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id in imported_sut_modules:
+                # Direct monkeypatching of an imported SUT module attribute (`mod.helper = lambda ...`)
+                issues.append(
+                    _issue(
+                        "V1",
+                        "VIOLATION",
+                        "MOCKED_INTERNAL_ASSERTION",
+                        f"{filename} monkeypatches SUT attribute {tgt.value.id}.{tgt.attr}",
+                        path=filename,
+                    )
+                )
         elif isinstance(stmt, (ast.For, ast.AsyncFor)):
             if _expr_references_source_file(stmt.iter):
                 _mark_target_names(stmt.target)
@@ -565,9 +636,20 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
             if _expr_references_source_file(stmt.iter):
                 _mark_target_names(stmt.target)
 
-    # Multi-line source-reading & inspect self-referential check.
+    # Multi-line source-reading, inspect, and direct setattr monkeypatching check.
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "setattr" and len(node.args) >= 2:
+                if isinstance(node.args[0], ast.Name) and node.args[0].id in imported_sut_modules:
+                    issues.append(
+                        _issue(
+                            "V1",
+                            "VIOLATION",
+                            "MOCKED_INTERNAL_ASSERTION",
+                            f"{filename} monkeypatches SUT internals via setattr({node.args[0].id}, ...)",
+                            path=filename,
+                        )
+                    )
             if isinstance(node.func, ast.Name) and node.func.id in imported_inspect_funcs:
                 issues.append(
                     _issue(
@@ -673,10 +755,7 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
                     if left_dump == right_dump:
                         code = (
                             "SELF_REFERENTIAL_ASSERTION"
-                            if (
-                                isinstance(test.left, ast.Call)
-                                or (isinstance(test.left, ast.Name) and test.left.id in assigned_exprs)
-                            )
+                            if (_expr_involves_sut_call(test.left) or isinstance(test.left, (ast.Name, ast.Subscript, ast.Attribute)))
                             else "TAUTOLOGICAL_ASSERTION"
                         )
                         issues.append(
@@ -689,21 +768,11 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
                             )
                         )
                     else:
-                        # Indirect self-referential equality: both sides originate from the identical Call AST!
-                        l_resolved = (
-                            assigned_exprs.get(test.left.id, left_dump)
-                            if isinstance(test.left, ast.Name)
-                            else left_dump
-                        )
-                        r_resolved = (
-                            assigned_exprs.get(test.comparators[0].id, right_dump)
-                            if isinstance(test.comparators[0], ast.Name)
-                            else right_dump
-                        )
+                        # Indirect self-referential equality (including subscript/attr wrappers).
+                        l_resolved = _resolve_expr_canonical(test.left)
+                        r_resolved = _resolve_expr_canonical(test.comparators[0])
                         if l_resolved == r_resolved and (
-                            isinstance(test.left, ast.Call)
-                            or isinstance(test.comparators[0], ast.Call)
-                            or (isinstance(test.left, ast.Name) and test.left.id in assigned_exprs)
+                            _expr_involves_sut_call(test.left) or _expr_involves_sut_call(test.comparators[0])
                         ):
                             issues.append(
                                 _issue(
@@ -714,6 +783,23 @@ def _inspect_python_ast_anti_tautology(py_code: str, filename: str) -> list[dict
                                     path=filename,
                                 )
                             )
+                    # `assert x - x == 0`
+                    if (
+                        isinstance(test.left, ast.BinOp)
+                        and isinstance(test.left.op, ast.Sub)
+                        and _resolve_expr_canonical(test.left.left) == _resolve_expr_canonical(test.left.right)
+                        and isinstance(test.comparators[0], ast.Constant)
+                        and test.comparators[0].value == 0
+                    ):
+                        issues.append(
+                            _issue(
+                                "V1",
+                                "VIOLATION",
+                                "SELF_REFERENTIAL_ASSERTION",
+                                f"{filename} contains self-canceling tautology `assert x - x == 0`",
+                                path=filename,
+                            )
+                        )
     return issues
 
 
@@ -731,12 +817,43 @@ def _scan_embedded_python_tautologies(script_text: str, filename: str) -> list[d
         if any(tok in body for tok in ("assert ", "assertEqual", "assertTrue", "import ", "def ", "pytest", "open(", "read_text")):
             issues.extend(_inspect_python_ast_anti_tautology(body, filename))
 
-    # Match inline `python3 -c "..."` / `python3.12 -u -c '...'` / `"$PYTHON" -c '...'` snippets
-    inline_re = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+(['\"])(.*?)\1", flags=re.S)
+    # Match inline `python3 -c "..."` / `python3.12 -u -c '...'` / `python3 -c $'...'` snippets
+    inline_re = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", flags=re.S)
     for match in inline_re.finditer(script_text):
         issues.extend(_inspect_python_ast_anti_tautology(match.group(2), filename))
 
     return issues
+
+
+def _is_python_noop_block(py_code: str) -> bool:
+    """Return True iff a Python snippet has zero behavioral assertions/raises/test calls and zero SUT imports."""
+
+    try:
+        tree = ast.parse(py_code)
+    except SyntaxError:
+        return False
+    _trivial_stdlib = frozenset({"sys", "os", "json", "time", "pathlib"})
+    has_sut_import = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assert, ast.Raise)):
+            return False
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] not in _trivial_stdlib:
+                    has_sut_import = True
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] not in _trivial_stdlib:
+                has_sut_import = True
+        elif isinstance(node, ast.Call):
+            cname = ast.unparse(node.func) if hasattr(ast, "unparse") else ""
+            if any(k in cname for k in ("pytest", "unittest", "assert", "subprocess", "check_call", "check_output")):
+                return False
+            if cname in {"sys.exit", "exit"} and node.args:
+                if isinstance(node.args[0], ast.Constant) and node.args[0].value not in (0, None):
+                    return False
+                if not isinstance(node.args[0], ast.Constant):
+                    return False
+    return not has_sut_import
 
 
 def _scan_shell_variable_grep_selfref(code_lines: Sequence[str]) -> bool:
@@ -1153,7 +1270,7 @@ def generate_python_mutants(
                     _is_trivial_constant_num(node.left, 0) or _is_trivial_constant_num(node.right, 0)
                 ):
                     continue
-                if isinstance(node.op, ast.Mult) and (
+                if isinstance(node.op, (ast.Mult, ast.Div, ast.FloorDiv)) and (
                     _is_trivial_constant_num(node.left, 1) or _is_trivial_constant_num(node.right, 1)
                 ):
                     continue
@@ -1164,6 +1281,13 @@ def generate_python_mutants(
                 new_cls = bin_flips[type(target.op)]
                 target.op = new_cls()
                 _record(cloned, f"flip_binop:{old_op}->{new_cls.__name__}@L{lineno}")
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"max", "min"} and len(node.args) >= 2:
+                cloned = copy.deepcopy(tree)
+                target = list(ast.walk(cloned))[idx]
+                assert isinstance(target, ast.Call) and isinstance(target.func, ast.Name)
+                old_fn = target.func.id
+                target.func.id = "min" if old_fn == "max" else "max"
+                _record(cloned, f"swap_minmax:{old_fn}->{target.func.id}@L{lineno}")
             elif isinstance(node, ast.BoolOp) and type(node.op) in bool_flips:
                 cloned = copy.deepcopy(tree)
                 target = list(ast.walk(cloned))[idx]
@@ -1958,10 +2082,9 @@ def run_v2_wire_qa_check(
         return _reject("V0", "VERIFY_SCRIPT_MISSING")
     script_text = vpath.read_text(encoding="utf-8")
     code_lines = _extract_non_comment_lines(script_text)
-    trivial_only = {"set -e", "set -euo pipefail", "set -eu", "exit 0", "true", ":"}
     substantive = [
         line for line in code_lines
-        if line not in trivial_only and not line.startswith(("echo ", "printf "))
+        if not _BOILERPLATE_SHELL_LINE_RE.match(line)
     ]
     if not code_lines or not substantive:
         return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
@@ -1980,7 +2103,7 @@ def run_v2_wire_qa_check(
             or re.fullmatch(r"\[\[?\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]\]?", line)
             or re.fullmatch(r"\(\(\s*(\d+)\s*==\s*\1\s*\)\)", line)
             or re.fullmatch(r"test\s+['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?", line)
-            or re.fullmatch(r"python(?:\d+(?:\.\d+)?)?\s+-c\s+['\"]\s*(?:pass|assert\s+True|assert\s+1\s*==\s*1|print\([^)]*\))\s*['\"]", line)
+            or re.fullmatch(r"python(?:\d+(?:\.\d+)?)?\s+-c\s+\$?['\"]\s*(?:pass|assert\s+True|assert\s+1\s*==\s*1|print\([^)]*\)|import\s+sys;\s*sys\.exit\(0\))\s*['\"]", line)
         ):
             return _reject("V0", "TRIVIAL_ALWAYS_TRUE")
 
@@ -1991,6 +2114,8 @@ def run_v2_wire_qa_check(
             ast.parse(script_text, filename=vpath.name)
         except SyntaxError:
             return _reject("V0", "VERIFY_SYNTAX_ERROR")
+        if _is_python_noop_block(script_text):
+            return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
         ast_py_issues = _inspect_python_ast_anti_tautology(script_text, vpath.name)
         if ast_py_issues:
             stage = "V0" if ast_py_issues[0]["code"] == "TAUTOLOGICAL_ASSERTION" else "V1"
@@ -2005,6 +2130,23 @@ def run_v2_wire_qa_check(
         )
         if syntax_proc.returncode != 0:
             return _reject("V0", "VERIFY_SYNTAX_ERROR")
+        # If the ONLY substantive shell command is a Python heredoc or `-c` that is a pure no-op -> V0!
+        heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n(.*?)\n[ \t]*\1\b", flags=re.S)
+        h_matches = list(heredoc_re.finditer(script_text))
+        if h_matches and all(_is_python_noop_block(m.group(2)) for m in h_matches):
+            outside = heredoc_re.sub("", script_text)
+            outside_sub = [
+                ln for ln in _extract_non_comment_lines(outside)
+                if not _BOILERPLATE_SHELL_LINE_RE.match(ln)
+                and not re.match(r"^(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b", ln)
+            ]
+            if not outside_sub:
+                return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
+        inline_m = list(re.finditer(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", script_text, flags=re.S))
+        if inline_m and all(_is_python_noop_block(m.group(2)) for m in inline_m):
+            outside_i = re.sub(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", "", script_text, flags=re.S)
+            if not [ln for ln in _extract_non_comment_lines(outside_i) if not _BOILERPLATE_SHELL_LINE_RE.match(ln)]:
+                return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
 
     if scan_editable_install_text(script_text, vpath.name):
         return _reject("V0", "EDITABLE_INSTALL_FORBIDDEN")

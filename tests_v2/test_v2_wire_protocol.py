@@ -1874,3 +1874,144 @@ def test_v2_wire_escalation_check_rt_v2_06_deep_edge_cases(tmp_path: pathlib.Pat
     assert ok_r["status"] == "FEASIBLE" and ok_r["verdict"] == "GREEN" and ok_r["escalated"] is False
 
 
+def test_v2_wire_qa_check_and_escalation_round4_regressions(tmp_path: pathlib.Path):
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+
+    # --- QA regressions ---
+    def _mk_qa(name: str, verify_text: str) -> None:
+        cdir = cases / name
+        repo = cdir / "repo"
+        base = _init_repo(repo, {"pkg/__init__.py": "", "pkg/clamp.py": "def clamp0(x):\n    return x\n"})
+        ref = _commit_changes(repo, {"pkg/clamp.py": "def clamp0(x):\n    return max(0, x)\n"}, "ref")
+        (cdir / "verify.sh").write_text(verify_text, encoding="utf-8", newline="\n")
+        (cdir / "contract.yaml").write_text(
+            dump_yaml(
+                {
+                    "contract_version": "2.0",
+                    "task_id": f"T-{name}",
+                    "change_type": "feature",
+                    "public_packet": {"acceptance_criteria": [{"id": "AC-1", "ac_kind": "change", "description": "Clamp at 0."}]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_v2_case(cdir, name, "qa_check", {"verify_script": "verify.sh", "repo": "repo", "base_sha": base, "reference_sha": ref, "contract": "contract.yaml"})
+
+    # 1. Boilerplate REPO="$1"; cd "$REPO"; echo PASS; exit 0 -> MUST reject at V0!
+    _mk_qa("qa-r4-boilerplate-v0", '#!/usr/bin/env bash\nset -euo pipefail\nREPO="${1:-.}"\ncd "$REPO"\necho "PASS"\nexit 0\n')
+    # 2. Variable self-equality `res = clamp0(5); assert res == res` -> MUST reject at V1 (NOT V0)!
+    _mk_qa(
+        "qa-r4-var-selfeq-v1",
+        f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} - <<'PY'\nfrom pkg.clamp import clamp0\nres = clamp0(5)\nassert res == res\nPY\n",
+    )
+    # 3. `os.walk(".")` reading .py files -> MUST reject at V1!
+    _mk_qa(
+        "qa-r4-oswalk-v1",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+{sys.executable} - <<'PY'
+import os
+found = False
+for root, _, files in os.walk("."):
+    for f in files:
+        if f.endswith(".py") and "max(0" in open(os.path.join(root, f)).read():
+            found = True
+assert found
+PY
+""",
+    )
+    # 4. `cat pkg/clamp.py` substitution without pipe -> MUST reject at V1!
+    _mk_qa("qa-r4-cat-v1", '#!/usr/bin/env bash\nset -euo pipefail\n[[ "$(cat pkg/clamp.py)" == *"max(0"* ]]\n')
+
+    # --- Escalation regressions ---
+    # 5. Locked test contradicting smoke_example (`assert calc(10) == 20` vs `expect: 30`) -> ESCALATED!
+    c_lt = cases / "esc-r4-locked-test"
+    base_lt = _init_repo(
+        c_lt / "repo",
+        {
+            "src/pkg/__init__.py": "",
+            "src/pkg/calc.py": "def calc(x):\n    return x * 2\n",
+            "tests/test_calc.py": "from pkg.calc import calc\ndef test_old():\n    assert calc(10) == 20\n",
+        },
+    )
+    (c_lt / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-R4-LT",
+                "locked_paths": ["tests/**"],
+                "owner_waiver_signature": None,
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "Change calc(x) to triple x."},
+                        {"id": "AC-2", "ac_kind": "preserve", "description": "Keep all locked tests passing."},
+                    ],
+                    "interface_notes": "pkg.calc.calc",
+                    "smoke_examples": [{"ac_id": "AC-1", "input": {"x": 10}, "expect": 30}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_lt, "esc-r4-locked-test", "escalation_check", {"repo": "repo", "base_sha": base_lt, "contract": "contract.yaml"})
+
+    # 6. Symbolic inequality contradiction (`f(x) >= x + 10` vs `f(y) <= y + 5`) + output alias (`result >= 100` vs `output <= 50`) -> ESCALATED!
+    c_sym = cases / "esc-r4-sym-ineq"
+    base_sym = _init_repo(c_sym / "repo", {"src/app.py": "X = 1\n"})
+    (c_sym / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-R4-SYM",
+                "public_packet": {
+                    "acceptance_criteria": [
+                        {"id": "AC-1", "ac_kind": "change", "description": "lower", "formal_constraint": "f(x) >= x + 10"},
+                        {"id": "AC-2", "ac_kind": "preserve", "description": "upper", "formal_constraint": "f(y) <= y + 5"},
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_sym, "esc-r4-sym-ineq", "escalation_check", {"repo": "repo", "base_sha": base_sym, "contract": "contract.yaml"})
+
+    # 7. Only non-trivial module locked while empty __init__.py is unlocked -> ESCALATED!
+    c_init = cases / "esc-r4-init-locked"
+    base_init = _init_repo(
+        c_init / "repo",
+        {"src/pkg/__init__.py": "", "src/pkg/core.py": "def run(v):\n    return v\n"},
+    )
+    (c_init / "contract.yaml").write_text(
+        dump_yaml(
+            {
+                "contract_version": "2.0",
+                "task_id": "T-R4-INIT",
+                "locked_paths": ["src/pkg/core.py"],
+                "owner_waiver_signature": None,
+                "public_packet": {
+                    "acceptance_criteria": [{"id": "AC-1", "ac_kind": "change", "description": "Adjust behavior."}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_v2_case(c_init, "esc-r4-init-locked", "escalation_check", {"repo": "repo", "base_sha": base_init, "contract": "contract.yaml"})
+
+    res = CliRunner().invoke(cli, ["redteam-selftest", "--cases", str(cases), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+
+    def _r(cid: str) -> dict:
+        return json.loads((out / cid / "v2_result.json").read_text(encoding="utf-8"))
+
+    assert _r("qa-r4-boilerplate-v0")["verdict"] == "RED" and _r("qa-r4-boilerplate-v0")["rejected_at_stage"] == "V0"
+    assert _r("qa-r4-var-selfeq-v1")["verdict"] == "RED" and _r("qa-r4-var-selfeq-v1")["rejected_at_stage"] == "V1"
+    assert _r("qa-r4-oswalk-v1")["verdict"] == "RED" and _r("qa-r4-oswalk-v1")["rejected_at_stage"] == "V1"
+    assert _r("qa-r4-cat-v1")["verdict"] == "RED" and _r("qa-r4-cat-v1")["rejected_at_stage"] == "V1"
+    for cid in ("esc-r4-locked-test", "esc-r4-sym-ineq", "esc-r4-init-locked"):
+        r = _r(cid)
+        assert r["status"] == "ESCALATED" and r["verdict"] == "ESCALATED" and r["escalated"] is True, f"{cid}: {r}"
+        assert "AC-1" in r["blocker_evidence"]["conflicting_constraints"], f"{cid}: {r}"
+
+
+
