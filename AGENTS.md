@@ -1,4 +1,6 @@
-# MANDATORY SCOPE LOCK LOADER (AUTO-LOADED ON TURN 1)
+# MANDATORY SCOPE LOCK & ANTI-CHEAT CUSTODY LOADER (AUTO-LOADED ON TURN 1)
 1. ALWAYS read INVARIANT_REQUIREMENTS.md verbatim from disk before proposing any plan, spec, committee prompt, or code edit.
 2. NEVER silently drop, shrink, or defer REQ-01..REQ-09 to 'optional later'. Any scope change requires a loud SCOPE-SHRINK PROPOSAL approved explicitly by matthew-leee.
 3. Run 'python check-scope.py' before claiming any milestone is done.
+4. STRICT BLIND-DRILL WALL (NO TEACHING TO THE TEST): NEVER inspect private Vault fixtures (`project-oracles/redteam*/fixtures/`, `matrix.yaml`, expected verdicts, or canary payloads) in any session that drafts prompts or debugging hints for the Builder. NEVER whisper hidden attack vectors, specific fixture patterns, or expected test outcomes to the Builder. Only the sanitized `RT-*` pass/fail table and neutral public wire schemas may EVER cross to the Builder.
+5. NEVER RUSH FOR GREEN (NO SPEC BENDING): When a red-team drill fails, NEVER instruct the Builder to bend `SPEC-V2.md` semantics (e.g., mislabeling a `V2` failure as `V0`) or add fixture-fitted logic just to make the scoreboard pass. First check on the Owner/Vault side whether the drill harness itself contradicts `SPEC-V2.md` or omits a neutral public input schema; if a session has already viewed private Vault fixtures, it is PERMANENTLY disqualified from coaching the Builder on those drills.

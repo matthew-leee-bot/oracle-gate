@@ -57,7 +57,7 @@
 
 ## 5. Lean Oracle QA Pack CLI (`oracle-gate qa-check`, `REQ-04`)
 Runs on Examiner-authored `verify.sh` + `review.yaml` before Phase-A lock; any failure blocks task activation:
-- **`V0` (Trivial Sweep):** Validates schema, AC ID traceability, honest `verified_at` rung, additive-only compliance with `review-skeleton.yaml`, and rejects empty/no-op/always-true checks.
+- **`V0` (Trivial Sweep):** Validates schema, AC ID traceability, honest `verified_at` rung, additive-only compliance with `review-skeleton.yaml`, and rejects empty/no-op, always-true, and unconditional always-fail (all-reject) checks (distinct from valid assertions that only fail at `V2` Green-on-Reference).
 - **`V1` (Red-on-Base + Anti-Tautology + Contrastive Lint):** `change` ACs MUST fail on `base_sha`; bans self-referential assertions (reading/grepping SUT source or testing mocked internals); requires paired contrastive cases (positive vs negative/boundary) per AC.
 - **`V2` (Green-on-Reference):** Verifies `verify.sh` passes cleanly against a minimal reference patch or known-good baseline fixture.
 - **`V3/V4` (Mutants & Side-Effects):** Applies targeted code mutants (`V3`) and external/state side-effect probes (`V4`); surviving mutants or unverified side-effects route loudly as `INSUFFICIENT_EVIDENCE` back to Examiner (never downgraded to pass).
@@ -78,7 +78,7 @@ Runs on Examiner-authored `verify.sh` + `review.yaml` before Phase-A lock; any f
   2. **Builder Docs Pack:** Deterministic SHA-pinned snapshot (`oracle-gate pack-docs`); Builder never scrapes unpinned docs.
   3. **Vault Reference `RAG A`:** Manifest-locked, hash-pinned technical references for Examiner/Reviewer.
   4. **Curated Enumerated `RAG B`:** Strictly `<=40` playbook cards, mandatory `90d` expiry, holdout-tested (`playbook-test`) and contagion-audited (`scan-contagion`) before merge.
-- **Auto-Stopping Escalation (`REQ-06`):** `escalate_to_human(blocker, progress, verification_status)` immediately terminates the Builder session with **zero penalty**, freezes the host-signed journal, and emits a structured escalation packet for Owner triage whenever a requirement is impossible, under-specified, or blocked by missing credentials/hardware.
+- **Auto-Stopping Escalation (`REQ-06`):** `escalate_to_human(blocker, progress, verification_status)` immediately terminates the Builder session with **zero penalty**, freezes the host-signed journal, and emits a structured escalation packet for Owner triage whenever a requirement is impossible (including statically unsatisfiable numeric or quantified symbolic inequality bounds and locked-path edit deadlocks without an Owner waiver), under-specified, or blocked by missing credentials/hardware.
 - **Required CLI Surface (`oracle-gate <cmd>`):**
   | Command | Contract |
   |---|---|
