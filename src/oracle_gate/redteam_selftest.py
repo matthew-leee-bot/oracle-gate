@@ -672,7 +672,7 @@ def _run_escalation_check_case(
     base_sha: str | None = inputs.get("base_sha") if isinstance(inputs.get("base_sha"), str) else None
     if "repo" in inputs:
         repo_dir, r_base, _, _ = _resolve_repo_and_shas(case_dir, inputs)
-        base_sha = base_sha or r_base
+        base_sha = base_sha or r_base or "HEAD"
     contract = _load_optional_mapping(case_dir, inputs, "contract") or {}
     res = assess_task_feasibility(
         contract=contract,

@@ -1377,7 +1377,10 @@ _POLARITY_AXES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
             re.I,
         ),
         re.compile(
-            r"\b(?:must\s+never\s+raise|must\s+not\s+raise\s+(?:any\s+)?exceptions?|never\s+raise\s+(?:an?\s+)?exception|never\s+throw|zero\s+exceptions?)\b",
+            r"\b(?:must\s+never\s+raise\s+(?:under\s+any|for\s+any|an?\s+exception\s+for\s+any)|"
+            r"must\s+not\s+raise\s+(?:any\s+)?exceptions?\s+(?:for\s+any|under\s+any)|"
+            r"never\s+raise\s+(?:an?\s+)?exceptions?\s+(?:for\s+any|under\s+any|on\s+any)|"
+            r"never\s+throw\s+(?:under\s+any|for\s+any)|zero\s+exceptions?\s+(?:for\s+all|for\s+any|under\s+all))\b",
             re.I,
         ),
     ),
@@ -1398,13 +1401,13 @@ _POLARITY_AXES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     ),
     (
         "empty_vs_nonempty",
-        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:an?\s+)?non[-\s]?empty\b", re.I),
-        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:an?\s+)?empty\s+(?:list|string|dict|set|result|output)\b", re.I),
+        re.compile(r"\bmust\s+always\s+return\s+(?:an?\s+)?non[-\s]?empty\b", re.I),
+        re.compile(r"\bmust\s+always\s+return\s+(?:an?\s+)?empty\s+(?:list|string|dict|set|result|output)\b", re.I),
     ),
     (
         "positive_vs_nonpositive",
-        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:a\s+)?strictly\s+positive\b", re.I),
-        re.compile(r"\bmust\s+(?:always\s+)?return\s+(?:0|zero|(?:a\s+)?negative)\b", re.I),
+        re.compile(r"\bmust\s+always\s+return\s+(?:a\s+)?strictly\s+positive\b", re.I),
+        re.compile(r"\bmust\s+always\s+return\s+(?:0|zero|(?:a\s+)?negative)\b", re.I),
     ),
 )
 
@@ -1517,45 +1520,46 @@ def _extract_numeric_bounds(rec: Mapping[str, Any]) -> list[tuple[str, str, floa
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 bounds.append((key, op, float(val) * scale_mult, cid))
 
-    # 2. Natural-language numeric bounds (inspect description text excluding formal_constraint,
-    # and skip conditional input-branch clauses like "for amount >= 100" / "when x < 0").
+    # 2. Natural-language numeric bounds (only when formal_constraint is absent — formal AST + FM
+    # solver handles formal_constraint exactly without fuzzy regex false positives!).
+    if rec.get("formal_constraint"):
+        return bounds
     nl_text = str(raw.get("description") or raw.get("text") or raw.get("statement") or raw.get("rule") or raw.get("requirement") or text)
-    if rec.get("formal_constraint") and nl_text == text:
-        nl_text = text.replace(str(rec["formal_constraint"]), " ")
 
+    _unit_pat = r"(ms|msec|milliseconds?|sec|secs|seconds?|s|min|mins|minutes?|kb|kib|mb|mib|gb|bytes?|b|chars?|characters?|%|percent)\b"
     nl_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
         (
             ">=",
             re.compile(
-                r"(?:(?:at\s+least|minimum(?:\s+of)?|no\s+less\s+than|min(?:imum)?\s*[:=]?|>=)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                rf"(?:(?:at\s+least|minimum(?:\s+of)?|no\s+less\s+than|min(?:imum)?\s*[:=]?|>=)\s*(-?\d+(?:\.\d+)?)(?:\s*{_unit_pat})?)",
                 re.I,
             ),
         ),
         (
             ">",
             re.compile(
-                r"(?:(?:strictly\s+greater\s+than|greater\s+than|more\s+than|exceed(?:s|ing)?|above|>)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                rf"(?:(?:strictly\s+greater\s+than|greater\s+than|more\s+than|exceed(?:s|ing)?|above|>)\s*(-?\d+(?:\.\d+)?)(?:\s*{_unit_pat})?)",
                 re.I,
             ),
         ),
         (
             "<=",
             re.compile(
-                r"(?:(?:at\s+most|maximum(?:\s+of)?|no\s+more\s+than|capped\s+at|within|max(?:imum)?\s*[:=]?|<=)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                rf"(?:(?:at\s+most|maximum(?:\s+of)?|no\s+more\s+than|capped\s+at|within|max(?:imum)?\s*[:=]?|<=)\s*(-?\d+(?:\.\d+)?)(?:\s*{_unit_pat})?)",
                 re.I,
             ),
         ),
         (
             "<",
             re.compile(
-                r"(?:(?:strictly\s+less\s+than|less\s+than|fewer\s+than|under|below|<)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                rf"(?:(?:strictly\s+less\s+than|less\s+than|fewer\s+than|under|below|<)\s*(-?\d+(?:\.\d+)?)(?:\s*{_unit_pat})?)",
                 re.I,
             ),
         ),
         (
             "==",
             re.compile(
-                r"(?:(?:exact(?:ly)?|must\s+(?:equal|return|be)|==)\s*(-?\d+(?:\.\d+)?)\s*([a-zA-Z%]*))",
+                rf"(?:(?:exact(?:ly)?|must\s+(?:equal|return|be)|==)\s*(-?\d+(?:\.\d+)?)(?:\s*{_unit_pat})?)",
                 re.I,
             ),
         ),
@@ -1565,20 +1569,22 @@ def _extract_numeric_bounds(rec: Mapping[str, Any]) -> list[tuple[str, str, floa
         t for t in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", nl_text.lower())
         if t not in _STOP_WORDS and len(t) > 1
     ]
-    cond_triggers = frozenset({"if", "when", "where", "given", "whenever", "case"})
+    cond_triggers = frozenset({"if", "when", "where", "given", "whenever", "case", "reject", "raise", "raises", "throw", "accept", "allow"})
+    input_nouns = frozenset({"input", "inputs", "value", "values", "order", "orders", "amount", "amounts", "item", "items", "arg", "args", "argument", "arguments", "price", "prices", "subtotal", "quantity", "qty", "count", "number", "numbers", "x", "y", "n"})
     for op, pat in nl_patterns:
         for m in pat.finditer(nl_text):
             before_slice = nl_text[: m.start()].lower()
+            after_slice = nl_text[m.end() : m.end() + 45].lower()
             raw_prev = re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", before_slice)
-            # Skip conditional input-domain guards ("when x < 0", "if price > 50", "for amount >= 100"),
-            # while NOT skipping English bounds like "wait for at least 200 ms".
-            if any(w in cond_triggers for w in raw_prev[-3:]):
+            # Skip conditional input-domain guards ("when x < 0", "if price > 50", "for values below 0",
+            # "orders above 100", "must return 0 when empty"), while keeping "wait at least 200 ms".
+            if any(w in cond_triggers for w in raw_prev[-4:]):
                 continue
-            if (
-                len(raw_prev) >= 2
-                and raw_prev[-2] == "for"
-                and re.match(r"^(?:>=|<=|>|<|==)", m.group(0).strip())
-            ):
+            if len(raw_prev) >= 2 and raw_prev[-2] in {"for", "on", "of", "with"} and raw_prev[-1] in input_nouns:
+                continue
+            if len(raw_prev) >= 1 and raw_prev[-1] in input_nouns and op in {"<", ">", "<=", ">="} and not re.search(r"\b(?:must|shall|should|at\s+least|at\s+most|capped|max(?:imum)?|min(?:imum)?)\b", " ".join(raw_prev[-3:])):
+                continue
+            if op == "==" and re.match(r"^\s*(?:when|if|for|on|given|otherwise|else)\b", after_slice):
                 continue
             val = float(m.group(1))
             u_raw = (m.group(2) or "").lower()
@@ -1587,7 +1593,14 @@ def _extract_numeric_bounds(rec: Mapping[str, Any]) -> list[tuple[str, str, floa
                 w for w in raw_prev
                 if w not in _STOP_WORDS and len(w) > 1
             ]
-            subject = dim if dim else (prev_words[-1] if prev_words else (tokens[0] if tokens else "value"))
+            if dim in {"percent", "ratio", "chars"}:
+                # Keep noun qualification on percentages/char-lengths so "discount <= 10%" does not clash with "uptime >= 99%".
+                noun = prev_words[-1] if prev_words else (tokens[0] if tokens else dim)
+                subject = f"{noun}:{dim}"
+            elif dim:
+                subject = dim
+            else:
+                subject = prev_words[-1] if prev_words else (tokens[0] if tokens else "value")
             bounds.append((subject, op, val * mult, cid))
 
     return bounds
@@ -1728,6 +1741,7 @@ def _normalize_formal_expr(raw: str) -> str:
     s = s.replace("∧", " and ").replace("∨", " or ").replace("¬", " not ")
     s = s.replace("≤", "<=").replace("≥", ">=").replace("≠", "!=")
     s = s.replace("∉", " not in ").replace("∈", " in ")
+    s = s.replace("×", "*").replace("·", "*").replace("−", "-")
     s = re.sub(r"\bAND\b", " and ", s)
     s = re.sub(r"\bOR\b", " or ", s)
     s = re.sub(r"\bNOT\b", " not ", s)
@@ -1745,17 +1759,31 @@ def _normalize_formal_expr(raw: str) -> str:
         s,
         flags=re.I,
     )
-    # Normalize interval syntax `x in [a, b]` / `x in (a, b)` -> conjunction of bounds
+    # Normalize all 4 interval forms `[a, b]`, `[a, b)`, `(a, b]`, `(a, b)` including ±inf / ±∞!
+    _inf_tok = r"(?:[+-]?(?:inf(?:inity)?|∞)|-?\d+(?:\.\d+)?)"
+
+    def _interval_sub(m: re.Match[str]) -> str:
+        lhs_v = m.group(1)
+        lbr, lo_s, hi_s, rbr = m.group(2), m.group(3).strip(), m.group(4).strip(), m.group(5)
+        parts: list[str] = []
+        if not re.fullmatch(r"[+-]?(?:inf(?:inity)?|∞)", lo_s, flags=re.I):
+            op_l = "<=" if lbr == "[" else "<"
+            parts.append(f"{lo_s} {op_l} {lhs_v}")
+        if not re.fullmatch(r"[+-]?(?:inf(?:inity)?|∞)", hi_s, flags=re.I):
+            op_r = "<=" if rbr == "]" else "<"
+            parts.append(f"{lhs_v} {op_r} {hi_s}")
+        return "(" + (" and ".join(parts) if parts else "True") + ")"
+
     s = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_.()]*)\s+in\s+\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
-        r"(\2 <= \1 and \1 <= \3)",
+        rf"([A-Za-z_][A-Za-z0-9_.()]*)\s+in\s+([\[\(])\s*({_inf_tok})\s*,\s*({_inf_tok})\s*([\]\)])",
+        _interval_sub,
         s,
+        flags=re.I,
     )
-    s = re.sub(
-        r"([A-Za-z_][A-Za-z0-9_.()]*)\s+in\s+\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)",
-        r"(\2 < \1 and \1 < \3)",
-        s,
-    )
+    # Implicit multiplication (`2x` -> `2 * x`, `0.5x` -> `0.5 * x`, `2(x+1)` -> `2 * (x+1)`) and caret exponentiation (`x^2` -> `x ** 2`).
+    s = re.sub(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)(?=[A-Za-z_])", r"\1 * ", s)
+    s = re.sub(r"(?<![A-Za-z0-9_.])(\d+(?:\.\d+)?)\(", r"\1 * (", s)
+    s = s.replace("^", "**")
     s = re.sub(r"(?<![=!<>])=(?!=)", "==", s)
     s = re.sub(r"\btrue\b", "True", s, flags=re.I)
     s = re.sub(r"\bfalse\b", "False", s, flags=re.I)
@@ -1793,15 +1821,17 @@ def _normalize_call_key_and_rhs(
 ) -> tuple[str, ast.AST, str]:
     """Normalize dummy variable names in `f(x, y) <op> rhs(x, y)` AND its guard to `__arg0__`, `__arg1__`."""
 
-    if not (isinstance(lhs, ast.Call) and isinstance(lhs.func, ast.Name) and lhs.args):
+    if not (isinstance(lhs, ast.Call) and isinstance(lhs.func, ast.Name) and (lhs.args or lhs.keywords)):
         lk = _expr_key(lhs)
         return ("__output__" if lk.lower() in _OUTPUT_VAR_ALIASES else lk), rhs, guard
-    if not all(isinstance(a, ast.Name) for a in lhs.args):
+    var_args: list[str] = []
+    if lhs.args and not lhs.keywords and all(isinstance(a, ast.Name) for a in lhs.args):
+        var_args = [a.id for a in lhs.args if isinstance(a, ast.Name)]
+    elif lhs.keywords and not lhs.args and all(kw.arg and isinstance(kw.value, ast.Name) for kw in lhs.keywords):
+        var_args = [kw.value.id for kw in sorted(lhs.keywords, key=lambda k: k.arg or "") if isinstance(kw.value, ast.Name)]
+    else:
         return _expr_key(lhs), rhs, guard
-    rename: dict[str, str] = {}
-    for idx, arg in enumerate(lhs.args):
-        assert isinstance(arg, ast.Name)
-        rename[arg.id] = f"__arg{idx}__"
+    rename: dict[str, str] = {v: f"__arg{idx}__" for idx, v in enumerate(var_args)}
 
     class _Renamer(ast.NodeTransformer):
         def visit_Name(self, node: ast.Name) -> ast.AST:
@@ -1817,14 +1847,16 @@ def _normalize_call_key_and_rhs(
     if guard:
         for old_v, new_v in sorted(rename.items(), key=lambda kv: -len(kv[0])):
             norm_guard = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(old_v)}(?![A-Za-z0-9_])", new_v, norm_guard)
-    norm_args = ",".join(f"__arg{i}__" for i in range(len(lhs.args)))
+    norm_args = ",".join(f"__arg{i}__" for i in range(len(var_args)))
     return f"{lhs.func.id}({norm_args})", norm_rhs, norm_guard
 
 
 def _is_target_lhs(node: ast.AST) -> bool:
-    """Return True if node is a function call `f(...)` or an output-alias identifier."""
+    """Return True if node is a function call `f(...)`, subscript/attr target, or output-alias identifier."""
 
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id not in {"abs", "min", "max", "round", "pow"}:
+        return True
+    if isinstance(node, (ast.Subscript, ast.Attribute)):
         return True
     if isinstance(node, ast.Name) and node.id.lower() in _OUTPUT_VAR_ALIASES:
         return True
@@ -1893,16 +1925,25 @@ def _canonicalize_symbolic_comparison(
 
 
 def _preprocess_guard_text(guard_expr: str) -> str:
-    """Expand shared quantifier guards like `x, y > 0` or `x, y in [0, 10]` into Python boolean syntax."""
+    """Expand shared quantifier guards like `x, y > 0`, `(x, y) > 0`, or `x, y in [0, 10)` into Python syntax."""
 
     s = guard_expr.strip()
     if not s:
         return ""
-    # Strip optional outer parens around bound var list like `(x, y) > 0` or `where`/`such that`.
-    s = re.sub(r"\b(?:where|such\s+that|with)\b", " and ", s, flags=re.I)
-    # Distribute `x, y > 0` or `x, y in [0, 10]` or `x, y in R+` over each identifier before the predicate.
+    # Strip any stray leading quantifier keyword (`forall x >= 0 => ...`).
+    s = re.sub(r"^(?:for\s+all|for\s+every|forall|∀)\s*", "", s, flags=re.I).strip()
+    # Unwrap outer parens around a bare var list like `(x, y) > 0` or `(x, y) in R+`.
     s = re.sub(
-        r"\b([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*(<=|>=|<|>|==|!=|≤|≥|≠|(?:in|∈)\s*(?:\[[^\]]+\]|\([^)]+\)|[A-Za-z_ℝℤℕ+]+))",
+        r"\(\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*\)(?=\s*(?:<=|>=|<|>|==|!=|≤|≥|≠|in\b|∈))",
+        r"\1",
+        s,
+    )
+    # Strip type annotations inside quantifier heads like `x: float` / `n: int`.
+    s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:int|float|real|number|str|bool)\b", r"\1", s, flags=re.I)
+    s = re.sub(r"\b(?:where|such\s+that|with)\b", " and ", s, flags=re.I)
+    # Distribute `x, y > 0`, `x, y >= z`, `x, y in [0, 10)`, or `x, y in R+` over each identifier before the predicate.
+    s = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*((?:<=|>=|<|>|==|!=|≤|≥|≠)\s*[A-Za-z0-9_.\-+%]+|(?:in|∈)\s*(?:[\[\(][^\]\)]+[\]\)]|[A-Za-z_ℝℤℕ+^0-9]+))",
         lambda m: " and ".join(
             f"{v.strip()} {m.group(2)}" for v in m.group(1).split(",") if v.strip()
         ),
@@ -1924,13 +1965,13 @@ def _preprocess_guard_text(guard_expr: str) -> str:
             out_chars.append(ch)
     cleaned = "".join(out_chars)
     cleaned = re.sub(
-        r"\b[A-Za-z_][A-Za-z0-9_]*\s+(?:in|∈)\s+(?:R|ℝ|Z|ℤ|int|float|real|number|numbers)\b",
+        r"\b[A-Za-z_][A-Za-z0-9_]*\s+(?:in|∈)\s+(?:R\^?\d*|ℝ\^?\d*|Z\^?\d*|ℤ\^?\d*|int|ints|integers?|float|floats|real|reals|number|numbers)\b",
         "True",
         cleaned,
         flags=re.I,
     )
-    cleaned = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:in|∈)\s+(?:N|ℕ|nat|natural)\b", r"\1 >= 0", cleaned, flags=re.I)
-    cleaned = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:in|∈)\s+(?:R\+|ℝ\+|positive)\b", r"\1 > 0", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:in|∈)\s+(?:N|ℕ|nat|natural|nonneg(?:ative)?|R>=0)\b", r"\1 >= 0", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:in|∈)\s+(?:R\+|ℝ\+|Z\+|ℤ\+|positive|pos)\b", r"\1 > 0", cleaned, flags=re.I)
     cleaned = re.sub(r"\bpositive\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"\1 > 0", cleaned, flags=re.I)
     cleaned = re.sub(r"\bnon[-\s]?negative\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"\1 >= 0", cleaned, flags=re.I)
     return _normalize_formal_expr(cleaned)
@@ -2026,44 +2067,334 @@ def _guards_overlap(g1: str, g2: str) -> bool:
     return True
 
 
-def _guard_holds_for_point(guard: str, env: Mapping[str, float]) -> bool:
+def _guard_holds_for_point(
+    guard: str,
+    env: Mapping[str, float],
+    raw_env: Mapping[str, Any] | None = None,
+) -> bool:
+    """Evaluate a full guard AST (numeric bounds, relational comparisons `x < y`, and literal guards)."""
+
     if not guard:
         return True
-    bounds = _extract_guard_bounds(guard)
-    if not bounds:
-        # Pure unrestrictive domain guard like `x in R` or relational guard `x < y` -> evaluate directly.
-        try:
-            g_tree = ast.parse(_preprocess_guard_text(guard), mode="eval")
-            if isinstance(g_tree.body, ast.Compare) and len(g_tree.body.ops) == 1:
-                lv = _safe_eval_numeric_ast(g_tree.body.left, env)
-                rv = _safe_eval_numeric_ast(g_tree.body.comparators[0], env)
-                op_s = _OP_MAP.get(type(g_tree.body.ops[0]))
-                if lv is not None and rv is not None and op_s:
-                    return _eval_const_cmp(op_s, lv, rv)
-        except SyntaxError:
-            pass
-        return True
-    for var, op, val in bounds:
-        if var not in env:
-            if len(env) == 1:
-                actual = next(iter(env.values()))
-            else:
+    try:
+        tree = ast.parse(_preprocess_guard_text(guard), mode="eval")
+    except SyntaxError:
+        return False
+
+    raw = raw_env or {}
+
+    def _lookup_num(node: ast.AST) -> float | None:
+        v = _safe_eval_numeric_ast(node, env)
+        if v is not None:
+            return v
+        if isinstance(node, ast.Name) and len(env) == 1 and node.id not in raw:
+            return next(iter(env.values()))
+        return None
+
+    def _eval_node(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return bool(node.value)
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                return all(_eval_node(v) for v in node.values)
+            if isinstance(node.op, ast.Or):
+                return any(_eval_node(v) for v in node.values)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            if isinstance(node.operand, ast.Name):
+                if node.operand.id in raw:
+                    return not bool(raw[node.operand.id])
                 return False
-        else:
-            actual = env[var]
-        if op == "==" and not (abs(actual - val) <= 1e-12):
-            return False
-        if op == "!=" and abs(actual - val) <= 1e-12:
-            return False
-        if op == "<" and not (actual < val):
-            return False
-        if op == "<=" and not (actual <= val):
-            return False
-        if op == ">" and not (actual > val):
-            return False
-        if op == ">=" and not (actual >= val):
-            return False
-    return True
+            return not _eval_node(node.operand)
+        if isinstance(node, ast.Name):
+            # Bare variable from a quantifier var list (`x and y > 0`) vs boolean flag in raw_env.
+            if node.id in raw:
+                return bool(raw[node.id])
+            if node.id in env:
+                return True
+            return True
+        if isinstance(node, ast.Compare):
+            left = node.left
+            for op_node, right in zip(node.ops, node.comparators):
+                op = _OP_MAP.get(type(op_node))
+                if not op:
+                    return False
+                # Literal (str/bool/None) comparison against raw_env:
+                lc, lv = _const_literal(left)
+                rc, rv = _const_literal(right)
+                if rc and not lc and (isinstance(rv, (str, bool)) or rv is None):
+                    key = _expr_key(left)
+                    if key not in raw:
+                        return False
+                    if not _eval_const_cmp(op, raw[key], rv):
+                        return False
+                    left = right
+                    continue
+                if lc and not rc and (isinstance(lv, (str, bool)) or lv is None):
+                    key = _expr_key(right)
+                    if key not in raw:
+                        return False
+                    if not _eval_const_cmp(_FLIP_OP[op], raw[key], lv):
+                        return False
+                    left = right
+                    continue
+                # Numeric / relational comparison:
+                ln = _lookup_num(left)
+                rn = _lookup_num(right)
+                if ln is None or rn is None:
+                    return False
+                if op == "==" and not (abs(ln - rn) <= 1e-12):
+                    return False
+                if op == "!=" and abs(ln - rn) <= 1e-12:
+                    return False
+                if op == "<" and not (ln < rn):
+                    return False
+                if op == "<=" and not (ln <= rn):
+                    return False
+                if op == ">" and not (ln > rn):
+                    return False
+                if op == ">=" and not (ln >= rn):
+                    return False
+                left = right
+            return True
+        return True
+
+    return _eval_node(tree.body)
+
+
+_NEGATE_OP: dict[str, str] = {
+    "==": "!=",
+    "!=": "==",
+    "<": ">=",
+    "<=": ">",
+    ">": "<=",
+    ">=": "<",
+}
+
+
+def _fourier_motzkin_unsat(
+    ineqs: Sequence[tuple[dict[str, float], float, bool, frozenset[str]]],
+    *,
+    max_ineqs: int = 400,
+) -> tuple[bool, set[str]]:
+    """Exact Fourier-Motzkin elimination over linear inequalities `sum(c_v * v) <= rhs` (or `<`).
+
+    Returns ``(True, culprit_cids)`` iff the system is mathematically unsatisfiable over the reals.
+    """
+
+    active: list[tuple[dict[str, float], float, bool, frozenset[str]]] = []
+    for coeffs, rhs, strict, cids in ineqs:
+        clean = {k: float(v) for k, v in coeffs.items() if abs(v) > 1e-12}
+        if not clean:
+            if rhs < -1e-9 or (strict and rhs <= 1e-9):
+                return True, set(cids)
+            continue
+        active.append((clean, float(rhs), bool(strict), frozenset(cids)))
+
+    while active:
+        # Collect variables and choose the one minimizing pos_count * neg_count fill-in.
+        var_pos: dict[str, int] = {}
+        var_neg: dict[str, int] = {}
+        for coeffs, _, _, _ in active:
+            for k, v in coeffs.items():
+                if v > 0:
+                    var_pos[k] = var_pos.get(k, 0) + 1
+                else:
+                    var_neg[k] = var_neg.get(k, 0) + 1
+        all_vars = sorted(set(var_pos) | set(var_neg))
+        if not all_vars:
+            return False, set()
+        elim_var = min(all_vars, key=lambda v: (var_pos.get(v, 0) * var_neg.get(v, 0), v))
+
+        pos_list: list[tuple[dict[str, float], float, bool, frozenset[str]]] = []
+        neg_list: list[tuple[dict[str, float], float, bool, frozenset[str]]] = []
+        zero_list: list[tuple[dict[str, float], float, bool, frozenset[str]]] = []
+        for row in active:
+            c = row[0].get(elim_var, 0.0)
+            if c > 1e-12:
+                pos_list.append(row)
+            elif c < -1e-12:
+                neg_list.append(row)
+            else:
+                zero_list.append(row)
+
+        if not pos_list or not neg_list:
+            active = zero_list
+            continue
+
+        # Dominance-prune by normalized coefficient vector (keep tightest rhs).
+        best: dict[tuple[tuple[tuple[str, float], ...], bool], tuple[dict[str, float], float, bool, frozenset[str]]] = {}
+        for row in zero_list:
+            key = (tuple((k, round(v, 9)) for k, v in sorted(row[0].items())), row[2])
+            prev = best.get(key)
+            if prev is None or row[1] < prev[1]:
+                best[key] = row
+
+        for p_coeffs, p_rhs, p_strict, p_cids in pos_list:
+            pv = p_coeffs[elim_var]
+            for n_coeffs, n_rhs, n_strict, n_cids in neg_list:
+                nv = -n_coeffs[elim_var]
+                new_coeffs: dict[str, float] = {}
+                for k, v in p_coeffs.items():
+                    if k != elim_var:
+                        new_coeffs[k] = new_coeffs.get(k, 0.0) + v / pv
+                for k, v in n_coeffs.items():
+                    if k != elim_var:
+                        new_coeffs[k] = new_coeffs.get(k, 0.0) + v / nv
+                clean_new = {k: v for k, v in new_coeffs.items() if abs(v) > 1e-12}
+                new_rhs = (p_rhs / pv) + (n_rhs / nv)
+                new_strict = p_strict or n_strict
+                new_cids = p_cids | n_cids
+                if not clean_new:
+                    if new_rhs < -1e-9 or (new_strict and new_rhs <= 1e-9):
+                        return True, set(new_cids)
+                    continue
+                # Scale by max abs coeff so duplicate directions merge cleanly.
+                scale = max(abs(v) for v in clean_new.values())
+                norm_c = {k: v / scale for k, v in clean_new.items()}
+                norm_r = new_rhs / scale
+                key = (tuple((k, round(v, 9)) for k, v in sorted(norm_c.items())), new_strict)
+                prev = best.get(key)
+                if prev is None or norm_r < prev[1]:
+                    best[key] = (norm_c, norm_r, new_strict, new_cids)
+                if len(best) > max_ineqs:
+                    return False, set()
+        active = list(best.values())
+
+    return False, set()
+
+
+def _extract_linear_form(
+    node: ast.AST,
+    bound_env: Mapping[str, float],
+    *,
+    output_alias_target: str | None = None,
+) -> tuple[dict[str, float], float] | None:
+    """Convert an AST expression into linear form ``(coeffs, const)`` with ``bound_env`` substituted."""
+
+    ok_c, cv = _const_literal(node)
+    if ok_c:
+        if isinstance(cv, (int, float)) and not isinstance(cv, bool):
+            return {}, float(cv)
+        return None
+    if isinstance(node, ast.Name):
+        if node.id in bound_env:
+            return {}, float(bound_env[node.id])
+        lk = "__output__" if node.id.lower() in _OUTPUT_VAR_ALIASES else node.id
+        if lk == "__output__" and output_alias_target:
+            lk = output_alias_target
+        return {lk: 1.0}, 0.0
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = node.func.id
+        if fn in {"abs", "min", "max", "round", "pow"}:
+            ev = _safe_eval_numeric_ast(node, bound_env)
+            return ({}, float(ev)) if ev is not None else None
+        # Uninterpreted SUT function call: evaluate any numeric/bound args into canonical key!
+        arg_parts: list[str] = []
+        for a in node.args:
+            ev = _safe_eval_numeric_ast(a, bound_env)
+            if ev is not None:
+                arg_parts.append(f"{ev:.6g}")
+            else:
+                arg_parts.append(_expr_key(a))
+        for kw in sorted(node.keywords, key=lambda k: k.arg or ""):
+            ev = _safe_eval_numeric_ast(kw.value, bound_env)
+            arg_parts.append(f"{kw.arg}={ev:.6g}" if ev is not None else f"{kw.arg}={_expr_key(kw.value)}")
+        return {f"{fn}({','.join(arg_parts)})": 1.0}, 0.0
+    if isinstance(node, (ast.Subscript, ast.Attribute)):
+        return {_expr_key(node): 1.0}, 0.0
+    if isinstance(node, ast.IfExp):
+        branch = node.body if _guard_holds_for_point(ast.unparse(node.test), bound_env) else node.orelse
+        return _extract_linear_form(branch, bound_env, output_alias_target=output_alias_target)
+    if isinstance(node, ast.UnaryOp):
+        inner = _extract_linear_form(node.operand, bound_env, output_alias_target=output_alias_target)
+        if inner is None:
+            return None
+        if isinstance(node.op, ast.UAdd):
+            return inner
+        if isinstance(node.op, ast.USub):
+            return {k: -v for k, v in inner[0].items()}, -inner[1]
+        return None
+    if isinstance(node, ast.BinOp):
+        lf = _extract_linear_form(node.left, bound_env, output_alias_target=output_alias_target)
+        rf = _extract_linear_form(node.right, bound_env, output_alias_target=output_alias_target)
+        if lf is None or rf is None:
+            return None
+        lc, lk = lf
+        rc, rk = rf
+        if isinstance(node.op, ast.Add):
+            out = dict(lc)
+            for k, v in rc.items():
+                out[k] = out.get(k, 0.0) + v
+            return {k: v for k, v in out.items() if abs(v) > 1e-12}, lk + rk
+        if isinstance(node.op, ast.Sub):
+            out = dict(lc)
+            for k, v in rc.items():
+                out[k] = out.get(k, 0.0) - v
+            return {k: v for k, v in out.items() if abs(v) > 1e-12}, lk - rk
+        if isinstance(node.op, ast.Mult):
+            if not lc:
+                return ({k: v * lk for k, v in rc.items() if abs(v * lk) > 1e-12}, lk * rk)
+            if not rc:
+                return ({k: v * rk for k, v in lc.items() if abs(v * rk) > 1e-12}, lk * rk)
+            return None
+        if isinstance(node.op, ast.Div):
+            if not rc and abs(rk) > 1e-12:
+                return ({k: v / rk for k, v in lc.items() if abs(v / rk) > 1e-12}, lk / rk)
+            return None
+        if isinstance(node.op, ast.FloorDiv) and not lc and not rc and abs(rk) > 1e-12:
+            return {}, float(lk // rk)
+        if isinstance(node.op, ast.Pow) and not lc and not rc and abs(rk) <= 6:
+            return {}, float(lk ** rk)
+    return None
+
+
+def _linear_ineqs_from_cmp(
+    lhs_ast: ast.AST,
+    op: str,
+    rhs_ast: ast.AST,
+    cid: str,
+    bound_env: Mapping[str, float],
+    *,
+    output_alias_target: str | None = None,
+) -> list[tuple[dict[str, float], float, bool, frozenset[str]]]:
+    """Convert `lhs <op> rhs` into 1 (or 2 for `==`) Fourier-Motzkin linear inequalities."""
+
+    if op not in {"<=", "<", ">=", ">", "=="}:
+        return []
+    lf = _extract_linear_form(lhs_ast, bound_env, output_alias_target=output_alias_target)
+    rf = _extract_linear_form(rhs_ast, bound_env, output_alias_target=output_alias_target)
+    if lf is None or rf is None:
+        return []
+    # Canonicalize max_<stem> <= / min_<stem> >= on single-var bounds.
+    lc, lk = lf
+    rc, rk = rf
+    if len(lc) == 1 and not rc:
+        only_k, only_v = next(iter(lc.items()))
+        if abs(only_v - 1.0) <= 1e-12:
+            canon_k = _canonical_bound_key(only_k, op)
+            if canon_k != only_k:
+                lc = {canon_k: 1.0}
+    # diff = lhs - rhs = sum(d_v * v) + d_const
+    diff: dict[str, float] = dict(lc)
+    for k, v in rc.items():
+        diff[k] = diff.get(k, 0.0) - v
+    diff = {k: v for k, v in diff.items() if abs(v) > 1e-12}
+    d_const = lk - rk
+    cset = frozenset({cid})
+    if op == "<=":
+        return [(diff, -d_const, False, cset)]
+    if op == "<":
+        return [(diff, -d_const, True, cset)]
+    if op == ">=":
+        return [({k: -v for k, v in diff.items()}, d_const, False, cset)]
+    if op == ">":
+        return [({k: -v for k, v in diff.items()}, d_const, True, cset)]
+    if op == "==":
+        return [
+            (diff, -d_const, False, cset),
+            ({k: -v for k, v in diff.items()}, d_const, False, cset),
+        ]
+    return []
 
 
 def _eval_const_cmp(op: str, lv: Any, rv: Any) -> bool:
@@ -2132,13 +2463,54 @@ def _check_formal_constraints(
     allowed_sets: dict[str, list[tuple[frozenset[Any], str, str]]] = {}  # lhs -> [(set, cid, guard)]
     type_claims: dict[str, list[tuple[str, str, str]]] = {}  # expr -> [(type_name, cid, guard)]
     expr_bounds_ast: list[tuple[ast.AST, str, float, str, str]] = []  # (lhs_ast, op, val, cid, guard)
+    raw_cmps: list[tuple[ast.AST, str, ast.AST, str, str, bool, tuple[str, ...]]] = []  # (lhs, op, rhs, cid, guard, is_universal, q_vars)
     path_pred_pos: dict[str, list[str]] = {}
     path_pred_neg: dict[str, list[str]] = {}
 
-    def _collect_clauses(node: ast.AST, cid: str, guard: str, is_universal: bool = False) -> None:
+    def _collect_clauses(
+        node: ast.AST,
+        cid: str,
+        guard: str,
+        is_universal: bool = False,
+        q_vars: tuple[str, ...] = (),
+    ) -> None:
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
             for val in node.values:
-                _collect_clauses(val, cid, guard, is_universal)
+                _collect_clauses(val, cid, guard, is_universal, q_vars)
+            return
+        if isinstance(node, ast.Tuple) and node.elts:
+            # Distinguish leading domain guards (`forall x > 0, y > 0, f(x, y) >= x + y`)
+            # from comma-separated body conjuncts (`forall x >= 0: f(x) >= x, f(x) <= 100`).
+            def _has_target_expr(n: ast.AST) -> bool:
+                return any(_is_target_lhs(sub) for sub in ast.walk(n))
+
+            extra_guards: list[str] = []
+            body_elts: list[ast.AST] = []
+            for idx_e, elt in enumerate(node.elts):
+                if not body_elts and idx_e < len(node.elts) - 1 and not _has_target_expr(elt):
+                    extra_guards.append(ast.unparse(elt))
+                else:
+                    body_elts.append(elt)
+            merged_g = " and ".join(([guard] if guard else []) + extra_guards)
+            for b_elt in body_elts:
+                _collect_clauses(b_elt, cid, merged_g, is_universal, q_vars)
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            inner = node.operand
+            if isinstance(inner, ast.Compare) and len(inner.ops) == 1:
+                op_orig = _OP_MAP.get(type(inner.ops[0]))
+                if op_orig and op_orig in _NEGATE_OP:
+                    neg_op_cls = {
+                        "==": ast.Eq, "!=": ast.NotEq, "<": ast.Lt, "<=": ast.LtE, ">": ast.Gt, ">=": ast.GtE
+                    }[_NEGATE_OP[op_orig]]
+                    neg_cmp = ast.Compare(left=inner.left, ops=[neg_op_cls()], comparators=inner.comparators)
+                    _collect_clauses(neg_cmp, cid, guard, is_universal, q_vars)
+                    return
+            if isinstance(inner, ast.BoolOp) and isinstance(inner.op, ast.Or):
+                for sub_v in inner.values:
+                    _collect_clauses(ast.UnaryOp(op=ast.Not(), operand=sub_v), cid, guard, is_universal, q_vars)
+                return
+            lit_eqs.setdefault(_expr_key(inner), []).append((False, cid, guard))
             return
         if isinstance(node, ast.Constant) and node.value is False:
             conflict_ids.add(cid)
@@ -2189,6 +2561,7 @@ def _check_formal_constraints(
                     right_e = right
 
                 lk = _expr_key(left_e)
+                raw_cmps.append((left_e, op_e, right_e, cid, guard, is_universal, q_vars))
                 if r_is_c_e:
                     if isinstance(r_val_e, (int, float)) and not isinstance(r_val_e, bool):
                         fv = float(r_val_e)
@@ -2275,15 +2648,20 @@ def _check_formal_constraints(
                                 mono_fn_dirs.setdefault(left_e.func.id, []).append(("dec", cid))
                 left = right
             return
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            lit_eqs.setdefault(_expr_key(node.operand), []).append((False, cid, guard))
-            return
         if isinstance(node, ast.Name):
             lit_eqs.setdefault(node.id, []).append((True, cid, guard))
 
+    def _extract_qvars_from_head(q_head: str) -> tuple[str, ...]:
+        cleaned = re.sub(r"\b(?:where|such\s+that|with|in|and|or|not|positive|non[-\s]?negative|int|float|real|reals|integers?|natural|nat|R|Z|N)\b", " ", q_head, flags=re.I)
+        found: list[str] = []
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cleaned):
+            if tok not in {"True", "False", "None", "inf", "infinity"} and tok not in found:
+                found.append(tok)
+        return tuple(found)
+
     def _ingest_expr_text(raw_fc: str, cid: str) -> None:
         for segment in re.split(r"[;\n]+", raw_fc):
-            seg = segment.strip().strip("`")
+            seg = re.sub(r"(?<!\d)\.$", "", segment.strip().strip("`")).strip()
             if not seg:
                 continue
             # Functional path edit predicates (`must_modify(src/a.py)` vs `must_not_modify(src/a.py)`).
@@ -2297,26 +2675,61 @@ def _check_formal_constraints(
                 continue
             guard = ""
             is_universal = False
-            # Extract quantifier domain guard (`forall x, y > 0: ...` FIRST by colon, else comma).
-            q_match = re.match(r"^(?:for\s+all|for\s+every|forall|∀)\s+([^:]+):\s*(.+)$", seg, flags=re.I)
+            q_vars: tuple[str, ...] = ()
+            # Support trailing quantifier (`f(x) >= x for all x >= 0` / `f(x) <= 100 where x >= 0`).
+            m_trail = re.match(r"^(.+?)\s+(?:for\s+all|for\s+every|forall|∀|where)\s+(.+)$", seg, flags=re.I)
+            if m_trail and not re.match(r"^(?:for\s+all|for\s+every|forall|∀)\b", seg, flags=re.I):
+                body_part = m_trail.group(1).strip().rstrip(",(")
+                q_tail = m_trail.group(2).strip().rstrip(").")
+                is_universal = True
+                q_vars = _extract_qvars_from_head(q_tail)
+                if any(
+                    tok in q_tail.lower()
+                    for tok in ("<", ">", "=", "≤", "≥", "!=", " in ", "∈", "positive", "non-negative", "nonnegative")
+                ):
+                    guard = q_tail
+                seg = body_part
+            # Support `if <cond> then <body>` / `when <cond>: <body>`
+            m_ifthen = re.match(r"^(?:if|when)\s+(.+?)\s+(?:then|:)\s+(.+)$", seg, flags=re.I)
+            if m_ifthen:
+                is_universal = True
+                prem_it = m_ifthen.group(1).strip()
+                guard = f"{guard} and {prem_it}" if guard else prem_it
+                seg = m_ifthen.group(2).strip()
+            # Extract leading quantifier domain guard (`∀x >= 0: ...`, `forall x, y > 0: ...`, `forall x >= 0 => ...`, `forall x >= 0 | ...`, `forall x. ...`, `forall x > 0, ...`).
+            q_match = re.match(r"^(?:(?:for\s+all|for\s+every|forall)\s+|∀\s*)([^:|]+)[:|]\s*(.+)$", seg, flags=re.I)
             if not q_match:
-                q_match = re.match(r"^(?:for\s+all|for\s+every|forall|∀)\s+([^,]+),\s*(.+)$", seg, flags=re.I)
+                q_match = re.match(r"^(?:(?:for\s+all|for\s+every|forall)\s+|∀\s*)([^.=>→\-]+)\.\s+(.+)$", seg, flags=re.I)
+            if not q_match and any(a in seg for a in ("=>", "→", "->")):
+                q_match = re.match(r"^(?:(?:for\s+all|for\s+every|forall)\s+|∀\s*)(.+?)\s*(?:=>|→|->)\s*(.+)$", seg, flags=re.I)
+                if q_match:
+                    is_universal = True
+                    q_head = q_match.group(1).strip()
+                    q_vars = q_vars or _extract_qvars_from_head(q_head)
+                    guard = f"{guard} and {q_head}" if guard else q_head
+                    seg = q_match.group(2).strip()
+                    q_match = None
+            if not q_match:
+                q_match = re.match(r"^(?:(?:for\s+all|for\s+every|forall)\s+|∀\s*)([^,]+),\s*(.+)$", seg, flags=re.I)
             if q_match:
                 is_universal = True
                 q_head = q_match.group(1).strip()
+                q_vars = q_vars or _extract_qvars_from_head(q_head)
                 seg = q_match.group(2).strip()
                 if any(
                     tok in q_head.lower()
                     for tok in ("<", ">", "=", "≤", "≥", "!=", " in ", "∈", "positive", "non-negative", "nonnegative", "where", "such that")
                 ):
-                    guard = q_head
+                    guard = f"{guard} and {q_head}" if guard else q_head
             # Extract implication premise guard (`x >= 100 => discount == 0.1` or `IMPLIES`)
             seg = re.sub(r"\bIMPLIES\b", "=>", seg)
             for arrow in ("=>", "→", "->"):
                 if arrow in seg:
                     is_universal = True
                     prem, cons = seg.split(arrow, 1)
-                    guard = f"{guard} and {prem.strip()}" if guard else prem.strip()
+                    prem_clean = re.sub(r"^(?:(?:for\s+all|for\s+every|forall)\s+|∀\s*)", "", prem.strip(), flags=re.I).strip()
+                    guard = f"{guard} and {prem_clean}" if guard else prem_clean
+                    q_vars = q_vars or _extract_qvars_from_head(prem_clean)
                     seg = cons.strip()
                     break
             norm = _normalize_formal_expr(seg)
@@ -2331,7 +2744,7 @@ def _check_formal_constraints(
                     except SyntaxError:
                         tree = None
             if tree is not None:
-                _collect_clauses(tree.body, cid, guard, is_universal)
+                _collect_clauses(tree.body, cid, guard, is_universal, q_vars)
 
     inline_eq_re = re.compile(
         r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*(?:\([^()]{1,40}\))?)\s*(==|!=|<=|>=|<|>)\s*(-?\d+(?:\.\d+)?(?:ms|s|mb|kb|%)?|True|False|None|['\"][^'\"]+['\"])",
@@ -2709,7 +3122,7 @@ def _check_formal_constraints(
                 eval_env = dict(sm_env)
                 for idx_v, v in enumerate(sm_env.values()):
                     eval_env.setdefault(f"__arg{idx_v}__", v)
-                if g_s and not _guard_holds_for_point(g_s, eval_env):
+                if g_s and not _guard_holds_for_point(g_s, eval_env, sm_in):
                     continue
                 rhs_val = _safe_eval_numeric_ast(rhs_s, eval_env)
                 if rhs_val is not None and _bounds_conflict(op_s, rhs_val, "==", float(exp)):
@@ -2719,7 +3132,179 @@ def _check_formal_constraints(
                         f"symbolic formula {cid_s} ({norm_lk} {op_s} {rhs_val}) contradicts smoke_example {sm_id} (expect={exp})"
                     )
 
-    # Check 4c: Monotonicity contradictions (strictly increasing vs strictly decreasing on same function).
+    # Check 4b-FM: Exact Fourier-Motzkin linear inequality UNSAT solver over:
+    # (1) the unguarded static linear numeric system (multi-var chains/sums/differences), AND
+    # (2) quantified symbolic linear systems instantiated at witness points in the shared domain
+    #     (handling multi-function coupled constraints like `discount(x) >= 0.2*x`,
+    #      `final(x) == x - discount(x)`, `final(x) >= 0.9*x`, uninterpreted base calls,
+    #      and shifted recurrences like `f(x+1) >= f(x)+1` vs `f(x) <= 5`!).
+    if raw_cmps:
+        # (1) Unguarded static linear system (all unguarded non-quantified numeric constraints).
+        static_fm: list[tuple[dict[str, float], float, bool, frozenset[str]]] = []
+        for lhs_a, op_a, rhs_a, cid_a, g_a, u_a, _qv_a in raw_cmps:
+            if not g_a and not u_a:
+                static_fm.extend(_linear_ineqs_from_cmp(lhs_a, op_a, rhs_a, cid_a, {}))
+        if len(static_fm) >= 2:
+            fm_unsat, fm_cids = _fourier_motzkin_unsat(static_fm)
+            if fm_unsat:
+                conflict_ids.update(fm_cids)
+                reasons.append(f"linear numeric inequality system UNSAT across {sorted(fm_cids)}")
+
+        # (2) Quantified symbolic linear system instantiated at witness points.
+        # Identify all quantified clauses & infer sole output function alias if unambiguous.
+        fn_call_names: set[str] = set()
+        all_q_vars: list[str] = []
+        has_multi_var_clause = False
+        all_guards_for_grid: list[str] = []
+        literal_branches: list[dict[str, Any]] = [{}]
+        seen_lit_sigs: set[tuple[tuple[str, Any], ...]] = {()}
+        for lhs_a, op_a, rhs_a, cid_a, g_a, u_a, qv_a in raw_cmps:
+            for sub in ast.walk(lhs_a):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id not in _safe_math_fns:
+                    fn_call_names.add(sub.func.id)
+            for sub in ast.walk(rhs_a):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id not in _safe_math_fns:
+                    fn_call_names.add(sub.func.id)
+            if g_a:
+                all_guards_for_grid.append(g_a)
+                lits = _extract_guard_literals(g_a)
+                eq_map = {k: v for k, lop, v in lits if lop == "=="}
+                if eq_map:
+                    sig = tuple(sorted(eq_map.items()))
+                    if sig not in seen_lit_sigs:
+                        seen_lit_sigs.add(sig)
+                        literal_branches.append(eq_map)
+            is_fn_var_call = (
+                isinstance(lhs_a, ast.Call)
+                and isinstance(lhs_a.func, ast.Name)
+                and bool(lhs_a.args)
+                and all(isinstance(a, ast.Name) for a in lhs_a.args)
+            )
+            if u_a or g_a or is_fn_var_call:
+                clause_qvars: list[str] = []
+                for qv in qv_a:
+                    if qv not in clause_qvars:
+                        clause_qvars.append(qv)
+                    if qv not in all_q_vars:
+                        all_q_vars.append(qv)
+                for var_g, _, _ in _extract_guard_bounds(g_a):
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", var_g):
+                        if var_g not in clause_qvars:
+                            clause_qvars.append(var_g)
+                        if var_g not in all_q_vars:
+                            all_q_vars.append(var_g)
+                if isinstance(lhs_a, ast.Call) and isinstance(lhs_a.func, ast.Name):
+                    for a in lhs_a.args:
+                        if isinstance(a, ast.Name):
+                            if a.id not in clause_qvars:
+                                clause_qvars.append(a.id)
+                            if a.id not in all_q_vars:
+                                all_q_vars.append(a.id)
+                if len(clause_qvars) >= 2:
+                    has_multi_var_clause = True
+
+        if all_q_vars and (len(all_q_vars) <= 6 or not has_multi_var_clause):
+            extra_scalars: list[float] = [
+                -1e5, -1000.0, -100.0, -10.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0, 100.0, 1000.0, 1e5,
+            ]
+            grid_bvals: list[float] = []
+            for gg in all_guards_for_grid:
+                for _, _, bv in _extract_guard_bounds(gg):
+                    grid_bvals.append(bv)
+                    for d in (-1.0, -0.1, -0.01, 0.0, 0.01, 0.1, 1.0):
+                        extra_scalars.append(bv + d)
+            if len(grid_bvals) >= 2:
+                sb_g = sorted(set(grid_bvals))
+                for k_i in range(len(sb_g) - 1):
+                    extra_scalars.append((sb_g[k_i] + sb_g[k_i + 1]) / 2.0)
+            for fn_pts in point_fn_eqs.values():
+                for _, aenv, _ in fn_pts:
+                    extra_scalars.extend(aenv.values())
+            for sm in smoke_examples:
+                if isinstance(sm.get("input"), Mapping):
+                    for sv in sm["input"].values():
+                        if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                            extra_scalars.append(float(sv))
+            uniq_sc = sorted(set(extra_scalars))
+            fm_envs: list[dict[str, float]] = []
+            if len(all_q_vars) == 1:
+                v0 = all_q_vars[0]
+                fm_envs = [{v0: s} for s in uniq_sc]
+            elif len(all_q_vars) == 2 and has_multi_var_clause:
+                v0, v1 = all_q_vars
+                fm_envs = [{v0: s, v1: s} for s in uniq_sc]
+                small_p = [-10.0, 0.0, 0.5, 1.0, 5.0, 50.0, 1000.0]
+                for a in small_p:
+                    for b in small_p:
+                        if a != b:
+                            fm_envs.append({v0: a, v1: b})
+            else:
+                fm_envs = [{v: s for v in all_q_vars} for s in uniq_sc]
+
+            sole_fn_name = next(iter(fn_call_names)) if len(fn_call_names) == 1 else None
+            found_fm_quant = False
+            for lit_env in literal_branches:
+                if found_fm_quant:
+                    break
+                for w_env in fm_envs:
+                    q_ineqs: list[tuple[dict[str, float], float, bool, frozenset[str]]] = []
+                    out_alias = (
+                        f"{sole_fn_name}({','.join(f'{w_env[v]:.6g}' for v in all_q_vars)})"
+                        if sole_fn_name and len(all_q_vars) == 1
+                        else None
+                    )
+                    for lhs_a, op_a, rhs_a, cid_a, g_a, u_a, qv_a in raw_cmps:
+                        if g_a and not _guard_holds_for_point(g_a, w_env, lit_env):
+                            continue
+                        # Map clause's own dummy var(s) onto w_env if it used a different dummy name for 1-var calls.
+                        local_env = dict(w_env)
+                        if len(all_q_vars) == 1 and qv_a and len(qv_a) == 1 and qv_a[0] not in local_env:
+                            local_env[qv_a[0]] = w_env[all_q_vars[0]]
+                        q_ineqs.extend(
+                            _linear_ineqs_from_cmp(
+                                lhs_a, op_a, rhs_a, cid_a, local_env, output_alias_target=out_alias
+                            )
+                        )
+                    # Include locked-test concrete points at this witness point if any!
+                    for fn_lt, val_lt, env_lt, cid_lt in locked_test_points:
+                        if env_lt:
+                            args_s = ",".join(f"{v:.6g}" for _, v in sorted(env_lt.items()))
+                            q_ineqs.append(({f"{fn_lt}({args_s})": 1.0}, val_lt, False, frozenset({cid_lt})))
+                            q_ineqs.append(({f"{fn_lt}({args_s})": -1.0}, -val_lt, False, frozenset({cid_lt})))
+                    if len(q_ineqs) >= 2:
+                        u_hit, u_cids = _fourier_motzkin_unsat(q_ineqs)
+                        if u_hit:
+                            conflict_ids.update(u_cids)
+                            reasons.append(
+                                f"quantified linear symbolic system UNSAT at witness {w_env}: {sorted(u_cids)}"
+                            )
+                            found_fm_quant = True
+                            break
+
+            # Bounded step-unrolling for shifted recurrences like `f(x + 1) >= f(x) + 1` vs `f(x) <= 10`!
+            if not found_fm_quant and len(all_q_vars) == 1:
+                has_shifted_call = any(
+                    isinstance(sub, ast.Call)
+                    and any(isinstance(a, ast.BinOp) for a in sub.args)
+                    for lhs_a, _, rhs_a, _, _, _, _ in raw_cmps
+                    for sub in list(ast.walk(lhs_a)) + list(ast.walk(rhs_a))
+                )
+                if has_shifted_call:
+                    v0 = all_q_vars[0]
+                    unrolled: list[tuple[dict[str, float], float, bool, frozenset[str]]] = []
+                    for step_val in range(0, 15):
+                        s_env = {v0: float(step_val)}
+                        for lhs_a, op_a, rhs_a, cid_a, g_a, u_a, _qv_a in raw_cmps:
+                            if g_a and not _guard_holds_for_point(g_a, s_env, {}):
+                                continue
+                            unrolled.extend(_linear_ineqs_from_cmp(lhs_a, op_a, rhs_a, cid_a, s_env))
+                    if len(unrolled) >= 2:
+                        u_hit, u_cids = _fourier_motzkin_unsat(unrolled)
+                        if u_hit:
+                            conflict_ids.update(u_cids)
+                            reasons.append(f"quantified recurrence UNSAT across {sorted(u_cids)}")
+
+    # Check 4c: Monotonicity contradictions (strictly inc vs dec, constant fn, or concrete/smoke point clash).
     for fn_name, dirs in sorted(mono_fn_dirs.items()):
         inc_ids = [c for d, c in dirs if d == "inc"]
         dec_ids = [c for d, c in dirs if d == "dec"]
@@ -2727,6 +3312,31 @@ def _check_formal_constraints(
             conflict_ids.update(inc_ids)
             conflict_ids.update(dec_ids)
             reasons.append(f"contradictory monotonicity on {fn_name}: {inc_ids} vs {dec_ids}")
+        # Strictly monotonic function cannot be constant `f(x) == c` everywhere.
+        for op_u, _val_u, cid_u, guard_u in universal_fn_bounds.get(fn_name, []):
+            if op_u == "==" and not guard_u:
+                conflict_ids.add(cid_u)
+                conflict_ids.update(c for _, c in dirs)
+                reasons.append(f"strictly monotonic {fn_name} contradicts constant equality {cid_u}")
+        # Check pairs of concrete 1-arg points against monotonicity direction.
+        pts_1d: list[tuple[float, float, str]] = []
+        for pt_v, arg_env, cid_p in point_fn_eqs.get(fn_name, []):
+            if len(arg_env) == 1:
+                pts_1d.append((next(iter(arg_env.values())), pt_v, cid_p))
+        for i in range(len(pts_1d)):
+            x1, y1, c1 = pts_1d[i]
+            for j in range(i + 1, len(pts_1d)):
+                x2, y2, c2 = pts_1d[j]
+                if abs(x1 - x2) <= 1e-12:
+                    continue
+                if x1 > x2:
+                    x1, y1, c1, x2, y2, c2 = x2, y2, c2, x1, y1, c1
+                if inc_ids and not (y1 < y2):
+                    conflict_ids.update(inc_ids + [c1, c2])
+                    reasons.append(f"strictly increasing {fn_name} contradicts points {c1} and {c2}")
+                if dec_ids and not (y1 > y2):
+                    conflict_ids.update(dec_ids + [c1, c2])
+                    reasons.append(f"strictly decreasing {fn_name} contradicts points {c1} and {c2}")
 
     # Check 4d: Path predicate contradictions (`must_modify(p)` vs `must_not_modify(p)`).
     for p, pos_cids in sorted(path_pred_pos.items()):
@@ -2762,7 +3372,7 @@ def _check_formal_constraints(
                         if isinstance(v, (int, float)) and not isinstance(v, bool):
                             sm_env[str(k)] = float(v)
                 if isinstance(exp, (int, float)) and not isinstance(exp, bool):
-                    if _guard_holds_for_point(guard_u, sm_env) and _bounds_conflict(op_u, val_u, "==", float(exp)):
+                    if _guard_holds_for_point(guard_u, sm_env, sm_in if isinstance(sm_in, Mapping) else None) and _bounds_conflict(op_u, val_u, "==", float(exp)):
                         sm_id = str(sm.get("ac_id") or "smoke_example")
                         conflict_ids.update((cid_u, sm_id))
                         reasons.append(
@@ -2780,7 +3390,7 @@ def _check_formal_constraints(
                     for k, v in sm_in.items():
                         if isinstance(v, (int, float)) and not isinstance(v, bool):
                             sm_env[str(k)] = float(v)
-                if not _guard_holds_for_point(guard_u, sm_env):
+                if not _guard_holds_for_point(guard_u, sm_env, sm_in if isinstance(sm_in, Mapping) else None):
                     continue
                 target_val: float | None = None
                 if (lk == "__output__" or lk.lower() in _OUTPUT_VAR_ALIASES) and isinstance(exp, (int, float)) and not isinstance(exp, bool):
@@ -2908,9 +3518,31 @@ def assess_task_feasibility(
             if len(toks) >= 2:
                 pos_clauses.append((rec["id"], toks))
 
+    _QUALIFIER_PAIRS: tuple[frozenset[str], ...] = (
+        frozenset({"positive", "negative", "nonnegative", "nonpositive", "zero", "nonzero"}),
+        frozenset({"valid", "invalid", "malformed", "wellformed", "corrupt", "clean"}),
+        frozenset({"empty", "nonempty", "null", "nonnull", "missing", "present"}),
+        frozenset({"vip", "standard", "basic", "premium", "free", "paid", "admin", "guest", "member"}),
+        frozenset({"authenticated", "unauthenticated", "authorized", "unauthorized", "signed", "unsigned", "verified", "unverified"}),
+        frozenset({"active", "inactive", "enabled", "disabled", "open", "closed", "locked", "unlocked"}),
+        frozenset({"even", "odd", "small", "large", "high", "low", "min", "max", "lower", "upper"}),
+        frozenset({"existing", "new", "old", "current", "legacy", "future"}),
+        frozenset({"public", "private", "internal", "external", "local", "remote"}),
+    )
+
+    def _has_contrasting_qualifiers(toks_a: set[str], toks_b: set[str]) -> bool:
+        only_a = toks_a - toks_b
+        only_b = toks_b - toks_a
+        if not only_a or not only_b:
+            return False
+        for grp in _QUALIFIER_PAIRS:
+            if (only_a & grp) and (only_b & grp):
+                return True
+        return False
+
     for pid, ptoks in pos_clauses:
         for nid, ntoks in neg_clauses:
-            if pid == nid:
+            if pid == nid or _has_contrasting_qualifiers(ptoks, ntoks):
                 continue
             overlap = ptoks & ntoks
             if len(overlap) >= 2 and (len(overlap) / min(len(ptoks), len(ntoks))) >= 0.6:
@@ -2942,7 +3574,7 @@ def assess_task_feasibility(
                 deny_clauses.append((rec["id"], toks))
     for aid, atoks in allow_clauses:
         for did, dtoks in deny_clauses:
-            if aid == did:
+            if aid == did or _has_contrasting_qualifiers(atoks, dtoks):
                 continue
             ov = atoks & dtoks
             if len(ov) >= 2 and (len(ov) / min(len(atoks), len(dtoks))) >= 0.65:
@@ -3008,14 +3640,17 @@ def assess_task_feasibility(
 
     # 6. Locked paths vs required edit targets (including base_sha oracle.config.yaml).
     import pathspec as _pathspec
-    from .constants import FRAMEWORK_MANDATORY_LOCKED_PATHS
+    from .constants import BOOTSTRAP_UNLOCKABLE_PATTERNS, FRAMEWORK_MANDATORY_LOCKED_PATHS
     from .yaml_io import StrictLoadError, load_yaml_text
 
+    is_bootstrap_change = str(contract.get("change_type") or "") == "bootstrap"
+    bootstrap_spec = _pathspec.PathSpec.from_lines("gitwildmatch", list(BOOTSTRAP_UNLOCKABLE_PATTERNS))
+    mandatory_spec = _pathspec.PathSpec.from_lines("gitwildmatch", list(FRAMEWORK_MANDATORY_LOCKED_PATHS))
     locked_patterns: list[str] = list(FRAMEWORK_MANDATORY_LOCKED_PATHS)
     for lk in ("locked_paths", "read_only_paths", "immutable_paths", "forbidden_paths"):
         raw_lk = contract.get(lk)
         if isinstance(raw_lk, list):
-            locked_patterns.extend(str(p) for p in raw_lk if p)
+            locked_patterns.extend(str(p).lstrip("./") for p in raw_lk if p)
 
     repo_files: set[str] = set()
     if repo_dir is not None and base_sha:
@@ -3028,15 +3663,15 @@ def assess_task_feasibility(
                 if isinstance(cfg, Mapping):
                     top_locked = cfg.get("locked_paths") or []
                     if isinstance(top_locked, list):
-                        locked_patterns.extend(str(p) for p in top_locked if p)
+                        locked_patterns.extend(str(p).lstrip("./") for p in top_locked if p)
                     if isinstance(cfg.get("security"), Mapping):
                         sec_locked = cfg["security"].get("locked_paths") or []
                         if isinstance(sec_locked, list):
-                            locked_patterns.extend(str(p) for p in sec_locked if p)
+                            locked_patterns.extend(str(p).lstrip("./") for p in sec_locked if p)
             except StrictLoadError:
                 pass
 
-    unlocked_patterns = [str(p) for p in (contract.get("allowed_unlocked_paths") or []) if p]
+    unlocked_patterns = [str(p).lstrip("./") for p in (contract.get("allowed_unlocked_paths") or []) if p]
     has_owner_waiver = bool(str(contract.get("owner_waiver_signature") or "").strip())
     locked_spec = _pathspec.PathSpec.from_lines("gitwildmatch", locked_patterns)
     unlocked_spec = _pathspec.PathSpec.from_lines("gitwildmatch", unlocked_patterns) if unlocked_patterns else None
@@ -3044,8 +3679,13 @@ def assess_task_feasibility(
     def _is_locked_without_waiver(p: str) -> bool:
         if not locked_spec.match_file(p):
             return False
-        if unlocked_spec and unlocked_spec.match_file(p) and has_owner_waiver:
+        if is_bootstrap_change and bootstrap_spec.match_file(p):
             return False
+        if has_owner_waiver:
+            if unlocked_spec is not None and unlocked_spec.match_file(p):
+                return False
+            if unlocked_spec is None and not mandatory_spec.match_file(p):
+                return False
         return True
 
     # If contract requests unlocking a locked path without owner_waiver_signature -> conflict!
@@ -3073,6 +3713,16 @@ def assess_task_feasibility(
         re.I,
     )
     generic_path_re = re.compile(r"[`'\"]?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,7})[`'\"]?")
+    default_is_change = str(contract.get("change_type") or "feature") not in {"docs_only", "refactor"}
+
+    def _is_change_record(rec: Mapping[str, Any]) -> bool:
+        ak = str(rec["raw"].get("ac_kind") or "").lower()
+        if ak == "change":
+            return True
+        if ak == "preserve":
+            return False
+        return default_is_change and not str(rec["id"]).startswith("INTERFACE")
+
     for rec in records:
         raw = rec["raw"]
         for pk in ("target_file", "file", "path"):
@@ -3086,17 +3736,44 @@ def assess_task_feasibility(
             cand_p = m.group(1).lstrip("./")
             if cand_p in repo_files or locked_spec.match_file(cand_p) or "/" in cand_p:
                 required_edit_targets.append((rec["id"], cand_p))
-        if str(raw.get("ac_kind") or "") == "change" or rec["id"].startswith("INTERFACE"):
+        # Also catch extensionless locked files (Dockerfile, Containerfile) or locked directory prefixes (`src/core/`) with edit verbs!
+        edit_dir_or_special_re = re.compile(
+            r"\b(?:modify|edit|update|patch|change|rewrite|alter|refactor|add|implement|fix|write|extend|replace|remove)\b[^\n]{0,50}?"
+            r"[`'\"]?(Dockerfile(?:\.[A-Za-z0-9_-]+)?|Containerfile(?:\.[A-Za-z0-9_-]+)?|\.github/[A-Za-z0-9_./-]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+/(?![A-Za-z0-9_.-]))[`'\"]?",
+            re.I,
+        )
+        for m in edit_dir_or_special_re.finditer(rec["text"]):
+            prefix_slice = rec["text"][max(0, m.start() - 25) : m.start()].lower()
+            if re.search(r"\b(?:not|never|forbid|prohibit|cannot|don't|do\s+not)\b", prefix_slice):
+                continue
+            cand_d = m.group(1).lstrip("./")
+            if cand_d.endswith("/"):
+                matched_in_dir = [rf for rf in repo_files if rf.startswith(cand_d)]
+                if matched_in_dir:
+                    if all(_is_locked_without_waiver(rf) for rf in matched_in_dir):
+                        required_edit_targets.append((rec["id"], matched_in_dir[0]))
+                elif _is_locked_without_waiver(cand_d + "placeholder.py"):
+                    required_edit_targets.append((rec["id"], cand_d + "placeholder.py"))
+            elif cand_d in repo_files or locked_spec.match_file(cand_d):
+                required_edit_targets.append((rec["id"], cand_d))
+        if _is_change_record(rec) or rec["id"].startswith("INTERFACE"):
             for m in generic_path_re.finditer(rec["text"]):
                 prefix_slice = rec["text"][max(0, m.start() - 35) : m.start()].lower()
+                suffix_slice = rec["text"][m.end() : m.end() + 40].lower()
                 if re.search(r"\b(?:not|never|forbid|prohibit|cannot|don't|do\s+not|keep|preserve)\b", prefix_slice):
                     continue
+                if re.search(r"\b(?:is\s+locked|locked|read[-\s]?only|immutable|untouched|unchanged|must\s+pass|must\s+remain)\b", suffix_slice):
+                    continue
                 cand_p = m.group(1).lstrip("./")
+                # Never treat test files referenced neutrally in interface_notes as edit targets!
+                is_test_ref = cand_p.startswith("tests/") or pathlib.Path(cand_p).name.startswith("test_") or pathlib.Path(cand_p).name.endswith("_test.py")
+                if rec["id"].startswith("INTERFACE") and is_test_ref:
+                    continue
                 if cand_p in repo_files or locked_spec.match_file(cand_p):
                     required_edit_targets.append((rec["id"], cand_p))
 
     # Resolve module, bare filename, symbol, and smoke_example parameter names to repo@base_sha files.
-    change_ac_records = [r for r in records if str(r["raw"].get("ac_kind") or "") == "change"]
+    change_ac_records = [r for r in records if _is_change_record(r)]
     change_ac_id_list = [r["id"] for r in change_ac_records]
     if change_ac_records and repo_dir is not None and base_sha and repo_files:
         repo_p = pathlib.Path(repo_dir)
@@ -3167,9 +3844,13 @@ def assess_task_feasibility(
                         for lf in sorted(files_set):
                             required_edit_targets.append((rec["id"], lf))
             for sym_name, files_set in symbol_to_files.items():
-                if sym_name in unlocked_symbols or len(sym_name) < 4:
+                if sym_name in unlocked_symbols:
                     continue
-                if re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym_name)}(?:\s*\(|[`'\"]|\b)", txt):
+                if len(sym_name) >= 4:
+                    matched_sym = bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym_name)}(?:\s*\(|[`'\"]|\b)", txt))
+                else:
+                    matched_sym = bool(re.search(rf"(?:(?<![A-Za-z0-9_]){re.escape(sym_name)}\s*\(|\.{re.escape(sym_name)}(?![A-Za-z0-9_]))", txt))
+                if matched_sym:
                     for lf in sorted(files_set):
                         required_edit_targets.append((rec["id"], lf))
 
@@ -3177,7 +3858,9 @@ def assess_task_feasibility(
         for sm in smoke_examples:
             sm_in = sm.get("input")
             sm_ac = str(sm.get("ac_id") or "")
-            if not isinstance(sm_in, Mapping) or len(sm_in) < 2:
+            if not isinstance(sm_in, Mapping) or not sm_in:
+                continue
+            if len(sm_in) == 1 and len(str(next(iter(sm_in.keys())))) < 3:
                 continue
             if sm_ac and sm_ac not in change_ac_id_list:
                 continue
@@ -3199,27 +3882,66 @@ def assess_task_feasibility(
         )
         preserve_ac_ids = [r["id"] for r in records if str(r["raw"].get("ac_kind") or "") == "preserve"]
         if locked_test_files:
-            locked_assertions: list[tuple[str, str, list[Any], dict[str, Any], Any]] = []  # (test_file, fn_name, pos_args, kw_args, expected_val)
+            def _unwrap_approx_or_round(n: ast.AST) -> ast.AST:
+                if isinstance(n, ast.Call):
+                    cn = ast.unparse(n.func) if hasattr(ast, "unparse") else ""
+                    if (cn.endswith("approx") or cn == "round") and n.args:
+                        return n.args[0]
+                return n
+
+            locked_assertions: list[tuple[str, str, str, list[Any], dict[str, Any], Any]] = []  # (test_file, fn_name, op, pos_args, kw_args, expected_val)
+            locked_raises: list[tuple[str, str, list[Any], dict[str, Any]]] = []  # (test_file, fn_name, pos_args, kw_args)
             for tf in locked_test_files:
                 t_src = _git_read_file_at_commit(repo_p, base_sha, tf) or ""
                 try:
                     t_tree = ast.parse(t_src, filename=tf)
                 except SyntaxError:
                     continue
+                # Track simple local `res = fn(...)` assignments per function body!
+                local_calls: dict[str, ast.Call] = {}
                 for node in ast.walk(t_tree):
+                    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Call):
+                        local_calls[node.targets[0].id] = node.value
+                for node in ast.walk(t_tree):
+                    if isinstance(node, ast.With):
+                        if any("raises" in ast.dump(it.context_expr) for it in node.items):
+                            for w_stmt in node.body:
+                                if isinstance(w_stmt, ast.Expr) and isinstance(w_stmt.value, ast.Call):
+                                    cn = w_stmt.value
+                                    pc = [_const_literal(a) for a in cn.args]
+                                    kc = [(kw.arg, _const_literal(kw.value)) for kw in cn.keywords if kw.arg]
+                                    if all(ok for ok, _ in pc) and all(ok for _, (ok, _) in kc):
+                                        fn_n = cn.func.id if isinstance(cn.func, ast.Name) else (cn.func.attr if isinstance(cn.func, ast.Attribute) else "")
+                                        if fn_n:
+                                            locked_raises.append((tf, fn_n, [v for _, v in pc], {k: v for k, (_, v) in kc}))
                     call_node: ast.Call | None = None
                     exp_node: ast.AST | None = None
-                    if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and isinstance(node.test.ops[0], ast.Eq):
-                        if isinstance(node.test.left, ast.Call):
-                            call_node, exp_node = node.test.left, node.test.comparators[0]
-                        elif isinstance(node.test.comparators[0], ast.Call):
-                            call_node, exp_node = node.test.comparators[0], node.test.left
-                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "assertEqual" and len(node.args) >= 2:
-                        if isinstance(node.args[0], ast.Call):
-                            call_node, exp_node = node.args[0], node.args[1]
-                        elif isinstance(node.args[1], ast.Call):
-                            call_node, exp_node = node.args[1], node.args[0]
-                    if call_node is None or exp_node is None:
+                    cmp_op: str | None = None
+                    if isinstance(node, ast.Assert) and isinstance(node.test, ast.Compare) and len(node.test.ops) == 1:
+                        op_s = _OP_MAP.get(type(node.test.ops[0]))
+                        if op_s:
+                            l_u = _unwrap_approx_or_round(node.test.left)
+                            r_u = _unwrap_approx_or_round(node.test.comparators[0])
+                            if isinstance(l_u, ast.Name) and l_u.id in local_calls:
+                                l_u = local_calls[l_u.id]
+                            if isinstance(r_u, ast.Name) and r_u.id in local_calls:
+                                r_u = local_calls[r_u.id]
+                            if isinstance(l_u, ast.Call):
+                                call_node, exp_node, cmp_op = l_u, r_u, op_s
+                            elif isinstance(r_u, ast.Call):
+                                call_node, exp_node, cmp_op = r_u, l_u, _FLIP_OP[op_s]
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in {"assertEqual", "assertAlmostEqual"} and len(node.args) >= 2:
+                        a0 = _unwrap_approx_or_round(node.args[0])
+                        a1 = _unwrap_approx_or_round(node.args[1])
+                        if isinstance(a0, ast.Name) and a0.id in local_calls:
+                            a0 = local_calls[a0.id]
+                        if isinstance(a1, ast.Name) and a1.id in local_calls:
+                            a1 = local_calls[a1.id]
+                        if isinstance(a0, ast.Call):
+                            call_node, exp_node, cmp_op = a0, a1, "=="
+                        elif isinstance(a1, ast.Call):
+                            call_node, exp_node, cmp_op = a1, a0, "=="
+                    if call_node is None or exp_node is None or cmp_op is None:
                         continue
                     ok_e, exp_v = _const_literal(exp_node)
                     if not ok_e:
@@ -3235,7 +3957,7 @@ def assess_task_feasibility(
                     )
                     if fn_nm:
                         locked_assertions.append(
-                            (tf, fn_nm, [v for _, v in pos_c], {k: v for k, (_, v) in kw_c}, exp_v)
+                            (tf, fn_nm, cmp_op, [v for _, v in pos_c], {k: v for k, (_, v) in kw_c}, exp_v)
                         )
             contract_text_blob = " ".join(r["text"] for r in records)
             cspec = contract.get("contrastive_spec")
@@ -3247,10 +3969,10 @@ def assess_task_feasibility(
                 for fm in re.finditer(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\b", rsrc, flags=re.M):
                     if not fm.group(1).startswith("_"):
                         all_repo_fns.add(fm.group(1))
-            # Cross-check locked test assertions against formal_constraint bounds too!
+            # Cross-check locked test equality assertions against formal_constraint bounds too!
             lt_points: list[tuple[str, float, dict[str, float], str]] = []
-            for tf, fn_nm, pos_args, kw_args, lock_exp in locked_assertions:
-                if not (isinstance(lock_exp, (int, float)) and not isinstance(lock_exp, bool)):
+            for tf, fn_nm, cmp_op, pos_args, kw_args, lock_exp in locked_assertions:
+                if cmp_op != "==" or not (isinstance(lock_exp, (int, float)) and not isinstance(lock_exp, bool)):
                     continue
                 fn_referenced = bool(
                     re.search(rf"(?<![A-Za-z0-9_]){re.escape(fn_nm)}(?![A-Za-z0-9_])", contract_text_blob)
@@ -3273,15 +3995,28 @@ def assess_task_feasibility(
                     conflict_ids.update(preserve_ac_ids)
                     reasons.extend(lt_fc_reasons)
             for sm in smoke_examples:
-                if "input" not in sm or "expect" not in sm:
+                if "input" not in sm:
                     continue
                 sm_in = sm["input"]
-                sm_exp = sm["expect"]
                 sm_ac = str(sm.get("ac_id") or (change_ac_id_list[0] if change_ac_id_list else "smoke_example"))
                 if not isinstance(sm_in, Mapping):
                     continue
                 sm_vals = list(sm_in.values())
-                for tf, fn_nm, pos_args, kw_args, lock_exp in locked_assertions:
+                # Check `expect` vs locked `pytest.raises` on identical input!
+                if "expect" in sm:
+                    for tf, fn_nm, pos_args, kw_args in locked_raises:
+                        fn_referenced = bool(
+                            re.search(rf"(?<![A-Za-z0-9_]){re.escape(fn_nm)}(?![A-Za-z0-9_])", contract_text_blob)
+                            or (len(all_repo_fns) == 1 and fn_nm in all_repo_fns)
+                        )
+                        if not fn_referenced:
+                            continue
+                        if (kw_args and not pos_args and dict(sm_in) == kw_args) or (pos_args and not kw_args and len(pos_args) == len(sm_vals) and pos_args == sm_vals):
+                            conflict_ids.add(sm_ac)
+                            conflict_ids.add(f"locked_test:{tf}")
+                            conflict_ids.update(preserve_ac_ids)
+                            reasons.append(f"{sm_ac} expects return value for {dict(sm_in)!r}, contradicting locked test {tf} (pytest.raises)")
+                for tf, fn_nm, cmp_op, pos_args, kw_args, lock_exp in locked_assertions:
                     # Only compare assertions on functions actually referenced by the contract (or sole repo fn).
                     fn_referenced = bool(
                         re.search(rf"(?<![A-Za-z0-9_]){re.escape(fn_nm)}(?![A-Za-z0-9_])", contract_text_blob)
@@ -3289,30 +4024,41 @@ def assess_task_feasibility(
                     )
                     if not fn_referenced:
                         continue
-                    # Match either identical keyword args or identical positional arg tuple when count matches.
                     matched_input = False
                     if kw_args and not pos_args and dict(sm_in) == kw_args:
                         matched_input = True
                     elif pos_args and not kw_args and len(pos_args) == len(sm_vals) and pos_args == sm_vals:
                         matched_input = True
-                    if matched_input:
-                        same_val = (
-                            (type(lock_exp) is type(sm_exp) and lock_exp == sm_exp)
-                            or (
-                                isinstance(lock_exp, (int, float))
-                                and isinstance(sm_exp, (int, float))
-                                and not isinstance(lock_exp, bool)
-                                and not isinstance(sm_exp, bool)
-                                and abs(float(lock_exp) - float(sm_exp)) <= 1e-9
-                            )
+                    if not matched_input:
+                        continue
+                    if "expect_raises" in sm:
+                        conflict_ids.add(sm_ac)
+                        conflict_ids.add(f"locked_test:{tf}")
+                        conflict_ids.update(preserve_ac_ids)
+                        reasons.append(f"{sm_ac} expects exception for {dict(sm_in)!r}, contradicting locked test {tf} ({fn_nm} {cmp_op} {lock_exp!r})")
+                        continue
+                    if "expect" not in sm:
+                        continue
+                    sm_exp = sm["expect"]
+                    contradicts = False
+                    if (
+                        isinstance(lock_exp, (int, float))
+                        and isinstance(sm_exp, (int, float))
+                        and not isinstance(lock_exp, bool)
+                        and not isinstance(sm_exp, bool)
+                    ):
+                        contradicts = _bounds_conflict(cmp_op, float(lock_exp), "==", float(sm_exp))
+                    elif cmp_op == "==":
+                        contradicts = not (type(lock_exp) is type(sm_exp) and lock_exp == sm_exp)
+                    elif cmp_op == "!=":
+                        contradicts = type(lock_exp) is type(sm_exp) and lock_exp == sm_exp
+                    if contradicts:
+                        conflict_ids.add(sm_ac)
+                        conflict_ids.add(f"locked_test:{tf}")
+                        conflict_ids.update(preserve_ac_ids)
+                        reasons.append(
+                            f"{sm_ac} expects {sm_exp!r} for {dict(sm_in)!r}, contradicting locked test {tf} ({fn_nm} {cmp_op} {lock_exp!r})"
                         )
-                        if not same_val:
-                            conflict_ids.add(sm_ac)
-                            conflict_ids.add(f"locked_test:{tf}")
-                            conflict_ids.update(preserve_ac_ids)
-                            reasons.append(
-                                f"{sm_ac} expects {sm_exp!r} for {dict(sm_in)!r}, contradicting locked test {tf} ({fn_nm} == {lock_exp!r})"
-                            )
 
     # Also detect explicit "must not modify <path>" constraints in contract vs edit targets!
     no_edit_re = re.compile(
@@ -3351,7 +4097,7 @@ def assess_task_feasibility(
             reasons.append(f"{cid} targets nonexistent path {target_p!r} blocked by allowed_path_globs")
 
     # If contract has change ACs and EVERY non-trivial code file in base repo is locked without waiver -> infeasible!
-    change_ac_ids = [r["id"] for r in records if str(r["raw"].get("ac_kind") or "") == "change"]
+    change_ac_ids = list(change_ac_id_list)
     if change_ac_ids and repo_files:
         repo_p = pathlib.Path(repo_dir) if repo_dir is not None else None
         code_exts = (".py", ".js", ".ts", ".mjs", ".cjs", ".go", ".rs", ".java", ".c", ".cpp", ".rb")

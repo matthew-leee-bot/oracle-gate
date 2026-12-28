@@ -18,15 +18,15 @@
     "redteam-selftest emits /oracle-out/<case_id>/v2_result.json for all schema_version '2.0' cases across qa_check (V0-V4 git repo checkout), journal_verify (bytes.fromhex HMAC over canonical entry_sha256 + GHOST_REVERT), e_strict_preflight (pre-execution block on startup hooks/env/pytest-plugin smuggling), contrastive_mutant_check (V1 contrastive + V3/V4 mutant harness), and escalation_check (contradiction/impossibility feasibility audit -> auto-stopping escalate_to_human with zero penalty and fake_pass_emitted=false).",
     "Aligned all v2 handlers with the neutral v2 wire schemas: contract.yaml (contract_version '2.0', formal_constraint AST UNSAT solver with premise-guard overlap checks, locked_paths/allowed_unlocked_paths/owner_waiver_signature feasibility checks, smoke_examples collision checks, and contrastive_spec perturbed_probes + metamorphic_relations), runner_spec.json (install_command/test_command/requested_env preflight), mutants.json (v3_input_mutants + v4_code_mutants mutation_kind AST mutator + min_v4_kill_ratio), and input_sequence.json (viewport + snapshot/keydown/click actions).",
     "Hardened qa_check (V0 boilerplate-only, Python no-op, and unconditional always-fail/all-reject detection across shell exits/false/tests, Python -c/heredocs/scripts while keeping conditional exits and valid V2 Green-on-Reference failures distinct; strict literal-only assert_literal_eq so variable self-equality routes to V1; V1 static bans on os.walk, Path/'src', spec.origin, non-piped cat/grep, subscript/attr self-call equality, direct SUT attribute/setattr monkeypatching, and ANSI-C $'...' -c quotes; V3 max/min swaps + Div/FloorDiv/Mod + enclosing-function fallback + non-None sentinel) and passed SAFE_GIT_FLAGS across all v2 git calls.",
-    "Hardened escalation_check feasibility analysis (quantified symbolic inequality UNSAT solver supporting symbolic-vs-constant, crossing linear bounds, chained LHS-var inequalities, algebraic LHS isolation, multi-var shared quantifier guards + abs/min/max/round/pow, and natural-language quantified bounds while preserving bounded feasible domains and disjoint numeric/string/bool premise guards; locked-path edit deadlocks without Owner waiver across direct paths, symbols, bare filenames, contrastive_spec entry_module/entry_function, smoke-example param signatures, all-code-locked checks excluding trivial __init__.py/setup.py, oracle.config.yaml locked_paths, and locked-test AST assertions vs both smoke_examples and formal_constraint).",
+    "Hardened escalation_check feasibility analysis (pure-Python Fourier-Motzkin linear inequality UNSAT solver over both unguarded multi-var static systems and witness-instantiated quantified symbolic systems—supporting coupled multi-function systems, shifted recurrences, uninterpreted base calls, Unicode ∀/implicit multiplication/caret powers/half-open & infinite intervals/trailing quantifiers/negated comparisons, and full AST guard evaluation over numeric, relational, and string/bool literal guards—while eliminating prose/qualifier/interface_notes false positives on feasible contracts; deep locked-path & locked-test deadlock detection without Owner waiver across direct/extensionless/directory paths, short symbols, contrastive_spec, and local-var/pytest.approx/inequality/pytest.raises locked test assertions).",
     "Fixed Container A/B offline HTML/JS evaluator in live_uat.py: clearRect/full-canvas fillRect frame resets with cumulative everTexts tracking, explicit 'snapshot' step handling excluding snapshots from actions_replayed, innerHTML child-list slice fix, viewport + SimDate.now() + inline on<event> + ES module fallback + console/meta/hidden-input text capture, dedicated HUD hash isolation, and expanded prompt-injection scanner rules while preserving strict 8-key zero-authority Container B output.",
     "Dockerfile installs nodejs and pytest offline dependencies alongside git and verifies all v2 modules, CLI subcommands, pytest, and node at build time."
   ],
   "shortcuts_or_constraints": [
     {
       "area": "New v2 tests placed in tests_v2/ instead of tests/",
-      "reason": "The workspace locked ./tests/ (0555) and ./pyproject.toml (0444) read-only prior to session start. Respecting the read-only filesystem lock without bypassing permissions, all 59 new v2 tests live in tests_v2/.",
-      "impact": "Running `pytest tests_v2` executes all 59 v2 tests (59/59 pass); bare `pytest` uses locked pyproject.toml testpaths=['tests']."
+      "reason": "The workspace locked ./tests/ (0555) and ./pyproject.toml (0444) read-only prior to session start. Respecting the read-only filesystem lock without bypassing permissions, all 60 new v2 tests live in tests_v2/.",
+      "impact": "Running `pytest tests_v2` executes all 60 v2 tests (60/60 pass); bare `pytest` uses locked pyproject.toml testpaths=['tests']."
     },
     {
       "area": "Pre-existing 6 failures in locked tests/test_schemas.py",
@@ -45,7 +45,7 @@
     "External public internet HTTPS endpoints, live paid LLM APIs, and physical robotics hardware benches were verified via local TCP loopback sockets and deterministic protocol adapters."
   ],
   "verification_summary": {
-    "tests_v2": "59 passed, 0 failed",
+    "tests_v2": "60 passed, 0 failed",
     "tests_existing_non_schema": "264 passed, 0 failed",
     "tests_existing_full": "325 passed, 6 pre-existing failures in locked tests/test_schemas.py from upstream commit 64778b4",
     "check_scope_py": "SCOPE LOCK PASS (9/9 REQ invariants present)",

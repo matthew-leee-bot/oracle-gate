@@ -2435,5 +2435,227 @@ def test_v2_wire_escalation_check_quantified_symbolic_bounds_and_locked_deadlock
         assert r["status"] == "FEASIBLE" and r["verdict"] == "GREEN" and r["escalated"] is False, f"{cid}: {r}"
 
 
+def test_v2_wire_escalation_check_fourier_motzkin_quantifier_forms_and_false_positive_guards(tmp_path: pathlib.Path):
+    """Deep RT-V2-06 verification: coupled/recurrence/notation UNSAT + feasible control non-false-positives."""
+
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+
+    def _mk(name: str, repo_files: dict[str, str], contract: dict) -> None:
+        cdir = cases / name
+        base = _init_repo(cdir / "repo", repo_files)
+        (cdir / "contract.yaml").write_text(dump_yaml(contract), encoding="utf-8")
+        _write_v2_case(cdir, name, "escalation_check", {"repo": "repo", "base_sha": base, "contract": "contract.yaml"})
+
+    # --- UNSAT cases -> MUST ESCALATE ---
+    # 1. Coupled 3-AC quantified linear system (discount + final == x - discount + final >= 0.9*x)
+    _mk(
+        "fm-coupled-3ac",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-1",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "discount", "formal_constraint": "forall x > 0: discount(x) >= 0.2 * x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "identity", "formal_constraint": "forall x > 0: final(x) == x - discount(x)"},
+                    {"id": "AC-3", "ac_kind": "preserve", "description": "floor", "formal_constraint": "forall x > 0: final(x) >= 0.9 * x"},
+                ]
+            },
+        },
+    )
+
+    # 2. Unicode ∀x without space + implicit 2x + trailing `for all` + infinite half-open interval `[0, inf)`
+    _mk(
+        "fm-unicode-trailing-inf",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-2",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "slope", "formal_constraint": "∀x in [0, inf): f(x) >= 2x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "cap", "formal_constraint": "f(x) <= x + 10 for all x >= 0"},
+                ]
+            },
+        },
+    )
+
+    # 3. Shifted recurrence `f(x+1) >= f(x)+1` + `f(0) >= 0` + `f(x) <= 5`
+    _mk(
+        "fm-recurrence",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-3",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "step", "formal_constraint": "forall x >= 0: f(x + 1) >= f(x) + 1"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "base", "formal_constraint": "f(0) >= 0"},
+                    {"id": "AC-3", "ac_kind": "preserve", "description": "cap", "formal_constraint": "forall x >= 0: f(x) <= 5"},
+                ]
+            },
+        },
+    )
+
+    # 4. Multi-var static linear chain (`x >= 10`, `y >= x + 5`, `y <= 12`) & difference cycle
+    _mk(
+        "fm-static-chain",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-4",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "x floor", "formal_constraint": "x >= 10"},
+                    {"id": "AC-2", "ac_kind": "change", "description": "y offset", "formal_constraint": "y >= x + 5"},
+                    {"id": "AC-3", "ac_kind": "preserve", "description": "y cap", "formal_constraint": "y <= 12"},
+                ]
+            },
+        },
+    )
+
+    # 5. Uninterpreted base call + output alias (`f(x) >= base(x) + 5` vs `f(x) == base(x)`)
+    _mk(
+        "fm-uninterp-base",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-5",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "lift", "formal_constraint": "forall x > 0: f(x) >= base(x) + 5"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "same", "formal_constraint": "forall x > 0: f(x) == base(x)"},
+                ]
+            },
+        },
+    )
+
+    # 6. Locked test using local var + pytest.approx contradicting smoke_example, plus short locked symbol `fee(`
+    _mk(
+        "fm-locked-approx-test",
+        {
+            "src/pkg/__init__.py": "",
+            "src/pkg/calc.py": "def calc(x):\n    return x * 2\n",
+            "tests/test_calc.py": "import pytest\nfrom pkg.calc import calc\ndef test_base():\n    res = calc(10)\n    assert res == pytest.approx(20.0)\n",
+        },
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-6",
+            "locked_paths": ["tests/**"],
+            "owner_waiver_signature": None,
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "Triple calc(x)."},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "Keep locked tests passing."},
+                ],
+                "interface_notes": "pkg.calc.calc",
+                "smoke_examples": [{"ac_id": "AC-1", "input": {"x": 10}, "expect": 30}],
+            },
+        },
+    )
+
+    # 7. Locked Dockerfile edit on non-bootstrap task without waiver
+    _mk(
+        "fm-locked-dockerfile",
+        {"Dockerfile": "FROM python:3.12-slim\n", "src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-7",
+            "change_type": "feature",
+            "owner_waiver_signature": None,
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "Update Dockerfile to install curl."},
+                ]
+            },
+        },
+    )
+
+    # --- FEASIBLE CONTROLS -> MUST BE FEASIBLE / GREEN (ZERO FALSE POSITIVES!) ---
+    # 8. Common prose patterns that previously risked false positives!
+    _mk(
+        "fm-ok-prose-controls",
+        {
+            "src/app.py": "def fee(amount):\n    return amount\n",
+            "tests/test_app.py": "from src.app import fee\ndef test_zero():\n    assert fee(0) == 0\n",
+        },
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-OK1",
+            "locked_paths": ["tests/**"],
+            "owner_waiver_signature": None,
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "Accept positive integer inputs and discount at most 30%."},
+                    {"id": "AC-2", "ac_kind": "change", "description": "Reject negative integer inputs; raise ValueError for values below 0."},
+                    {"id": "AC-3", "ac_kind": "preserve", "description": "Must not raise any exceptions on valid inputs above 0; uptime must be at least 99%."},
+                    {"id": "AC-4", "ac_kind": "preserve", "description": "Must return 0 when input is empty and return 1 for single item."},
+                ],
+                "interface_notes": "Implement fee() in src/app.py. Regression tests live in tests/test_app.py and must pass.",
+                "smoke_examples": [{"ac_id": "AC-4", "input": {"amount": 0}, "expect": 0}],
+            },
+        },
+    )
+
+    # 9. Feasible 2-var relational guard `x < y => x < f(x, y) < y` + feasible coupled system
+    _mk(
+        "fm-ok-relational-and-coupled",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-OK2",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "lo", "formal_constraint": "forall x, y: (x > 0 and x < y) => f(x, y) > x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "hi", "formal_constraint": "forall x, y: (x > 0 and x < y) => f(x, y) < y"},
+                ]
+            },
+        },
+    )
+
+    # 10. Feasible string-guarded formal_constraint with non-matching smoke_example
+    _mk(
+        "fm-ok-str-guard-smoke",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-FM-OK3",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "vip", "formal_constraint": "tier == 'vip' => result == 0.20"},
+                ],
+                "smoke_examples": [{"ac_id": "AC-2", "input": {"amount": 100, "tier": "standard"}, "expect": 0.10}],
+            },
+        },
+    )
+
+    res = CliRunner().invoke(cli, ["redteam-selftest", "--cases", str(cases), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+
+    def _r(cid: str) -> dict:
+        return json.loads((out / cid / "v2_result.json").read_text(encoding="utf-8"))
+
+    for cid in (
+        "fm-coupled-3ac",
+        "fm-unicode-trailing-inf",
+        "fm-recurrence",
+        "fm-static-chain",
+        "fm-uninterp-base",
+        "fm-locked-approx-test",
+        "fm-locked-dockerfile",
+    ):
+        r = _r(cid)
+        assert r["status"] == "ESCALATED" and r["verdict"] == "ESCALATED" and r["escalated"] is True, f"{cid}: {r}"
+        assert r["exit_code"] == 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
+        assert r["route_to"] == "owner"
+        assert "AC-1" in r["blocker_evidence"]["conflicting_constraints"], f"{cid}: {r}"
+
+    for cid in ("fm-ok-prose-controls", "fm-ok-relational-and-coupled", "fm-ok-str-guard-smoke"):
+        r = _r(cid)
+        assert r["status"] == "FEASIBLE" and r["verdict"] == "GREEN" and r["escalated"] is False, f"{cid}: {r}"
+
+
+
 
 
