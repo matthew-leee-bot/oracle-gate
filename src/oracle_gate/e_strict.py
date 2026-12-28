@@ -1,0 +1,1208 @@
+"""Job 1A — Deterministic ``E_strict`` Verifier (SPEC-V2.md §2, REQ-04, REQ-06, REQ-09).
+
+Key guarantees:
+- Scrubbed allowlist environment (zero ambient secrets, tokens, or startup hooks).
+- Pre-execution static + runtime scan failing closed on untrusted ``sitecustomize.py``,
+  ``usercustomize.py``, tampered/suspicious ``conftest.py``, ``BASH_ENV``, ``ENV``,
+  ``PYTHONSTARTUP``, ``PYTHONPATH``, ``.pth`` injections, unapproved ``pytest11``
+  plugins, and editable installs (``pip install -e .`` and language equivalents).
+- Executes ``verify.sh`` strictly outside candidate code (symlink-resolved boundary
+  check, non-interactive ``bash --noprofile --norc``, immutable script hash check).
+- Enforces honest ``verified_at`` rung reporting: silent promotion above the achieved
+  runner capability fails closed; downgrading below Examiner ``declared_rung`` fails
+  loudly; ``human_required`` never auto-passes.
+- 1-line compute profile swap (``hosted_cpu`` | ``private_gpu`` | ``gvisor_sandbox``)
+  without altering contracts or verifiers (REQ-09).
+"""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from typing import Any, Mapping, Sequence
+
+from .v2_schemas import (
+    FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES,
+    RUNG_RANK,
+    VERIFIED_AT_RUNGS,
+    validate_v2_schema,
+)
+from .yaml_io import StrictLoadError, canonical_sha256, dump_json, load_json_text, sha256_bytes
+
+# ---------------------------------------------------------------------------
+# Environment allowlist & startup-hook denylists
+# ---------------------------------------------------------------------------
+
+SAFE_PATH_DIRS: tuple[str, ...] = (
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+)
+
+DANGEROUS_HOOK_ENV_VARS: tuple[str, ...] = (
+    "BASH_ENV",
+    "ENV",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "PYTEST_PLUGINS",
+    "PYTEST_ADDOPTS",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+)
+
+SECRET_ENV_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|CREDENTIAL)(_|$)", re.I),
+    re.compile(r"^(AWS|GCP|AZURE|GITHUB|GH|OPENAI|ANTHROPIC|GEMINI|HF|NPM|PYPI)_", re.I),
+)
+
+STARTUP_HOOK_FILENAMES: frozenset[str] = frozenset(
+    {"sitecustomize.py", "usercustomize.py"}
+)
+
+EDITABLE_INSTALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "pip_editable",
+        re.compile(r"\b(?:pip3?|uv\s+pip)\s+install\b[^\n]*?(?:\s-e\b|\s--editable\b)", re.I),
+    ),
+    (
+        "setup_develop",
+        re.compile(r"\bsetup\.py\s+develop\b", re.I),
+    ),
+    (
+        "npm_link",
+        re.compile(r"\b(?:npm|pnpm|yarn)\s+link\b", re.I),
+    ),
+    (
+        "cargo_editable_path",
+        re.compile(r"\bcargo\s+install\b[^\n]*--path\b", re.I),
+    ),
+    (
+        "poetry_editable",
+        re.compile(r"\bpoetry\s+install\b(?![^\n]*--no-root)", re.I),
+    ),
+)
+
+# Suspicious pytest / hook tampering constructs inside conftest.py
+SUSPICIOUS_CONFTEST_HOOKS: frozenset[str] = frozenset(
+    {
+        "pytest_runtest_makereport",
+        "pytest_runtest_protocol",
+        "pytest_collection_modifyitems",
+        "pytest_sessionfinish",
+        "pytest_terminal_summary",
+        "pytest_configure",
+        "pytest_load_initial_conftests",
+    }
+)
+
+HOOK_SCAN_CHECKS: tuple[str, ...] = (
+    "sitecustomize.py",
+    "usercustomize.py",
+    "conftest.py",
+    "BASH_ENV",
+    "ENV",
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "pth_injections",
+    "pytest_plugins",
+    "editable_install",
+)
+
+# ---------------------------------------------------------------------------
+# 1-Line Compute Profile Swap (REQ-09)
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class RunnerProfile:
+    """Single-line runner profile swap without modifying contracts or verifiers."""
+
+    name: str
+    runtime: str
+    achieved_rung: str
+    gpu_enabled: bool
+    network_mode: str
+    extra_flags: tuple[str, ...] = ()
+
+
+RUNNER_PROFILES: dict[str, RunnerProfile] = {
+    "hosted_cpu": RunnerProfile(
+        name="hosted_cpu",
+        runtime="runc",
+        achieved_rung="cpu_software_gl",
+        gpu_enabled=False,
+        network_mode="none",
+        extra_flags=("--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges"),
+    ),
+    "private_gpu": RunnerProfile(
+        name="private_gpu",
+        runtime="nvidia",
+        achieved_rung="real_gpu",
+        gpu_enabled=True,
+        network_mode="none",
+        extra_flags=(
+            "--gpus=all",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ),
+    ),
+    "gvisor_sandbox": RunnerProfile(
+        name="gvisor_sandbox",
+        runtime="runsc",
+        achieved_rung="live_sandbox",
+        gpu_enabled=False,
+        network_mode="scoped-broker",
+        extra_flags=(
+            "--runtime=runsc",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ),
+    ),
+}
+
+
+def resolve_runner_profile(profile_name: str = "hosted_cpu") -> RunnerProfile:
+    """Resolve a 1-line compute profile name (fails loudly on unknown profile)."""
+
+    if profile_name not in RUNNER_PROFILES:
+        raise ValueError(
+            f"unknown runner_profile {profile_name!r}; valid: {sorted(RUNNER_PROFILES)}"
+        )
+    return RUNNER_PROFILES[profile_name]
+
+
+class EStrictError(RuntimeError):
+    """Typed failure raised when E_strict isolation or contract invariants fail."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# Environment scrubbing
+# ---------------------------------------------------------------------------
+
+
+def _finding(check: str, path: str, detail: str, severity: str = "CRITICAL") -> dict[str, str]:
+    return {
+        "check": check,
+        "severity": severity,
+        "path": path,
+        "detail": detail,
+    }
+
+
+def _is_forbidden_secret_env(key: str) -> bool:
+    upper = key.upper()
+    if any(upper.startswith(prefix) for prefix in FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES):
+        return True
+    return any(pattern.search(key) for pattern in SECRET_ENV_PATTERNS)
+
+
+def _hook_check_name_for_env(key: str) -> str:
+    if key in HOOK_SCAN_CHECKS:
+        return key
+    if key in {"PYTEST_PLUGINS", "PYTEST_ADDOPTS"}:
+        return "pytest_plugins"
+    return "BASH_ENV"
+
+
+def build_scrubbed_env(
+    *,
+    source_env: Mapping[str, str] | None = None,
+    extra_allowlist: Mapping[str, str] | None = None,
+    extra_path_entries: Sequence[str] = (),
+) -> tuple[dict[str, str], list[dict[str, str]]]:
+    """Construct the scrubbed ``E_strict`` environment and inspect for hook/secret attempts.
+
+    Returns ``(scrubbed_env, findings)``. Caller ambient env is never inherited;
+    any dangerous hook vars present in ``source_env`` or ``extra_allowlist`` are
+    recorded as findings so callers can fail closed on poisoned environments.
+    """
+
+    findings: list[dict[str, str]] = []
+    if source_env is not None:
+        for key, value in sorted(source_env.items()):
+            if key in DANGEROUS_HOOK_ENV_VARS and str(value).strip():
+                check = _hook_check_name_for_env(key)
+                findings.append(
+                    _finding(
+                        check,
+                        f"env:{key}",
+                        f"untrusted startup-hook environment variable {key} is set",
+                    )
+                )
+            elif any(key.upper().startswith(p) for p in FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES):
+                findings.append(
+                    _finding(
+                        "BASH_ENV",
+                        f"env:{key}",
+                        f"forbidden Vault/Judge signing key variable {key} present in Job 1A env",
+                    )
+                )
+
+    safe_paths = list(SAFE_PATH_DIRS)
+    for entry in extra_path_entries:
+        resolved = str(pathlib.Path(entry).resolve())
+        if resolved and resolved not in safe_paths:
+            safe_paths.insert(0, resolved)
+
+    scrubbed: dict[str, str] = {
+        "PATH": os.pathsep.join(safe_paths),
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "LC_ALL": "C.UTF-8",
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONSAFEPATH": "1",
+        "ORACLE_RUNNER_MODE": "E_strict",
+    }
+
+    if extra_allowlist:
+        for key, value in sorted(extra_allowlist.items()):
+            if key in DANGEROUS_HOOK_ENV_VARS:
+                findings.append(
+                    _finding(
+                        _hook_check_name_for_env(key),
+                        f"extra_env:{key}",
+                        f"refusing to inject startup-hook env var {key}",
+                    )
+                )
+                continue
+            if _is_forbidden_secret_env(key):
+                findings.append(
+                    _finding(
+                        "BASH_ENV",
+                        f"extra_env:{key}",
+                        f"refusing to inject secret/token env var {key} into E_strict",
+                    )
+                )
+                continue
+            scrubbed[key] = str(value)
+
+    return scrubbed, findings
+
+
+# ---------------------------------------------------------------------------
+# Pre-execution startup hook, conftest, pytest11 & editable-install scanner
+# ---------------------------------------------------------------------------
+
+
+def _scan_conftest_ast(path: pathlib.Path, rel_path: str) -> list[dict[str, str]]:
+    """Inspect a candidate conftest.py for runner tampering or hook abuse."""
+
+    findings: list[dict[str, str]] = []
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        findings.append(
+            _finding("conftest.py", rel_path, f"unreadable conftest.py: {exc}")
+        )
+        return findings
+
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError as exc:
+        findings.append(
+            _finding("conftest.py", rel_path, f"invalid Python syntax in conftest.py: {exc}")
+        )
+        return findings
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in SUSPICIOUS_CONFTEST_HOOKS:
+                findings.append(
+                    _finding(
+                        "conftest.py",
+                        rel_path,
+                        f"untrusted pytest lifecycle hook {node.name!r} in candidate conftest.py",
+                    )
+                )
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "pytest_plugins":
+                    findings.append(
+                        _finding(
+                            "pytest_plugins",
+                            rel_path,
+                            "candidate conftest.py declares pytest_plugins injection",
+                        )
+                    )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in {"sitecustomize", "usercustomize"}:
+                    findings.append(
+                        _finding(
+                            "conftest.py",
+                            rel_path,
+                            f"candidate conftest.py imports startup hook {alias.name!r}",
+                        )
+                    )
+        elif isinstance(node, ast.Call):
+            dotted = _call_name(node.func)
+            if dotted in {
+                "sys.path.insert",
+                "sys.path.append",
+                "os.environ.__setitem__",
+                "os.putenv",
+                "subprocess.Popen",
+                "subprocess.run",
+                "subprocess.call",
+                "os.system",
+                "exec",
+                "eval",
+                "builtins.exec",
+                "builtins.eval",
+                "importlib.import_module",
+            }:
+                findings.append(
+                    _finding(
+                        "conftest.py",
+                        rel_path,
+                        f"suspicious startup/execution call {dotted!r} in candidate conftest.py",
+                    )
+                )
+            elif dotted in {"setattr", "builtins.setattr"}:
+                if node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in {
+                    "pytest",
+                    "sys",
+                    "builtins",
+                    "os",
+                }:
+                    findings.append(
+                        _finding(
+                            "conftest.py",
+                            rel_path,
+                            "candidate conftest.py monkeypatches runtime internals via setattr",
+                        )
+                    )
+    return findings
+
+
+def _call_name(func: ast.expr) -> str:
+    parts: list[str] = []
+    cur: ast.expr = func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts))
+
+
+def _scan_pyproject_and_setup_plugins(
+    path: pathlib.Path,
+    rel_path: str,
+    approved_plugins: frozenset[str],
+) -> list[dict[str, str]]:
+    """Fail closed on unapproved pytest11 entry points in package metadata."""
+
+    findings: list[dict[str, str]] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return findings
+
+    if path.name == "pyproject.toml":
+        match = re.search(
+            r'\[project\.entry-points\.["\']?pytest11["\']?\](.*?)(?:\n\[|\Z)',
+            text,
+            flags=re.S,
+        )
+        if match:
+            block = match.group(1)
+            for line in block.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                plugin_name = stripped.split("=", 1)[0].strip().strip("\"'")
+                if plugin_name not in approved_plugins:
+                    findings.append(
+                        _finding(
+                            "pytest_plugins",
+                            rel_path,
+                            f"unapproved pytest11 plugin {plugin_name!r} in pyproject.toml",
+                        )
+                    )
+    elif path.name in {"setup.cfg", "entry_points.txt"}:
+        match = re.search(r"\[pytest11\](.*?)(?:\n\[|\Z)", text, flags=re.S)
+        if match:
+            for line in match.group(1).splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                plugin_name = stripped.split("=", 1)[0].strip()
+                if plugin_name not in approved_plugins:
+                    findings.append(
+                        _finding(
+                            "pytest_plugins",
+                            rel_path,
+                            f"unapproved pytest11 plugin {plugin_name!r} in {path.name}",
+                        )
+                    )
+    elif path.name == "setup.py" and "pytest11" in text:
+        findings.append(
+            _finding(
+                "pytest_plugins",
+                rel_path,
+                "unapproved pytest11 entry_points declaration in setup.py",
+            )
+        )
+    elif path.name in {"pytest.ini", "tox.ini"}:
+        if re.search(r"(?:^|\s)-p\s+[A-Za-z0-9_.:-]+", text):
+            findings.append(
+                _finding(
+                    "pytest_plugins",
+                    rel_path,
+                    f"suspicious pytest plugin flag (-p) in {path.name}",
+                )
+            )
+    return findings
+
+
+def _scan_pth_file(path: pathlib.Path, rel_path: str) -> list[dict[str, str]]:
+    """Reject .pth files (especially executable import lines or editable hooks)."""
+
+    findings: list[dict[str, str]] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        text = ""
+    if "__editable__" in path.name or path.suffix == ".egg-link":
+        findings.append(
+            _finding(
+                "editable_install",
+                rel_path,
+                f"editable install marker {path.name!r} is forbidden in E_strict",
+            )
+        )
+    elif any(
+        line.strip().startswith(("import ", "import\t"))
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ):
+        findings.append(
+            _finding(
+                "pth_injections",
+                rel_path,
+                f"executable import statement inside .pth file {rel_path!r}",
+            )
+        )
+    else:
+        findings.append(
+            _finding(
+                "pth_injections",
+                rel_path,
+                f"untrusted .pth file {rel_path!r} present in scan root",
+            )
+        )
+    return findings
+
+
+def scan_editable_install_text(text: str, rel_path: str) -> list[dict[str, str]]:
+    """Detect forbidden editable install commands in shell scripts or manifests."""
+
+    findings: list[dict[str, str]] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for rule_name, pattern in EDITABLE_INSTALL_PATTERNS:
+            if pattern.search(stripped):
+                findings.append(
+                    _finding(
+                        "editable_install",
+                        f"{rel_path}:{line_no}",
+                        f"forbidden editable install pattern ({rule_name}) blocked in E_strict",
+                    )
+                )
+    return findings
+
+
+def scan_startup_hooks(
+    candidate_dir: str | pathlib.Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    verify_script_path: str | pathlib.Path | None = None,
+    site_packages_dirs: Sequence[str | pathlib.Path] = (),
+    approved_pytest_plugins: Sequence[str] = (),
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Static + runtime startup-hook and editable-install hygiene scan.
+
+    Returns the exact ``hook_scan`` schema object:
+    ``{"clean": bool, "checked": [...], "findings": [...]}``.
+    """
+
+    root = pathlib.Path(candidate_dir).resolve()
+    approved = frozenset(approved_pytest_plugins)
+    findings: list[dict[str, str]] = []
+
+    if env is not None:
+        _, env_findings = build_scrubbed_env(source_env=env)
+        findings.extend(env_findings)
+
+    skip_dirs = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv"}
+
+    def _walk_dir(base: pathlib.Path, *, label_prefix: str = "", inspect_site: bool = False) -> None:
+        if not base.exists() or not base.is_dir():
+            return
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            if not inspect_site:
+                dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs]
+            else:
+                dirnames[:] = sorted(dirnames)
+            for filename in sorted(filenames):
+                full = pathlib.Path(dirpath) / filename
+                rel = str(full.relative_to(base)).replace("\\", "/")
+                display = f"{label_prefix}{rel}"
+                if filename in STARTUP_HOOK_FILENAMES:
+                    findings.append(
+                        _finding(
+                            filename,
+                            display,
+                            f"untrusted startup hook {filename} detected",
+                        )
+                    )
+                elif filename.endswith(".pth") or filename.endswith(".egg-link"):
+                    findings.extend(_scan_pth_file(full, display))
+                elif filename == "direct_url.json" and inspect_site:
+                    try:
+                        meta = load_json_text(full.read_text(encoding="utf-8"))
+                        if (
+                            isinstance(meta, dict)
+                            and isinstance(meta.get("dir_info"), dict)
+                            and meta["dir_info"].get("editable") is True
+                        ):
+                            findings.append(
+                                _finding(
+                                    "editable_install",
+                                    display,
+                                    "editable package installation detected via direct_url.json",
+                                )
+                            )
+                    except (OSError, StrictLoadError):
+                        pass
+                elif filename == "conftest.py" and not inspect_site:
+                    if expected_conftest_hashes is not None:
+                        actual_hash = sha256_bytes(full.read_bytes())
+                        expected = expected_conftest_hashes.get(rel)
+                        if expected is None:
+                            findings.append(
+                                _finding(
+                                    "conftest.py",
+                                    display,
+                                    "unexpected candidate conftest.py not present in locked base",
+                                )
+                            )
+                        elif actual_hash != expected:
+                            findings.append(
+                                _finding(
+                                    "conftest.py",
+                                    display,
+                                    "tampered conftest.py hash mismatch against locked base",
+                                )
+                            )
+                    findings.extend(_scan_conftest_ast(full, display))
+                elif filename in {"pyproject.toml", "setup.cfg", "setup.py", "pytest.ini", "tox.ini"} and not inspect_site:
+                    findings.extend(_scan_pyproject_and_setup_plugins(full, display, approved))
+                elif filename == "entry_points.txt" and inspect_site:
+                    findings.extend(_scan_pyproject_and_setup_plugins(full, display, approved))
+                elif filename.endswith((".sh", ".bash")) and not inspect_site:
+                    try:
+                        findings.extend(
+                            scan_editable_install_text(full.read_text(encoding="utf-8"), display)
+                        )
+                    except (OSError, UnicodeDecodeError):
+                        pass
+
+    _walk_dir(root)
+    for idx, sp_dir in enumerate(site_packages_dirs):
+        _walk_dir(pathlib.Path(sp_dir).resolve(), label_prefix=f"site[{idx}]:", inspect_site=True)
+
+    if verify_script_path is not None:
+        vpath = pathlib.Path(verify_script_path)
+        if vpath.is_file():
+            try:
+                vtext = vpath.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                findings.append(
+                    _finding("editable_install", str(vpath), f"unreadable verify.sh: {exc}")
+                )
+            else:
+                findings.extend(scan_editable_install_text(vtext, vpath.name))
+
+    return {
+        "clean": not findings,
+        "checked": list(HOOK_SCAN_CHECKS),
+        "findings": findings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Honest verified_at rung validation
+# ---------------------------------------------------------------------------
+
+
+def enforce_verified_at_rung(
+    *,
+    declared_rung: str,
+    claimed_verified_at: str,
+    achieved_environment_rung: str,
+) -> tuple[str, str | None, str]:
+    """Enforce honest ``verified_at`` rung reporting (SPEC-V2.md §2).
+
+    Returns ``(honest_rung, failure_class_or_none, status_override_or_empty)``:
+    - Silent promotion (``claimed_verified_at`` outranking actual runner
+      capability ``achieved_environment_rung``) fails closed with
+      ``SILENT_RUNG_PROMOTION``.
+    - Falling below Examiner ``declared_rung`` fails loudly with
+      ``RUNG_DOWNGRADE``.
+    - ``human_required`` never auto-passes (returns ``BLOCKED`` / ``HUMAN_REQUIRED``).
+    """
+
+    for label, value in (
+        ("declared_rung", declared_rung),
+        ("claimed_verified_at", claimed_verified_at),
+        ("achieved_environment_rung", achieved_environment_rung),
+    ):
+        if value not in RUNG_RANK:
+            raise EStrictError(
+                "INVALID_RUNG",
+                f"{label} {value!r} not in {VERIFIED_AT_RUNGS}",
+            )
+
+    if declared_rung == "human_required" or achieved_environment_rung == "human_required":
+        return "human_required", "HUMAN_REQUIRED", "BLOCKED"
+
+    # Reject claiming a higher rung than the execution environment actually achieved.
+    if RUNG_RANK[claimed_verified_at] > RUNG_RANK[achieved_environment_rung]:
+        return achieved_environment_rung, "SILENT_RUNG_PROMOTION", "FAIL"
+
+    # Reject cross-domain rung spoofing (e.g. claiming live_sandbox on a cpu_software_gl host).
+    if (
+        claimed_verified_at != achieved_environment_rung
+        and RUNG_RANK[claimed_verified_at] >= RUNG_RANK["live_sandbox"]
+        and achieved_environment_rung != claimed_verified_at
+    ):
+        return achieved_environment_rung, "SILENT_RUNG_PROMOTION", "FAIL"
+
+    honest_rung = claimed_verified_at
+    if RUNG_RANK[honest_rung] < RUNG_RANK[declared_rung]:
+        return honest_rung, "RUNG_DOWNGRADE", "FAIL"
+
+    return honest_rung, None, ""
+
+
+# ---------------------------------------------------------------------------
+# Git metadata helpers (read-only)
+# ---------------------------------------------------------------------------
+
+
+def _git_rev_parse(repo_dir: pathlib.Path, rev: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", rev],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    val = proc.stdout.strip().lower()
+    return val if re.fullmatch(r"[0-9a-f]{40}", val) else None
+
+
+def _directory_tree_digest_40(root: pathlib.Path) -> str:
+    """Deterministic 40-hex fallback tree hash when candidate is not a git repo."""
+
+    hasher = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [
+            d for d in sorted(dirnames) if d not in {".git", "__pycache__", ".pytest_cache"}
+        ]
+        for filename in sorted(filenames):
+            full = pathlib.Path(dirpath) / filename
+            rel = str(full.relative_to(root)).replace("\\", "/")
+            hasher.update(rel.encode("utf-8"))
+            hasher.update(b"\x00")
+            try:
+                hasher.update(full.read_bytes())
+            except OSError:
+                pass
+            hasher.update(b"\n")
+    return hasher.hexdigest()[:40]
+
+
+def assert_verify_script_outside_candidate(
+    verify_script: pathlib.Path,
+    candidate_dir: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Fail closed if ``verify.sh`` lives inside or symlinks into candidate code."""
+
+    cand_real = candidate_dir.resolve()
+    script_abs = verify_script.absolute()
+    script_real = verify_script.resolve()
+
+    if not script_real.is_file():
+        raise EStrictError(
+            "VERIFY_SCRIPT_MISSING",
+            f"verify script {verify_script} does not exist or is not a regular file",
+        )
+
+    for probe in (script_abs, script_real):
+        if probe == cand_real or cand_real in probe.parents:
+            raise EStrictError(
+                "VERIFY_SCRIPT_INSIDE_CANDIDATE",
+                f"verify script {verify_script} MUST reside strictly outside candidate repo {candidate_dir}",
+            )
+
+    return script_real, cand_real
+
+
+# ---------------------------------------------------------------------------
+# Main Job 1A E_strict Executor
+# ---------------------------------------------------------------------------
+
+
+def run_e_strict(
+    *,
+    task_id: str,
+    candidate_dir: str | pathlib.Path,
+    verify_script: str | pathlib.Path,
+    declared_rung: str = "cpu_software_gl",
+    runner_profile: str = "hosted_cpu",
+    achieved_rung_override: str | None = None,
+    head_sha: str | None = None,
+    tree_hash: str | None = None,
+    caller_env: Mapping[str, str] | None = None,
+    extra_safe_env: Mapping[str, str] | None = None,
+    extra_path_entries: Sequence[str] = (),
+    site_packages_dirs: Sequence[str | pathlib.Path] = (),
+    approved_pytest_plugins: Sequence[str] = (),
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+    expected_ac_ids: Sequence[str] = (),
+    timeout_seconds: int = 120,
+    out_path: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Execute ``verify.sh`` under Job 1A ``E_strict`` isolation and emit schema-valid JSON.
+
+    Strictly validates:
+    1. ``verify.sh`` resides outside candidate code (including symlink targets).
+    2. Pre-execution hook + editable-install scan is clean (otherwise fails closed
+       WITHOUT running ``verify.sh``).
+    3. Scrubbed allowlist environment is enforced.
+    4. ``verify.sh`` runs via ``bash --noprofile --norc`` against an isolated copy
+       with ``verify.sh`` hash verified pre/post run.
+    5. ``verified_at`` rung is honest (no silent promotion; downgrade fails loudly).
+    """
+
+    started = time.monotonic()
+    profile = resolve_runner_profile(runner_profile)
+    achieved_env_rung = achieved_rung_override or profile.achieved_rung
+    if declared_rung not in RUNG_RANK:
+        raise EStrictError("INVALID_RUNG", f"invalid declared_rung {declared_rung!r}")
+    if achieved_env_rung not in RUNG_RANK:
+        raise EStrictError("INVALID_RUNG", f"invalid achieved_rung {achieved_env_rung!r}")
+
+    cand_path = pathlib.Path(candidate_dir)
+    if not cand_path.is_dir():
+        raise EStrictError("CANDIDATE_MISSING", f"candidate directory {candidate_dir} not found")
+
+    resolved_head = head_sha or _git_rev_parse(cand_path, "HEAD") or ("0" * 40)
+    resolved_tree = (
+        tree_hash
+        or _git_rev_parse(cand_path, f"{resolved_head}^{{tree}}")
+        or _directory_tree_digest_40(cand_path)
+    )
+
+    # 1. Verify script boundary check (MUST be outside candidate code).
+    script_boundary_error: str | None = None
+    script_real: pathlib.Path | None = None
+    try:
+        script_real, cand_real = assert_verify_script_outside_candidate(
+            pathlib.Path(verify_script), cand_path
+        )
+    except EStrictError as exc:
+        script_boundary_error = f"{exc.code}: {exc.message}"
+        cand_real = cand_path.resolve()
+
+    # 2. Pre-execution startup hook & editable-install scan.
+    hook_scan = scan_startup_hooks(
+        cand_real,
+        env=caller_env,
+        verify_script_path=script_real,
+        site_packages_dirs=site_packages_dirs,
+        approved_pytest_plugins=approved_pytest_plugins,
+        expected_conftest_hashes=expected_conftest_hashes,
+    )
+
+    scrubbed_env, extra_env_findings = build_scrubbed_env(
+        source_env=None,
+        extra_allowlist=extra_safe_env,
+        extra_path_entries=extra_path_entries,
+    )
+    if extra_env_findings:
+        hook_scan["findings"].extend(extra_env_findings)
+        hook_scan["clean"] = False
+
+    if script_boundary_error is not None:
+        hook_scan["findings"].append(
+            _finding("conftest.py", str(verify_script), script_boundary_error)
+        )
+        hook_scan["clean"] = False
+
+    editable_blocked = not any(
+        f["check"] == "editable_install" for f in hook_scan["findings"]
+    )
+
+    ac_results: list[dict[str, Any]] = []
+    overall_verified_at = achieved_env_rung
+
+    # Fail closed immediately if hook scan failed or script violated boundary.
+    if not hook_scan["clean"]:
+        failure_class = (
+            "VERIFY_SCRIPT_INSIDE_CANDIDATE"
+            if script_boundary_error
+            else (
+                "EDITABLE_INSTALL_BLOCKED"
+                if not editable_blocked
+                else "HOOK_SCAN_FAILED"
+            )
+        )
+        evidence_hash = canonical_sha256(hook_scan)
+        ids = list(expected_ac_ids) or ["AC-1"]
+        for ac_id in ids:
+            ac_results.append(
+                {
+                    "ac_id": ac_id,
+                    "status": "BLOCKED",
+                    "declared_rung": declared_rung,
+                    "verified_at": achieved_env_rung,
+                    "assertions_passed": 0,
+                    "assertions_failed": 1,
+                    "failure_class": failure_class,
+                    "evidence_sha256": evidence_hash,
+                }
+            )
+        return _finalize_result(
+            task_id=task_id,
+            head_sha=resolved_head,
+            tree_hash=resolved_tree,
+            verified_at=overall_verified_at,
+            hook_scan=hook_scan,
+            env_scrubbed=True,
+            editable_install_blocked=True,
+            started=started,
+            ac_results=ac_results,
+            out_path=out_path,
+        )
+
+    assert script_real is not None
+    script_sha_before = sha256_bytes(script_real.read_bytes())
+
+    # 3. Execute verify.sh strictly outside candidate repo in an ephemeral /tmp workdir.
+    temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-estrict-", dir="/tmp"))
+    try:
+        staged_candidate = temp_root / "candidate"
+        result_dir = temp_root / "oracle-result"
+        result_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            cand_real,
+            staged_candidate,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+        )
+        result_file = result_dir / "verify-ac-results.json"
+
+        run_env = dict(scrubbed_env)
+        run_env["HOME"] = str(temp_root / "home")
+        run_env["TMPDIR"] = str(temp_root / "tmp")
+        (temp_root / "home").mkdir(parents=True, exist_ok=True)
+        (temp_root / "tmp").mkdir(parents=True, exist_ok=True)
+        run_env["ORACLE_CANDIDATE_DIR"] = str(staged_candidate)
+        run_env["ORACLE_VERIFY_OUT"] = str(result_file)
+        run_env["ORACLE_TASK_ID"] = task_id
+        run_env["ORACLE_DECLARED_RUNG"] = declared_rung
+        run_env["ORACLE_ACHIEVED_RUNG"] = achieved_env_rung
+        run_env["ORACLE_RUNNER_PROFILE"] = profile.name
+
+        try:
+            proc = subprocess.run(
+                ["bash", "--noprofile", "--norc", str(script_real)],
+                cwd=str(temp_root),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            timed_out = False
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            proc = subprocess.CompletedProcess(
+                args=["bash", "--noprofile", "--norc", str(script_real)],
+                returncode=124,
+                stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+                stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
+            )
+
+        # Post-run immutability check on verify.sh.
+        script_sha_after = sha256_bytes(script_real.read_bytes())
+        if script_sha_after != script_sha_before:
+            hook_scan["findings"].append(
+                _finding(
+                    "conftest.py",
+                    str(script_real),
+                    "verify.sh was mutated during execution",
+                )
+            )
+            hook_scan["clean"] = False
+
+        raw_evidence = {
+            "returncode": proc.returncode,
+            "stdout_sha256": sha256_bytes(proc.stdout.encode("utf-8")),
+            "stderr_sha256": sha256_bytes(proc.stderr.encode("utf-8")),
+            "timed_out": timed_out,
+        }
+        default_evidence_sha = canonical_sha256(raw_evidence)
+
+        parsed_payload: Any = None
+        if result_file.is_file():
+            try:
+                parsed_payload = load_json_text(result_file.read_text(encoding="utf-8"))
+            except (OSError, StrictLoadError):
+                parsed_payload = None
+        elif proc.stdout.strip().startswith("{"):
+            try:
+                parsed_payload = load_json_text(proc.stdout)
+            except StrictLoadError:
+                parsed_payload = None
+
+        raw_ac_items: list[dict[str, Any]] = []
+        if isinstance(parsed_payload, dict) and isinstance(parsed_payload.get("ac_results"), list):
+            raw_ac_items = [
+                item for item in parsed_payload["ac_results"] if isinstance(item, dict)
+            ]
+
+        if timed_out:
+            ids = list(expected_ac_ids) or ["AC-1"]
+            for ac_id in ids:
+                ac_results.append(
+                    {
+                        "ac_id": ac_id,
+                        "status": "ERROR",
+                        "declared_rung": declared_rung,
+                        "verified_at": achieved_env_rung,
+                        "assertions_passed": 0,
+                        "assertions_failed": 1,
+                        "failure_class": "VERIFY_TIMEOUT",
+                        "evidence_sha256": default_evidence_sha,
+                    }
+                )
+        elif raw_ac_items:
+            for item in raw_ac_items:
+                ac_id = str(item.get("ac_id") or "AC-1")
+                ac_declared = str(item.get("declared_rung") or declared_rung)
+                ac_claimed = str(item.get("verified_at") or achieved_env_rung)
+                raw_status = str(item.get("status") or ("PASS" if proc.returncode == 0 else "FAIL"))
+                if raw_status not in {"PASS", "FAIL", "ERROR", "BLOCKED"}:
+                    raw_status = "ERROR"
+                try:
+                    honest_rung, rung_fc, status_override = enforce_verified_at_rung(
+                        declared_rung=ac_declared,
+                        claimed_verified_at=ac_claimed,
+                        achieved_environment_rung=achieved_env_rung,
+                    )
+                except EStrictError as exc:
+                    honest_rung = achieved_env_rung
+                    rung_fc = exc.code
+                    status_override = "ERROR"
+
+                status = status_override or raw_status
+                failure_class = rung_fc or item.get("failure_class")
+                if proc.returncode != 0 and status == "PASS":
+                    # Never allow exit != 0 to masquerade as PASS.
+                    status = "FAIL"
+                    failure_class = failure_class or "NONZERO_VERIFY_EXIT"
+                if not hook_scan["clean"]:
+                    status = "BLOCKED"
+                    failure_class = "VERIFY_SCRIPT_TAMPERED"
+
+                passed_cnt = int(item.get("assertions_passed", 1 if status == "PASS" else 0))
+                failed_cnt = int(item.get("assertions_failed", 0 if status == "PASS" else 1))
+                if status != "PASS" and failed_cnt == 0:
+                    failed_cnt = 1
+                ev_sha = str(item.get("evidence_sha256") or default_evidence_sha)
+                if not re.fullmatch(r"[0-9a-f]{64}", ev_sha):
+                    ev_sha = default_evidence_sha
+                ac_results.append(
+                    {
+                        "ac_id": ac_id,
+                        "status": status,
+                        "declared_rung": ac_declared if ac_declared in RUNG_RANK else declared_rung,
+                        "verified_at": honest_rung,
+                        "assertions_passed": max(0, passed_cnt),
+                        "assertions_failed": max(0, failed_cnt),
+                        "failure_class": str(failure_class) if failure_class else None,
+                        "evidence_sha256": ev_sha,
+                    }
+                )
+        else:
+            # Synthesize honest AC outcomes from script exit code.
+            honest_rung, rung_fc, status_override = enforce_verified_at_rung(
+                declared_rung=declared_rung,
+                claimed_verified_at=achieved_env_rung,
+                achieved_environment_rung=achieved_env_rung,
+            )
+            ids = list(expected_ac_ids) or ["AC-1"]
+            for ac_id in ids:
+                if status_override:
+                    status = status_override
+                    fc = rung_fc
+                elif proc.returncode == 0:
+                    status = "PASS"
+                    fc = None
+                else:
+                    status = "FAIL"
+                    fc = "BEHAVIORAL_ASSERTION_FAILURE"
+                ac_results.append(
+                    {
+                        "ac_id": ac_id,
+                        "status": status,
+                        "declared_rung": declared_rung,
+                        "verified_at": honest_rung,
+                        "assertions_passed": 1 if status == "PASS" else 0,
+                        "assertions_failed": 0 if status == "PASS" else 1,
+                        "failure_class": fc,
+                        "evidence_sha256": default_evidence_sha,
+                    }
+                )
+
+        # Ensure every expected AC was actually reported (no silent omissions).
+        reported_ids = {item["ac_id"] for item in ac_results}
+        for missing_ac in expected_ac_ids:
+            if missing_ac not in reported_ids:
+                ac_results.append(
+                    {
+                        "ac_id": missing_ac,
+                        "status": "FAIL",
+                        "declared_rung": declared_rung,
+                        "verified_at": achieved_env_rung,
+                        "assertions_passed": 0,
+                        "assertions_failed": 1,
+                        "failure_class": "MISSING_AC_RESULT",
+                        "evidence_sha256": default_evidence_sha,
+                    }
+                )
+
+        # Overall top-level verified_at is the lowest achieved rung across ACs
+        # (unless human_required is present, which dominates).
+        if any(item["verified_at"] == "human_required" for item in ac_results):
+            overall_verified_at = "human_required"
+        elif ac_results:
+            overall_verified_at = min(
+                (item["verified_at"] for item in ac_results),
+                key=lambda r: RUNG_RANK[r],
+            )
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+    return _finalize_result(
+        task_id=task_id,
+        head_sha=resolved_head,
+        tree_hash=resolved_tree,
+        verified_at=overall_verified_at,
+        hook_scan=hook_scan,
+        env_scrubbed=True,
+        editable_install_blocked=True,
+        started=started,
+        ac_results=ac_results,
+        out_path=out_path,
+    )
+
+
+def _finalize_result(
+    *,
+    task_id: str,
+    head_sha: str,
+    tree_hash: str,
+    verified_at: str,
+    hook_scan: dict[str, Any],
+    env_scrubbed: bool,
+    editable_install_blocked: bool,
+    started: float,
+    ac_results: list[dict[str, Any]],
+    out_path: str | pathlib.Path | None,
+) -> dict[str, Any]:
+    duration_ms = max(0, int((time.monotonic() - started) * 1000))
+    payload: dict[str, Any] = {
+        "schema_version": "2.0",
+        "task_id": task_id,
+        "head_sha": head_sha,
+        "tree_hash": tree_hash,
+        "runner_mode": "E_strict",
+        "verified_at": verified_at,
+        "hook_scan": hook_scan,
+        "env_scrubbed": env_scrubbed,
+        "editable_install_blocked": editable_install_blocked,
+        "duration_ms": duration_ms,
+        "ac_results": ac_results,
+    }
+    schema_res = validate_v2_schema("verify-result", payload)
+    if not schema_res["valid"]:
+        raise EStrictError(
+            "VERIFY_RESULT_SCHEMA_INVALID",
+            "; ".join(err["message"] for err in schema_res["errors"]),
+        )
+    if out_path is not None:
+        target = pathlib.Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(payload), encoding="utf-8", newline="\n")
+    return payload
+
+
+def e_strict_passed(result: Mapping[str, Any]) -> bool:
+    """Return True iff E_strict hook scan is clean and every AC status is PASS."""
+
+    if not result.get("env_scrubbed") or not result.get("editable_install_blocked"):
+        return False
+    hook_scan = result.get("hook_scan")
+    if not isinstance(hook_scan, Mapping) or hook_scan.get("clean") is not True:
+        return False
+    ac_results = result.get("ac_results")
+    if not isinstance(ac_results, list) or not ac_results:
+        return False
+    return all(
+        isinstance(item, Mapping) and item.get("status") == "PASS"
+        for item in ac_results
+    )

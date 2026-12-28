@@ -15,8 +15,30 @@ from .capabilities import check_unsupported_capabilities
 from .constants import VALID_LANE_CHANGE_TYPES
 from .contract_validator import validate_contract
 from .deploy import create_bless_deploy_attestation, run_deploy_check
+from .e_strict import EStrictError, e_strict_passed, run_e_strict
 from .engine_lock import EngineLockError, is_valid_pinned_sha, load_engine_lock
+from .governance import (
+    build_docs_pack,
+    calibrate_judges,
+    escalate_to_human,
+    evaluate_playbook,
+    generate_drift_report,
+    notarize_tree_hash,
+    scan_contagion,
+)
+from .journal import HostJournal, verify_journal
+from .live_uat import (
+    EgressPolicy,
+    LiveUATError,
+    ScopedEgressBroker,
+    SubprocessContainerAAdapter,
+    build_job1b_manifest,
+    run_interactive_qllm_uat,
+    run_scripted_live_cli_uat,
+    scan_prompt_injection,
+)
 from .locked_paths import GitCommandError, LockedPathError, git_show
+from .qa_check import run_qa_check
 from .projector import (
     project_public_packet,
     render_packet_markdown,
@@ -1064,6 +1086,682 @@ def static_gate_command(
         if result["passed"]:
             click.echo("OK static policy gate passed")
     if not result["passed"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("qa-check")
+@click.option("--task-id", "task_id", required=True, help="Task identifier.")
+@click.option("--verify", "verify_path", required=True, help="Path to Examiner verify.sh.")
+@click.option("--review", "review_path", required=True, help="Path to Examiner review.yaml.")
+@click.option("--skeleton", "skeleton_path", default=None, help="Optional Owner review-skeleton.yaml.")
+@click.option("--base-dir", "base_dir", required=True, help="Base repository directory (for V1 Red-on-Base).")
+@click.option("--ref-dir", "ref_dir", required=True, help="Reference implementation directory (for V2-V4, V6).")
+@click.option(
+    "--profile",
+    "runner_profile",
+    type=click.Choice(["hosted_cpu", "private_gpu", "gvisor_sandbox"]),
+    default="hosted_cpu",
+    show_default=True,
+)
+@click.option("--achieved-rung", "achieved_rung", default=None)
+@click.option("--mutant-dir", "mutant_dirs", multiple=True, help="Optional explicit V3 mutant directories.")
+@click.option("--max-auto-mutants", "max_auto_mutants", type=int, default=6, show_default=True)
+@click.option("--extra-path", "extra_paths", multiple=True, help="Extra trusted bin directories for PATH.")
+@click.option("--timeout", "timeout_seconds", type=int, default=60, show_default=True)
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def qa_check_command(
+    task_id: str,
+    verify_path: str,
+    review_path: str,
+    skeleton_path: str | None,
+    base_dir: str,
+    ref_dir: str,
+    runner_profile: str,
+    achieved_rung: str | None,
+    mutant_dirs: tuple[str, ...],
+    max_auto_mutants: int,
+    extra_paths: tuple[str, ...],
+    timeout_seconds: int,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Run Lean Oracle QA Pack (V0-V4, V6) on verify.sh + review.yaml."""
+
+    review = _load(review_path, "review")
+    if not isinstance(review, dict):
+        _exit_fail("error: review.yaml must be a mapping")
+    skeleton = _load(skeleton_path, "review-skeleton") if skeleton_path else None
+    if skeleton is not None and not isinstance(skeleton, dict):
+        _exit_fail("error: review-skeleton.yaml must be a mapping")
+
+    report = run_qa_check(
+        task_id=task_id,
+        verify_script=verify_path,
+        review=review,
+        base_dir=base_dir,
+        reference_dir=ref_dir,
+        review_skeleton=skeleton,
+        runner_profile=runner_profile,
+        achieved_rung_override=achieved_rung,
+        explicit_mutant_dirs=mutant_dirs,
+        max_auto_mutants=max_auto_mutants,
+        extra_path_entries=extra_paths,
+        timeout_seconds=timeout_seconds,
+        out_path=out_path,
+    )
+    if as_json:
+        click.echo(dump_json(report), nl=False)
+    else:
+        for item in report["violations"]:
+            click.echo(f"VIOLATION [{item['stage']}] {item['code']}: {item['message']}")
+        for item in report["insufficient_evidence"]:
+            click.echo(f"INSUFFICIENT_EVIDENCE [{item['stage']}] {item['code']}: {item['message']}")
+        if report["passed"]:
+            click.echo("OK qa-check passed (V0-V4, V6)")
+    if report["status"] == "VIOLATION":
+        raise click.exceptions.Exit(1)
+    if report["status"] == "INSUFFICIENT_EVIDENCE":
+        raise click.exceptions.Exit(2)
+
+
+@cli.command("pack-docs")
+@click.option("--source", "sources", multiple=True, required=True, help="Approved local doc file or directory.")
+@click.option("--root", "root_dir", default=None, help="Root directory for deterministic relative paths.")
+@click.option("--max-tokens", "max_tokens", type=int, default=16000, show_default=True)
+@click.option("--truncate", is_flag=True, default=False, help="Deterministically truncate on token cap.")
+@click.option("--out-manifest", "out_manifest", default=None)
+@click.option("--out-bundle", "out_bundle", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def pack_docs_command(
+    sources: tuple[str, ...],
+    root_dir: str | None,
+    max_tokens: int,
+    truncate: bool,
+    out_manifest: str | None,
+    out_bundle: str | None,
+    as_json: bool,
+) -> None:
+    """Build deterministic, SHA-256-pinned, token-capped Builder Docs Pack."""
+
+    try:
+        manifest = build_docs_pack(
+            sources,
+            root_dir=root_dir,
+            max_tokens=max_tokens,
+            truncate=truncate,
+            out_manifest=out_manifest,
+            out_bundle=out_bundle,
+        )
+    except (OSError, ValueError) as exc:
+        _exit_fail(f"error: {exc}")
+    if as_json:
+        click.echo(dump_json(manifest), nl=False)
+    else:
+        click.echo(
+            f"OK docs pack built ({len(manifest['entries'])} files, "
+            f"{manifest['total_tokens']}/{manifest['max_tokens']} tokens, "
+            f"sha256={manifest['pack_sha256'][:16]}...)"
+        )
+
+
+@cli.command("calibrate-judges")
+@click.option("--dataset", "dataset_path", default=None, help="YAML/JSON with 'train' and 'holdout' lists.")
+@click.option("--train", "train_path", default=None, help="Separate train cases YAML/JSON.")
+@click.option("--holdout", "holdout_path", default=None, help="Separate holdout cases YAML/JSON.")
+@click.option("--min-holdout-f1", "min_f1", type=float, default=0.85, show_default=True)
+@click.option("--max-false-approve", "max_fa", type=float, default=0.10, show_default=True)
+@click.option("--max-instability", "max_instability", type=float, default=0.05, show_default=True)
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def calibrate_judges_command(
+    dataset_path: str | None,
+    train_path: str | None,
+    holdout_path: str | None,
+    min_f1: float,
+    max_fa: float,
+    max_instability: float,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Calibrate Job 2 blind Reviewer panel on a 20/10 train/holdout split."""
+
+    if dataset_path:
+        data = _load(dataset_path, "calibration dataset")
+        if not isinstance(data, dict):
+            _exit_fail("error: calibration dataset must be a mapping with 'train' and 'holdout'")
+        train_cases = data.get("train") or []
+        holdout_cases = data.get("holdout") or []
+    elif train_path and holdout_path:
+        train_cases = _load(train_path, "train split")
+        holdout_cases = _load(holdout_path, "holdout split")
+    else:
+        _exit_fail("error: provide --dataset or both --train and --holdout")
+
+    if not isinstance(train_cases, list) or not isinstance(holdout_cases, list):
+        _exit_fail("error: train and holdout splits must be lists")
+
+    report = calibrate_judges(
+        train_cases=train_cases,
+        holdout_cases=holdout_cases,
+        min_holdout_f1=min_f1,
+        max_holdout_false_approve_rate=max_fa,
+        max_instability_rate=max_instability,
+        out_path=out_path,
+    )
+    if as_json:
+        click.echo(dump_json(report), nl=False)
+    else:
+        for item in report["violations"]:
+            click.echo(f"FAIL {item['code']}: {item['message']}")
+        if report["promoted"]:
+            click.echo(
+                f"OK judges calibrated (holdout F1={report['holdout_metrics']['f1']}, "
+                f"FA={report['holdout_metrics']['false_approve_rate']})"
+            )
+    if not report["promoted"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("playbook-test")
+@click.option("--cards", "cards_path", required=True, help="RAG B playbook cards YAML/JSON.")
+@click.option("--ablation", "ablation_path", required=True, help="Holdout ablation results YAML/JSON.")
+@click.option("--now", "now_utc", default=None, help="Optional fixed ISO-8601 UTC timestamp.")
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def playbook_test_command(
+    cards_path: str,
+    ablation_path: str,
+    now_utc: str | None,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Evaluate RAG B cards (<=40, <=90d TTL) via holdout ablation."""
+
+    raw_cards = _load(cards_path, "playbook cards")
+    cards = raw_cards.get("cards", []) if isinstance(raw_cards, dict) else raw_cards
+    raw_ablation = _load(ablation_path, "holdout ablation")
+    ablation = raw_ablation.get("tasks", []) if isinstance(raw_ablation, dict) else raw_ablation
+    if not isinstance(cards, list) or not isinstance(ablation, list):
+        _exit_fail("error: cards and ablation must be lists")
+
+    report = evaluate_playbook(
+        cards=cards,
+        holdout_ablation=ablation,
+        now_utc=now_utc,
+        out_path=out_path,
+    )
+    if as_json:
+        click.echo(dump_json(report), nl=False)
+    else:
+        for item in report["violations"]:
+            click.echo(f"FAIL {item['code']}: {item['message']}")
+        if report["approved"]:
+            click.echo(
+                f"OK playbook approved ({report['card_count']}/40 cards, "
+                f"lift={report['ablation']['lift']:+.4f}, regressions=0)"
+            )
+    if not report["approved"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("scan-contagion")
+@click.option("--cards", "cards_path", default=None, help="Optional RAG B cards YAML/JSON.")
+@click.option("--prompt", "prompt_paths", multiple=True, help="Prompt text file(s) to scan.")
+@click.option("--artifact", "artifact_paths", multiple=True, help="Job 1B/Job 2 JSON/YAML artifact(s).")
+@click.option("--forbidden-term", "forbidden_terms", multiple=True, help="Extra canary/leakage terms.")
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def scan_contagion_command(
+    cards_path: str | None,
+    prompt_paths: tuple[str, ...],
+    artifact_paths: tuple[str, ...],
+    forbidden_terms: tuple[str, ...],
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Audit RAG B cards, prompts, and Job 1B/2 artifacts for contagion & drift."""
+
+    cards: list[Any] = []
+    if cards_path:
+        loaded = _load(cards_path, "playbook cards")
+        cards = loaded.get("cards", []) if isinstance(loaded, dict) else loaded
+        if not isinstance(cards, list):
+            _exit_fail("error: cards must be a list")
+
+    prompts: dict[str, str] = {}
+    for p in prompt_paths:
+        try:
+            prompts[pathlib.Path(p).name] = pathlib.Path(p).read_text(encoding="utf-8")
+        except OSError as exc:
+            _exit_fail(f"error: could not read prompt {p!r}: {exc}")
+
+    artifacts: dict[str, Any] = {}
+    for p in artifact_paths:
+        artifacts[pathlib.Path(p).name] = _load(p, "artifact")
+
+    report = scan_contagion(
+        cards=cards,
+        prompts=prompts,
+        artifacts=artifacts,
+        forbidden_terms=forbidden_terms,
+        out_path=out_path,
+    )
+    if as_json:
+        click.echo(dump_json(report), nl=False)
+    else:
+        for item in report["findings"]:
+            click.echo(f"FAIL {item['category']} ({item['rule']}) [{item['source']}]")
+        if report["clean"]:
+            click.echo("OK contagion scan clean")
+    if not report["clean"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("drift-report")
+@click.option("--runs", "runs_path", required=True, help="Historical run summaries YAML/JSON.")
+@click.option("--cards", "cards_path", default=None, help="Optional RAG B cards YAML/JSON.")
+@click.option("--now", "now_utc", default=None)
+@click.option("--strict", is_flag=True, default=False, help="Exit non-zero on WARNING as well as CRITICAL_DRIFT.")
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def drift_report_command(
+    runs_path: str,
+    cards_path: str | None,
+    now_utc: str | None,
+    strict: bool,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Emit longitudinal verification drift & risk-tier audit report."""
+
+    raw_runs = _load(runs_path, "runs")
+    runs = raw_runs.get("runs", []) if isinstance(raw_runs, dict) else raw_runs
+    if not isinstance(runs, list):
+        _exit_fail("error: runs must be a list")
+
+    cards: list[Any] = []
+    if cards_path:
+        loaded = _load(cards_path, "cards")
+        cards = loaded.get("cards", []) if isinstance(loaded, dict) else loaded
+        if not isinstance(cards, list):
+            _exit_fail("error: cards must be a list")
+
+    report = generate_drift_report(
+        runs=runs,
+        cards=cards,
+        now_utc=now_utc,
+        out_path=out_path,
+    )
+    if as_json:
+        click.echo(dump_json(report), nl=False)
+    else:
+        for alert in report["alerts"]:
+            click.echo(f"{alert['severity']} {alert['code']}: {alert['message']}")
+        click.echo(f"STATUS {report['status']} ({report['runs_analyzed']} runs)")
+    if report["status"] == "CRITICAL_DRIFT" or (strict and report["status"] == "WARNING"):
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("escalate")
+@click.option("--task-id", "task_id", required=True)
+@click.option("--blocker", "blocker", required=True)
+@click.option("--progress", "progress", required=True)
+@click.option("--verification-status", "verification_status", required=True)
+@click.option("--journal", "journal_path", default=None, help="Optional host journal to freeze.")
+@click.option("--journal-key", "journal_key", default=None)
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def escalate_command(
+    task_id: str,
+    blocker: str,
+    progress: str,
+    verification_status: str,
+    journal_path: str | None,
+    journal_key: str | None,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Auto-stopping escalate_to_human: freezes journal & exits 0 with zero penalty."""
+
+    journal_obj: HostJournal | None = None
+    if journal_path and journal_key:
+        journal_obj = HostJournal(journal_path, task_id=task_id, secret_key=journal_key)
+    try:
+        packet = escalate_to_human(
+            blocker=blocker,
+            progress=progress,
+            verification_status=verification_status,
+            task_id=task_id,
+            journal=journal_obj,
+            out_path=out_path,
+            raise_stop=False,
+        )
+    except ValueError as exc:
+        _exit_fail(f"error: {exc}")
+    if as_json:
+        click.echo(dump_json(packet), nl=False)
+    else:
+        click.echo(f"ESCALATED task={task_id} penalty=0 terminated=True")
+
+
+@cli.command("e-strict")
+@click.option("--task-id", "task_id", required=True)
+@click.option("--candidate", "candidate_dir", required=True)
+@click.option("--verify", "verify_script", required=True)
+@click.option("--declared-rung", "declared_rung", default="cpu_software_gl", show_default=True)
+@click.option(
+    "--profile",
+    "runner_profile",
+    type=click.Choice(["hosted_cpu", "private_gpu", "gvisor_sandbox"]),
+    default="hosted_cpu",
+    show_default=True,
+)
+@click.option("--achieved-rung", "achieved_rung", default=None)
+@click.option("--ac-id", "ac_ids", multiple=True)
+@click.option("--extra-path", "extra_paths", multiple=True)
+@click.option("--timeout", "timeout_seconds", type=int, default=120, show_default=True)
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def e_strict_command(
+    task_id: str,
+    candidate_dir: str,
+    verify_script: str,
+    declared_rung: str,
+    runner_profile: str,
+    achieved_rung: str | None,
+    ac_ids: tuple[str, ...],
+    extra_paths: tuple[str, ...],
+    timeout_seconds: int,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Run Job 1A deterministic E_strict verifier outside candidate code."""
+
+    try:
+        result = run_e_strict(
+            task_id=task_id,
+            candidate_dir=candidate_dir,
+            verify_script=verify_script,
+            declared_rung=declared_rung,
+            runner_profile=runner_profile,
+            achieved_rung_override=achieved_rung,
+            extra_path_entries=extra_paths,
+            expected_ac_ids=ac_ids,
+            timeout_seconds=timeout_seconds,
+            out_path=out_path,
+        )
+    except (EStrictError, ValueError) as exc:
+        _exit_fail(f"error: {exc}")
+    if as_json:
+        click.echo(dump_json(result), nl=False)
+    else:
+        passed = e_strict_passed(result)
+        click.echo(
+            f"{'OK' if passed else 'FAIL'} E_strict verified_at={result['verified_at']} "
+            f"hook_clean={result['hook_scan']['clean']}"
+        )
+    if not e_strict_passed(result):
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("journal-verify")
+@click.option("--journal", "journal_path", required=True)
+@click.option("--key", "secret_key", required=True)
+@click.option("--task-id", "task_id", default=None)
+@click.option("--tree-hash", "tree_hash", default=None)
+@click.option("--repo", "repo_dir", default=None)
+@click.option("--base", "base_sha", default=None)
+@click.option("--head", "head_sha", default=None)
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def journal_verify_command(
+    journal_path: str,
+    secret_key: str,
+    task_id: str | None,
+    tree_hash: str | None,
+    repo_dir: str | None,
+    base_sha: str | None,
+    head_sha: str | None,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Verify host-signed cumulative journal and detect reverted ghost edits."""
+
+    report = verify_journal(
+        journal_path,
+        secret_key=secret_key,
+        expected_task_id=task_id,
+        expected_tree_hash=tree_hash,
+        repo_dir=repo_dir,
+        base_sha=base_sha,
+        head_sha=head_sha,
+    )
+    if out_path:
+        _write_text(out_path, dump_json(report))
+    if as_json:
+        click.echo(dump_json(report), nl=False)
+    else:
+        for item in report["violations"]:
+            click.echo(f"FAIL {item['code']}: {item['message']}")
+        if report["valid"]:
+            click.echo(
+                f"OK journal verified ({report['entry_count']} entries, "
+                f"attempts={report['attempts']}, ghost_edits=0)"
+            )
+    if not report["valid"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("live-uat")
+@click.option("--manifest", "spec_path", required=True, help="Job 1B dynamic UAT specification YAML/JSON.")
+@click.option("--owner-key", "owner_key", default=None, help="Owner key for verifying signed waivers.")
+@click.option("--host-key", "host_key", default=None, help="Host key for signing the evidence bundle.")
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def live_uat_command(
+    spec_path: str,
+    owner_key: str | None,
+    host_key: str | None,
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Run Job 1B dynamic live UAT (0 Vault/Judge keys, 0 PASS authority)."""
+
+    spec = _load(spec_path, "live-uat spec")
+    if not isinstance(spec, dict):
+        _exit_fail("error: live-uat spec must be a mapping")
+
+    env = dict(os.environ)
+    if isinstance(spec.get("env"), dict):
+        env.update({str(k): str(v) for k, v in spec["env"].items()})
+
+    ac_evidences: list[dict[str, Any]] = list(spec.get("ac_evidences") or [])
+    base_dir = pathlib.Path(spec_path).resolve().parent
+
+    try:
+        for mode_cfg in spec.get("modes") or []:
+            if not isinstance(mode_cfg, dict):
+                continue
+            mode = mode_cfg.get("mode")
+            if mode == "scripted_live_cli":
+                cwd = pathlib.Path(mode_cfg.get("cwd") or base_dir)
+                if not cwd.is_absolute():
+                    cwd = (base_dir / cwd).resolve()
+                ac_evidences.append(
+                    run_scripted_live_cli_uat(
+                        steps=mode_cfg.get("steps") or [],
+                        cwd=cwd,
+                        declared_rung=str(mode_cfg.get("declared_rung") or "live_sandbox"),
+                        achieved_rung=str(mode_cfg.get("achieved_rung") or "live_sandbox"),
+                        env=env,
+                    )
+                )
+            elif mode == "live_net_or_api":
+                policy_cfg = mode_cfg.get("policy") or {}
+                policy = EgressPolicy(
+                    allowed_hosts=tuple(policy_cfg.get("allowed_hosts") or ()),
+                    allowed_verbs=tuple(policy_cfg.get("allowed_verbs") or ("GET", "POST")),
+                    allowed_ports=tuple(int(p) for p in (policy_cfg.get("allowed_ports") or (80, 443))),
+                    max_requests=int(policy_cfg.get("max_requests") or 20),
+                    allow_loopback_for_sandbox=bool(
+                        policy_cfg.get("allow_loopback_for_sandbox", False)
+                    ),
+                )
+                broker = ScopedEgressBroker(policy, env=env)
+                for req in mode_cfg.get("requests") or []:
+                    broker.request(
+                        req["method"],
+                        req["url"],
+                        headers=req.get("headers"),
+                        body=req.get("body"),
+                    )
+                delta = broker.causal_wire_delta()
+                ac_evidences.append(
+                    {
+                        "mode": "live_net_or_api",
+                        "pass_authority": False,
+                        "verdict_authority": "EVIDENCE_ONLY",
+                        "vault_keys_present": False,
+                        "judge_keys_present": False,
+                        "declared_rung": str(mode_cfg.get("declared_rung") or "live_sandbox"),
+                        "verified_at": "live_sandbox",
+                        "rung_failure_class": None,
+                        "prompt_injection_alerts": broker.injection_alerts,
+                        "wire_log": broker.wire_log,
+                        **delta,
+                    }
+                )
+            elif mode == "interactive_qllm_video":
+                cmd = [str(x) for x in (mode_cfg.get("sut_command") or [])]
+                if not cmd:
+                    _exit_fail("error: interactive_qllm_video requires sut_command")
+                cwd = pathlib.Path(mode_cfg.get("cwd") or base_dir)
+                if not cwd.is_absolute():
+                    cwd = (base_dir / cwd).resolve()
+                scripted_actions = list(mode_cfg.get("scripted_intents") or [])
+
+                class _PlanAdapter:
+                    def plan_next_action(self, obs, turn, allowed):
+                        if turn - 1 < len(scripted_actions):
+                            act = dict(scripted_actions[turn - 1])
+                            act["turn_index"] = turn
+                            return act
+                        return {
+                            "turn_index": turn,
+                            "action_type": "stop",
+                            "target": "",
+                            "parameters": {},
+                            "rationale": "scripted plan complete",
+                        }
+
+                sut = SubprocessContainerAAdapter(
+                    cmd,
+                    cwd=cwd,
+                    rung=str(mode_cfg.get("achieved_rung") or "cpu_software_gl"),
+                )
+                try:
+                    ac_evidences.append(
+                        run_interactive_qllm_uat(
+                            container_a=sut,
+                            container_b=_PlanAdapter(),
+                            declared_rung=str(mode_cfg.get("declared_rung") or "cpu_software_gl"),
+                            seed=int(mode_cfg.get("seed", 1337)),
+                            fixed_timestep_ms=int(mode_cfg.get("fixed_timestep_ms", 16)),
+                            max_turns=int(mode_cfg.get("max_turns", 25)),
+                            env=env,
+                        )
+                    )
+                finally:
+                    sut.close()
+            elif mode == "prompt_injection_scan":
+                scan = scan_prompt_injection(mode_cfg.get("payload", ""), source="cli_live_uat")
+                if scan["quarantined"]:
+                    raise LiveUATError("PROMPT_INJECTION_QUARANTINED", "prompt injection detected")
+
+        manifest = build_job1b_manifest(
+            task_id=str(spec.get("task_id") or "TASK-LIVE-UAT"),
+            change_type=str(spec.get("change_type") or "feature"),
+            head_sha=str(spec.get("head_sha") or ("0" * 40)),
+            tree_hash=str(spec.get("tree_hash") or ("0" * 40)),
+            ac_evidences=ac_evidences,
+            env=env,
+            skip_requested=bool(spec.get("skip_requested", False)),
+            owner_waiver=spec.get("owner_waiver"),
+            owner_secret_key=owner_key,
+            host_evidence_key=host_key,
+            out_path=out_path,
+        )
+    except LiveUATError as exc:
+        _exit_fail(f"FAIL {exc.code}: {exc.message}")
+
+    if as_json:
+        click.echo(dump_json(manifest), nl=False)
+    else:
+        for item in manifest["violations"]:
+            click.echo(f"FAIL {item['code']}: {item['message']}")
+        if manifest["evidence_bundle_valid"]:
+            click.echo(
+                f"OK Job 1B evidence recorded (pass_authority=False, "
+                f"verified_at={manifest['verified_at']}, modes={len(manifest['ac_evidences'])})"
+            )
+    if not manifest["evidence_bundle_valid"]:
+        raise click.exceptions.Exit(1)
+
+
+@cli.command("notary")
+@click.option("--task-id", "task_id", required=True)
+@click.option("--head", "head_sha", required=True)
+@click.option("--key", "notary_key", required=True)
+@click.option("--repo", "repo_dir", default=None)
+@click.option("--tree-hash", "tree_hash", default=None)
+@click.option("--artifact", "artifact_specs", multiple=True, required=True, help="name=path JSON/YAML artifact.")
+@click.option("--out", "out_path", default=None)
+@click.option("--json", "as_json", is_flag=True, default=False)
+def notary_command(
+    task_id: str,
+    head_sha: str,
+    notary_key: str,
+    repo_dir: str | None,
+    tree_hash: str | None,
+    artifact_specs: tuple[str, ...],
+    out_path: str | None,
+    as_json: bool,
+) -> None:
+    """Job 3 deterministic tree-hash notary (signed attestation only; zero green badge)."""
+
+    artifacts: dict[str, Any] = {}
+    for spec in artifact_specs:
+        if "=" not in spec:
+            _exit_fail(f"error: --artifact expects name=path, got {spec!r}")
+        name, path = spec.split("=", 1)
+        loaded = _load(path, f"artifact {name}")
+        if not isinstance(loaded, dict):
+            _exit_fail(f"error: artifact {name!r} must be a mapping")
+        artifacts[name] = loaded
+
+    try:
+        attestation = notarize_tree_hash(
+            task_id=task_id,
+            head_sha=head_sha,
+            notary_secret_key=notary_key,
+            artifacts=artifacts,
+            repo_dir=repo_dir,
+            expected_tree_hash=tree_hash,
+            out_path=out_path,
+        )
+    except (RuntimeError, ValueError) as exc:
+        _exit_fail(f"error: {exc}")
+    if as_json:
+        click.echo(dump_json(attestation), nl=False)
+    else:
+        for mismatch in attestation["mismatches"]:
+            click.echo(f"FAIL {mismatch}")
+        if attestation["valid"]:
+            click.echo(
+                f"OK notarized tree_hash={attestation['tree_hash']} green_badge=False"
+            )
+    if not attestation["valid"]:
         raise click.exceptions.Exit(1)
 
 

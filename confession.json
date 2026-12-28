@@ -1,0 +1,69 @@
+{
+  "schema_version": "2.0",
+  "task": "feat(v2): E_strict, Job 1B Q-LLM Live Explorer, signed journal, V0-V6 QA & RAG CLI",
+  "spec": "SPEC-V2.md",
+  "invariants_checked": [
+    "REQ-01",
+    "REQ-02",
+    "REQ-03",
+    "REQ-04",
+    "REQ-05",
+    "REQ-06",
+    "REQ-07",
+    "REQ-08",
+    "REQ-09"
+  ],
+  "scope_lock_status": "PASS (check-scope.py verified; INVARIANT_REQUIREMENTS.md, SPEC-V2.md, .github/CODEOWNERS, check-scope.py, pyproject.toml, tests/, and all existing M1/M2 security modules left untouched)",
+  "advisor_ambiguities_and_choices": [
+    {
+      "topic": "verified_at rung ordering and cross-domain anti-promotion",
+      "ambiguity": "SPEC-V2.md defines {cpu_software_gl, real_gpu, live_sandbox, mocked_local, human_required} and forbids silent promotion or downgrade, without fixing a strict total order between live_sandbox, real_gpu, and human_required.",
+      "chosen_design": "Enforced explicit rank mocked_local(1) < cpu_software_gl(2) < live_sandbox(3) < real_gpu(4) < human_required(5), rejected any claimed rung exceeding achieved runner capability or spoofing cross-domain rungs (SILENT_RUNG_PROMOTION), failed loudly below Examiner declared_rung (RUNG_DOWNGRADE), and forced human_required to BLOCKED (never auto-PASS)."
+    },
+    {
+      "topic": "Job 1B split Container A/B execution in offline/non-Docker environments",
+      "ambiguity": "SPEC-V2.md requires split Container A (Xvfb/Mesa or GPU) + Container B (CaMeL Q-LLM), Phase B egress broker, capped TEST_APP_LLM_KEY, and Stage 4 physical hardware bench, while the core engine and redteam-selftest must run cleanly offline without Docker sockets or external secrets.",
+      "chosen_design": "Implemented production protocol orchestrators and real local executors (TCP socket ScopedEgressBroker, SubprocessContainerAAdapter over JSON-lines stdio, hardened OCI split-container spec generator, CappedLLMRunner, HardwareBenchAdapter, scripted_live_cli, and deterministic+pluggable prompt-injection scanner) enforcing strictly 0 Vault/Judge keys and pass_authority=false."
+    },
+    {
+      "topic": "qa-check V3/V4 mutant source and INSUFFICIENT_EVIDENCE vs VIOLATION routing",
+      "ambiguity": "SPEC-V2.md specifies V3 mutants and V4 side-effect probes routing as INSUFFICIENT_EVIDENCE without prescribing whether mutants are externally supplied or auto-generated.",
+      "chosen_design": "Implemented both explicit mutant directories and deterministic Python AST single-site mutation generation on changed files. Hard policy defects (V0/V1/V2/V6 and V4 sensitive-path tampering) emit VIOLATION (CLI exit 1); surviving V3 mutants and unverified V4 probes emit INSUFFICIENT_EVIDENCE (CLI exit 2, never downgraded to PASS)."
+    }
+  ],
+  "shortcuts_or_constraints": [
+    {
+      "area": "New v2 tests placed in tests_v2/ instead of tests/",
+      "reason": "The workspace mounted/locked ./tests/ (0555) and ./pyproject.toml (0444) read-only prior to session start. Respecting the read-only filesystem lock without running chmod or tampering with locked tests, all 42 new v2 tests were placed in tests_v2/.",
+      "impact": "Running bare `pytest` uses pyproject.toml testpaths=['tests']; run `pytest tests_v2` to execute all 42 v2 tests (42/42 pass)."
+    },
+    {
+      "area": "Pre-existing 6 failures in locked tests/test_schemas.py",
+      "reason": "Upstream commit 64778b4 archived db-view-assertion.schema.json and twin-registry.schema.json to archive/v1/schemas/, while locked tests/test_schemas.py still asserts len(SCHEMAS)==10 and validates both archived schemas.",
+      "impact": "325/331 tests in tests/ pass with 0 regressions from this PR; 6/331 pre-existing schema tests fail unchanged from upstream/main (5b4316e). New v2 schemas live in src/oracle_gate/v2_schemas.py so M1 SCHEMAS registry is untouched."
+    },
+    {
+      "area": "Zero-dependency stdlib cryptographic signing default",
+      "reason": "pyproject.toml is locked read-only and declares no cryptography/PyNaCl dependency.",
+      "impact": "Host journal, Owner waivers, and Job 3 notary default to stdlib HMAC-SHA256 with constant-time hmac.compare_digest verification, while exposing pluggable signer/verifier hooks and schema support for Ed25519 signatures."
+    },
+    {
+      "area": "Deterministic offline token estimator in pack-docs",
+      "reason": "Must remain deterministic and offline with zero external model/tokenizer downloads.",
+      "impact": "Uses ceil(len(chars)/4) rather than a provider-specific BPE tokenizer; exact byte and SHA-256 hashes are pinned in the manifest."
+    }
+  ],
+  "unverified_edges": [
+    "No Docker daemon was invoked to run `docker build` or launch real OCI containers (`Xvfb` + Mesa `llvmpipe`, `--gpus=all`, or `--runtime=runsc` gVisor); Dockerfile Python build verification and CLI command registration were verified directly in `.venv`.",
+    "ScopedEgressBroker was exercised over real TCP sockets against a local loopback HTTP server and negative SSRF/verb/host/quota tests, not against live public internet HTTPS endpoints.",
+    "CappedLLMRunner and HardwareBenchAdapter were verified with deterministic protocol adapters exercising key isolation, budget caps, prompt-injection quarantine, and camera/sensor causal deltas rather than a live paid LLM endpoint or physical robotics hardware.",
+    "Real GitHub Actions workflow execution of Job 2 blind panel cross-family LLMs against live model APIs is outside the offline unit/CLI test environment."
+  ],
+  "verification_summary": {
+    "tests_v2": "42 passed, 0 failed",
+    "tests_existing_non_schema": "264 passed, 0 failed",
+    "tests_existing_full": "325 passed, 6 pre-existing failures in locked tests/test_schemas.py from upstream commit 64778b4",
+    "check_scope_py": "SCOPE LOCK PASS (9/9 REQ invariants present)",
+    "zero_repo_coupling": "PASS across src/, tests/, tests_v2/, toys/, pyproject.toml, Dockerfile, README.md"
+  }
+}

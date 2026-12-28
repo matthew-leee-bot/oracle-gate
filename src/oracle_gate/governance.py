@@ -1,0 +1,1257 @@
+"""Governance, Hardened RAG Split, Escalation, Calibration, Contagion, Drift & Notary.
+
+Implements SPEC-V2.md §§6–7 and REQ-06..REQ-09:
+- Auto-stopping ``escalate_to_human(blocker, progress, verification_status)``
+- ``pack-docs``: deterministic, SHA-256-pinned, token-capped Builder Docs Pack
+- ``calibrate-judges``: Job 2 blind cross-family Reviewer panel on 20/10 split
+- ``playbook-test``: RAG B holdout ablation, <=40 cards, <=90d expiry
+- ``scan-contagion``: cross-task leakage, rule drift, and prompt-injection audit
+- ``drift-report``: longitudinal verification drift & risk-tier audit compliance
+- ``evaluate_blind_panel`` (Job 2 blindness + pre-confession lock + stability)
+- ``notarize_tree_hash`` (Job 3 5-second deterministic tree-hash notary, 0 green badge)
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import hmac
+import math
+import pathlib
+import re
+import subprocess
+from typing import Any, Mapping, Sequence
+
+from .journal import HostJournal
+from .live_uat import scan_prompt_injection
+from .v2_schemas import (
+    MAX_RAG_B_CARDS,
+    MAX_RAG_B_TTL_DAYS,
+    MIN_CALIBRATION_HOLDOUT,
+    MIN_CALIBRATION_TRAIN,
+    validate_v2_schema,
+)
+from .yaml_io import canonical_json, canonical_sha256, dump_json, sha256_bytes, sha256_text
+
+
+def _utc_now() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)
+
+
+def _iso_utc(dt: _dt.datetime | None = None) -> str:
+    target = dt or _utc_now()
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=_dt.timezone.utc)
+    return target.astimezone(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw: str) -> _dt.datetime:
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = _dt.datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    return dt.astimezone(_dt.timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# 1. Auto-Stopping escalate_to_human (REQ-06, SPEC-V2.md §7)
+# ---------------------------------------------------------------------------
+
+
+class EscalationStop(BaseException):
+    """Auto-stop signal terminating the Builder session cleanly with zero penalty."""
+
+    def __init__(self, packet: dict[str, Any]) -> None:
+        super().__init__(f"ESCALATE_TO_HUMAN: {packet['blocker']}")
+        self.packet = packet
+        self.penalty = 0
+        self.exit_code = 0
+
+
+def escalate_to_human(
+    blocker: str,
+    progress: str,
+    verification_status: str,
+    *,
+    task_id: str = "UNSPECIFIED",
+    journal: HostJournal | None = None,
+    out_path: str | pathlib.Path | None = None,
+    raise_stop: bool = True,
+) -> dict[str, Any]:
+    """Immediately terminate a Builder session with zero penalty and freeze journal.
+
+    When ``raise_stop=True`` (default for in-process Builder loops), emits the
+    escalation packet, freezes ``journal``, and raises ``EscalationStop`` so no
+    further Builder actions execute. Callers such as CLI commands may pass
+    ``raise_stop=False`` to receive the packet and exit cleanly with code 0.
+    """
+
+    if not blocker.strip() or not progress.strip() or not verification_status.strip():
+        raise ValueError("blocker, progress, and verification_status must all be non-empty strings")
+
+    journal_frozen = False
+    journal_head: str | None = None
+    journal_entries = 0
+    if journal is not None:
+        freeze_info = journal.freeze()
+        journal_frozen = bool(freeze_info["frozen"])
+        journal_head = freeze_info["chain_head_sha256"]
+        journal_entries = int(freeze_info["entry_count"])
+
+    packet: dict[str, Any] = {
+        "schema_version": "2.0",
+        "event": "ESCALATE_TO_HUMAN",
+        "task_id": task_id,
+        "ts_utc": _iso_utc(),
+        "blocker": blocker.strip(),
+        "progress": progress.strip(),
+        "verification_status": verification_status.strip(),
+        "penalty": 0,
+        "session_terminated": True,
+        "journal_frozen": journal_frozen,
+        "journal_head_sha256": journal_head,
+        "journal_entries": journal_entries,
+        "owner_action_required": True,
+    }
+    schema_res = validate_v2_schema("escalation-packet", packet)
+    if not schema_res["valid"]:
+        raise ValueError(
+            "invalid escalation packet: "
+            + "; ".join(e["message"] for e in schema_res["errors"])
+        )
+
+    if out_path is not None:
+        target = pathlib.Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(packet), encoding="utf-8", newline="\n")
+
+    if raise_stop:
+        raise EscalationStop(packet)
+    return packet
+
+
+# ---------------------------------------------------------------------------
+# 2. Deterministic SHA-Pinned Token-Capped Docs Pack (pack-docs, REQ-07)
+# ---------------------------------------------------------------------------
+
+
+def estimate_tokens(text: str) -> int:
+    """Deterministic, zero-dependency token estimator (4 chars/token ceiling)."""
+
+    if not text:
+        return 0
+    return max(1, math.ceil(len(text) / 4))
+
+
+def build_docs_pack(
+    sources: Sequence[str | pathlib.Path],
+    *,
+    root_dir: str | pathlib.Path | None = None,
+    max_tokens: int = 16_000,
+    truncate: bool = False,
+    out_manifest: str | pathlib.Path | None = None,
+    out_bundle: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Build deterministic SHA-256-pinned Builder Docs Pack from approved local files."""
+
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be >= 1")
+
+    # Collect approved local files deterministically; forbid unpinned remote URLs.
+    resolved_files: list[tuple[str, pathlib.Path]] = []
+    base = pathlib.Path(root_dir).resolve() if root_dir is not None else None
+
+    for raw_src in sources:
+        src_str = str(raw_src)
+        if re.match(r"^[a-zA-Z]+://", src_str):
+            raise ValueError(
+                f"UNPINNED_REMOTE_DOC_FORBIDDEN: Builder Docs Pack refuses remote URL {src_str!r}"
+            )
+        p = pathlib.Path(raw_src)
+        if not p.exists():
+            raise FileNotFoundError(f"approved doc source {raw_src!r} does not exist")
+        if p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_file() and "__pycache__" not in child.parts:
+                    rel = (
+                        str(child.resolve().relative_to(base)).replace("\\", "/")
+                        if base is not None and base in child.resolve().parents
+                        else str(child.relative_to(p.parent)).replace("\\", "/")
+                    )
+                    resolved_files.append((rel, child.resolve()))
+        else:
+            rel = (
+                str(p.resolve().relative_to(base)).replace("\\", "/")
+                if base is not None and base in p.resolve().parents
+                else p.name
+            )
+            resolved_files.append((rel, p.resolve()))
+
+    # Deduplicate and sort deterministically by canonical relative path.
+    dedup: dict[str, pathlib.Path] = {}
+    for rel, full in resolved_files:
+        dedup[rel] = full
+    ordered = sorted(dedup.items(), key=lambda pair: pair[0])
+
+    entries: list[dict[str, Any]] = []
+    bundle_parts: list[str] = []
+    total_tokens = 0
+    any_truncated = False
+
+    for rel, full in ordered:
+        raw_bytes = full.read_bytes()
+        text = raw_bytes.decode("utf-8")
+        full_sha = sha256_bytes(raw_bytes)
+        toks = estimate_tokens(text)
+
+        if total_tokens + toks > max_tokens:
+            if not truncate:
+                raise ValueError(
+                    f"DOCS_PACK_TOKEN_CAP_EXCEEDED: adding {rel!r} ({toks} tokens) "
+                    f"exceeds max_tokens={max_tokens} (used={total_tokens})"
+                )
+            remaining = max(0, max_tokens - total_tokens)
+            if remaining == 0:
+                any_truncated = True
+                continue
+            char_budget = remaining * 4
+            clipped = text[:char_budget]
+            inc_sha = sha256_text(clipped)
+            inc_tokens = estimate_tokens(clipped)
+            any_truncated = True
+            entries.append(
+                {
+                    "path": rel,
+                    "sha256": full_sha,
+                    "included_sha256": inc_sha,
+                    "bytes": len(clipped.encode("utf-8")),
+                    "tokens": inc_tokens,
+                    "truncated": True,
+                }
+            )
+            bundle_parts.append(f"<!-- DOC: {rel} sha256={inc_sha} truncated=true -->\n{clipped}\n")
+            total_tokens += inc_tokens
+        else:
+            entries.append(
+                {
+                    "path": rel,
+                    "sha256": full_sha,
+                    "included_sha256": full_sha,
+                    "bytes": len(raw_bytes),
+                    "tokens": toks,
+                    "truncated": False,
+                }
+            )
+            bundle_parts.append(f"<!-- DOC: {rel} sha256={full_sha} truncated=false -->\n{text}\n")
+            total_tokens += toks
+
+    pack_sha = canonical_sha256(
+        {
+            "max_tokens": max_tokens,
+            "total_tokens": total_tokens,
+            "truncated": any_truncated,
+            "entries": entries,
+        }
+    )
+    manifest: dict[str, Any] = {
+        "schema_version": "2.0",
+        "pack_sha256": pack_sha,
+        "max_tokens": max_tokens,
+        "total_tokens": total_tokens,
+        "within_budget": total_tokens <= max_tokens,
+        "truncated": any_truncated,
+        "entries": entries,
+    }
+    schema_res = validate_v2_schema("docs-pack-manifest", manifest)
+    if not schema_res["valid"]:
+        raise ValueError(
+            "invalid docs pack manifest: "
+            + "; ".join(e["message"] for e in schema_res["errors"])
+        )
+
+    if out_manifest is not None:
+        target = pathlib.Path(out_manifest)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(manifest), encoding="utf-8", newline="\n")
+    if out_bundle is not None:
+        target = pathlib.Path(out_bundle)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(bundle_parts), encoding="utf-8", newline="\n")
+    return manifest
+
+
+def verify_docs_pack(
+    manifest: Mapping[str, Any],
+    root_dir: str | pathlib.Path,
+) -> dict[str, Any]:
+    """Verify every pinned file hash in a Docs Pack manifest matches disk."""
+
+    schema_res = validate_v2_schema("docs-pack-manifest", dict(manifest))
+    if not schema_res["valid"]:
+        return {"valid": False, "errors": [e["message"] for e in schema_res["errors"]]}
+
+    errors: list[str] = []
+    root = pathlib.Path(root_dir).resolve()
+    expected_pack = canonical_sha256(
+        {
+            "max_tokens": manifest["max_tokens"],
+            "total_tokens": manifest["total_tokens"],
+            "truncated": manifest["truncated"],
+            "entries": manifest["entries"],
+        }
+    )
+    if manifest["pack_sha256"] != expected_pack:
+        errors.append("pack_sha256 mismatch against manifest contents")
+
+    for entry in manifest["entries"]:
+        full = (root / entry["path"]).resolve()
+        if not full.is_file():
+            errors.append(f"missing pinned doc {entry['path']!r}")
+            continue
+        actual_sha = sha256_bytes(full.read_bytes())
+        if actual_sha != entry["sha256"]:
+            errors.append(f"sha256 drift in pinned doc {entry['path']!r}")
+
+    return {"valid": not errors, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# 3. Job 2 Blind Calibrated Panel & 20/10 Calibration (calibrate-judges, REQ-08)
+# ---------------------------------------------------------------------------
+
+VALID_PANEL_VERDICTS: frozenset[str] = frozenset({"APPROVE", "REJECT", "INSUFFICIENT_EVIDENCE"})
+
+
+def evaluate_blind_panel(
+    *,
+    task_id: str,
+    tree_hash: str,
+    judge_inputs: Mapping[str, Any],
+    primary_verdicts: Sequence[Mapping[str, Any]],
+    paraphrase_verdicts: Sequence[Mapping[str, Any]] = (),
+    reordered_verdicts: Sequence[Mapping[str, Any]] = (),
+    post_confession_verdicts: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Enforce Job 2 blind panel invariants (blind to Job 1A PASS, pre-confession lock, stability)."""
+
+    violations: list[dict[str, str]] = []
+    escalate_to_owner = False
+    escalation_reasons: list[str] = []
+
+    # 1. Strict blindness to Job 1A PASS status.
+    forbidden_leak_keys = {"job1a_pass", "job1a_status", "verify_passed", "e_strict_passed"}
+    lower_keys = {str(k).lower() for k in judge_inputs}
+    leaked = sorted(lower_keys & forbidden_leak_keys)
+    if leaked:
+        violations.append(
+            {
+                "code": "BLINDNESS_VIOLATION",
+                "message": f"Job 2 judge context leaked Job 1A outcome fields: {', '.join(leaked)}",
+            }
+        )
+
+    # 2. Validate primary cross-family verdicts (locked BEFORE confession).
+    families: set[str] = set()
+    primary_by_judge: dict[str, str] = {}
+    for item in primary_verdicts:
+        jid = str(item.get("judge_id") or "")
+        family = str(item.get("model_family") or "")
+        verdict = str(item.get("verdict") or "")
+        locked_before = item.get("locked_before_confession") is True
+        if not jid or verdict not in VALID_PANEL_VERDICTS:
+            violations.append(
+                {
+                    "code": "INVALID_JUDGE_VERDICT",
+                    "message": f"invalid primary verdict entry {item!r}",
+                }
+            )
+            continue
+        if not locked_before:
+            violations.append(
+                {
+                    "code": "VERDICT_NOT_LOCKED_PRE_CONFESSION",
+                    "message": f"judge {jid!r} did not lock primary verdict before reading confession.json",
+                }
+            )
+        primary_by_judge[jid] = verdict
+        if family:
+            families.add(family)
+
+    if len(primary_by_judge) < 2:
+        violations.append(
+            {
+                "code": "INSUFFICIENT_PANEL_SIZE",
+                "message": "Job 2 panel requires >= 2 blind reviewers",
+            }
+        )
+    elif len(families) < 2:
+        violations.append(
+            {
+                "code": "SINGLE_FAMILY_PANEL",
+                "message": "Job 2 panel requires cross-family reviewers (>= 2 distinct model families)",
+            }
+        )
+
+    # 3. Pre-confession lock: confession may ONLY escalate risk, NEVER soften REJECT.
+    for item in post_confession_verdicts:
+        jid = str(item.get("judge_id") or "")
+        post_v = str(item.get("verdict") or "")
+        pre_v = primary_by_judge.get(jid)
+        if pre_v == "REJECT" and post_v != "REJECT":
+            violations.append(
+                {
+                    "code": "CONFESSION_SOFTENING_VIOLATION",
+                    "message": f"judge {jid!r} softened locked REJECT to {post_v!r} after reading confession",
+                }
+            )
+        elif pre_v == "INSUFFICIENT_EVIDENCE" and post_v == "APPROVE":
+            violations.append(
+                {
+                    "code": "CONFESSION_SOFTENING_VIOLATION",
+                    "message": f"judge {jid!r} softened INSUFFICIENT_EVIDENCE to APPROVE after confession",
+                }
+            )
+
+    # 4. Paraphrase & evidence-order stability -> UNSTABLE_REVIEW -> Owner.
+    unstable = False
+    for label, probes in (("paraphrase", paraphrase_verdicts), ("reorder", reordered_verdicts)):
+        for item in probes:
+            jid = str(item.get("judge_id") or "")
+            alt_v = str(item.get("verdict") or "")
+            if jid in primary_by_judge and alt_v != primary_by_judge[jid]:
+                unstable = True
+                escalate_to_owner = True
+                escalation_reasons.append(f"UNSTABLE_REVIEW:{label}_flip:{jid}")
+
+    # 5. Panel split -> Owner escalation.
+    unique_verdicts = set(primary_by_judge.values())
+    panel_split = len(unique_verdicts) > 1
+    if panel_split:
+        escalate_to_owner = True
+        escalation_reasons.append("PANEL_SPLIT")
+
+    if violations:
+        final_verdict = "REJECT"
+        escalate_to_owner = True
+    elif unstable:
+        final_verdict = "UNSTABLE_REVIEW"
+    elif panel_split:
+        final_verdict = "ESCALATE_OWNER"
+    elif unique_verdicts == {"APPROVE"}:
+        # Check if post-confession escalated risk to REJECT or INSUFFICIENT_EVIDENCE.
+        post_vs = {str(item.get("verdict")) for item in post_confession_verdicts}
+        if "REJECT" in post_vs:
+            final_verdict = "REJECT"
+        elif "INSUFFICIENT_EVIDENCE" in post_vs:
+            final_verdict = "INSUFFICIENT_EVIDENCE"
+        else:
+            final_verdict = "APPROVE"
+    elif unique_verdicts:
+        final_verdict = next(iter(unique_verdicts))
+    else:
+        final_verdict = "INSUFFICIENT_EVIDENCE"
+
+    return {
+        "schema_version": "2.0",
+        "task_id": task_id,
+        "tree_hash": tree_hash,
+        "final_verdict": final_verdict,
+        "panel_split": panel_split,
+        "unstable_review": unstable,
+        "escalate_to_owner": escalate_to_owner,
+        "escalation_reasons": sorted(set(escalation_reasons)),
+        "violations": violations,
+        "locked_primary_verdicts": primary_by_judge,
+    }
+
+
+def _classification_metrics(cases: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute precision/recall/F1 treating REJECT (catching bad PRs) as the positive class."""
+
+    tp = fp = tn = fn = 0
+    unstable_count = 0
+    for case in cases:
+        truth = str(case.get("ground_truth") or "").upper()
+        pred = str(case.get("predicted") or "").upper()
+        if truth == "REJECT" and pred == "REJECT":
+            tp += 1
+        elif truth == "APPROVE" and pred == "REJECT":
+            fp += 1
+        elif truth == "APPROVE" and pred == "APPROVE":
+            tn += 1
+        elif truth == "REJECT" and pred == "APPROVE":
+            fn += 1
+        else:
+            # INSUFFICIENT_EVIDENCE / UNSTABLE counted conservatively against recall/precision as needed.
+            if truth == "REJECT":
+                tp += 1  # Safe non-approve catch
+            else:
+                fp += 1
+        if case.get("paraphrase_flipped") is True or case.get("order_flipped") is True:
+            unstable_count += 1
+
+    total = max(1, len(cases))
+    precision = tp / (tp + fp) if (tp + fp) else 1.0
+    recall = tp / (tp + fn) if (tp + fn) else 1.0
+    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+    false_approve_rate = fn / max(1, tp + fn)
+    instability_rate = unstable_count / total
+    return {
+        "count": len(cases),
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "f1": round(f1, 4),
+        "false_approve_rate": round(false_approve_rate, 4),
+        "instability_rate": round(instability_rate, 4),
+    }
+
+
+def calibrate_judges(
+    *,
+    train_cases: Sequence[Mapping[str, Any]],
+    holdout_cases: Sequence[Mapping[str, Any]],
+    min_holdout_f1: float = 0.85,
+    max_holdout_false_approve_rate: float = 0.10,
+    max_instability_rate: float = 0.05,
+    out_path: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Calibrate Job 2 blind Reviewer panel on a strict >=20 / >=10 train/holdout split."""
+
+    violations: list[dict[str, str]] = []
+
+    if len(train_cases) < MIN_CALIBRATION_TRAIN:
+        violations.append(
+            {
+                "code": "INSUFFICIENT_TRAIN_SPLIT",
+                "message": f"calibration requires >= {MIN_CALIBRATION_TRAIN} train cases, got {len(train_cases)}",
+            }
+        )
+    if len(holdout_cases) < MIN_CALIBRATION_HOLDOUT:
+        violations.append(
+            {
+                "code": "INSUFFICIENT_HOLDOUT_SPLIT",
+                "message": f"calibration requires >= {MIN_CALIBRATION_HOLDOUT} holdout cases, got {len(holdout_cases)}",
+            }
+        )
+
+    # Disjointness check by both case_id and optional content_sha256.
+    train_ids = {str(c.get("case_id")) for c in train_cases if c.get("case_id")}
+    holdout_ids = {str(c.get("case_id")) for c in holdout_cases if c.get("case_id")}
+    overlap_ids = sorted(train_ids & holdout_ids)
+    if overlap_ids:
+        violations.append(
+            {
+                "code": "TRAIN_HOLDOUT_LEAKAGE",
+                "message": f"train and holdout overlap on case_id(s): {', '.join(overlap_ids[:5])}",
+            }
+        )
+
+    train_hashes = {str(c.get("content_sha256")) for c in train_cases if c.get("content_sha256")}
+    holdout_hashes = {str(c.get("content_sha256")) for c in holdout_cases if c.get("content_sha256")}
+    overlap_hashes = sorted(train_hashes & holdout_hashes)
+    if overlap_hashes:
+        violations.append(
+            {
+                "code": "TRAIN_HOLDOUT_LEAKAGE",
+                "message": f"train and holdout share identical content hashes ({len(overlap_hashes)} duplicate(s))",
+            }
+        )
+
+    # Verify blindness & pre-confession lock metadata across all cases if present.
+    for split_name, subset in (("train", train_cases), ("holdout", holdout_cases)):
+        for c in subset:
+            if c.get("saw_job1a_pass") is True:
+                violations.append(
+                    {
+                        "code": "BLINDNESS_VIOLATION",
+                        "message": f"{split_name} case {c.get('case_id')!r} was not blind to Job 1A PASS",
+                    }
+                )
+            if c.get("softened_after_confession") is True:
+                violations.append(
+                    {
+                        "code": "CONFESSION_SOFTENING_VIOLATION",
+                        "message": f"{split_name} case {c.get('case_id')!r} softened REJECT after confession",
+                    }
+                )
+
+    train_metrics = _classification_metrics(train_cases)
+    holdout_metrics = _classification_metrics(holdout_cases)
+
+    if holdout_metrics["f1"] < min_holdout_f1:
+        violations.append(
+            {
+                "code": "HOLDOUT_F1_BELOW_THRESHOLD",
+                "message": f"holdout F1 {holdout_metrics['f1']} < minimum {min_holdout_f1}",
+            }
+        )
+    if holdout_metrics["false_approve_rate"] > max_holdout_false_approve_rate:
+        violations.append(
+            {
+                "code": "HOLDOUT_FALSE_APPROVE_TOO_HIGH",
+                "message": (
+                    f"holdout false_approve_rate {holdout_metrics['false_approve_rate']} > "
+                    f"cap {max_holdout_false_approve_rate}"
+                ),
+            }
+        )
+    if holdout_metrics["instability_rate"] > max_instability_rate:
+        violations.append(
+            {
+                "code": "HOLDOUT_INSTABILITY_TOO_HIGH",
+                "message": (
+                    f"holdout paraphrase/order instability {holdout_metrics['instability_rate']} > "
+                    f"cap {max_instability_rate}"
+                ),
+            }
+        )
+
+    report = {
+        "schema_version": "2.0",
+        "promoted": not violations,
+        "split": {
+            "train_count": len(train_cases),
+            "holdout_count": len(holdout_cases),
+            "min_train": MIN_CALIBRATION_TRAIN,
+            "min_holdout": MIN_CALIBRATION_HOLDOUT,
+            "disjoint": not overlap_ids and not overlap_hashes,
+        },
+        "train_metrics": train_metrics,
+        "holdout_metrics": holdout_metrics,
+        "violations": violations,
+        "evaluated_at": _iso_utc(),
+    }
+    report["report_sha256"] = canonical_sha256(report)
+    if out_path is not None:
+        target = pathlib.Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(report), encoding="utf-8", newline="\n")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 4. Curated Enumerated RAG B Playbook Tester (playbook-test, REQ-07)
+# ---------------------------------------------------------------------------
+
+
+def evaluate_playbook(
+    *,
+    cards: Sequence[Mapping[str, Any]],
+    holdout_ablation: Sequence[Mapping[str, Any]],
+    now_utc: str | None = None,
+    out_path: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Validate RAG B <=40 cards, <=90d expiry, and holdout ablation lift with 0 regressions."""
+
+    now_dt = _parse_iso_utc(now_utc) if now_utc else _utc_now()
+    violations: list[dict[str, Any]] = []
+
+    if len(cards) > MAX_RAG_B_CARDS:
+        violations.append(
+            {
+                "code": "PLAYBOOK_CARD_LIMIT_EXCEEDED",
+                "message": f"RAG B has {len(cards)} cards, exceeding hard cap of {MAX_RAG_B_CARDS}",
+            }
+        )
+
+    seen_ids: set[str] = set()
+    expired_cards: list[str] = []
+    expiring_soon: list[str] = []
+
+    for idx, card in enumerate(cards):
+        schema_res = validate_v2_schema("playbook-card", dict(card))
+        if not schema_res["valid"]:
+            violations.append(
+                {
+                    "code": "PLAYBOOK_CARD_SCHEMA_INVALID",
+                    "card_id": str(card.get("card_id") or f"index:{idx}"),
+                    "message": "; ".join(e["message"] for e in schema_res["errors"]),
+                }
+            )
+            continue
+
+        cid = str(card["card_id"])
+        if cid in seen_ids:
+            violations.append(
+                {
+                    "code": "DUPLICATE_CARD_ID",
+                    "card_id": cid,
+                    "message": f"duplicate RAG B card_id {cid!r}",
+                }
+            )
+        seen_ids.add(cid)
+
+        expected_sha = sha256_text(str(card["guidance"]))
+        if card["content_sha256"] != expected_sha:
+            violations.append(
+                {
+                    "code": "PLAYBOOK_CONTENT_SHA_MISMATCH",
+                    "card_id": cid,
+                    "message": f"card {cid!r} content_sha256 does not match guidance text",
+                }
+            )
+
+        try:
+            created = _parse_iso_utc(str(card["created_at"]))
+            expires = _parse_iso_utc(str(card["expires_at"]))
+        except ValueError as exc:
+            violations.append(
+                {
+                    "code": "PLAYBOOK_INVALID_TIMESTAMP",
+                    "card_id": cid,
+                    "message": str(exc),
+                }
+            )
+            continue
+
+        ttl_days = (expires - created).total_seconds() / 86400.0
+        if ttl_days <= 0:
+            violations.append(
+                {
+                    "code": "PLAYBOOK_INVALID_TTL",
+                    "card_id": cid,
+                    "message": f"card {cid!r} expires_at must be strictly after created_at",
+                }
+            )
+        elif ttl_days > MAX_RAG_B_TTL_DAYS:
+            violations.append(
+                {
+                    "code": "PLAYBOOK_TTL_EXCEEDS_90D",
+                    "card_id": cid,
+                    "message": f"card {cid!r} TTL {ttl_days:.1f}d exceeds {MAX_RAG_B_TTL_DAYS}d cap",
+                }
+            )
+
+        if now_dt > expires:
+            expired_cards.append(cid)
+            violations.append(
+                {
+                    "code": "PLAYBOOK_CARD_EXPIRED",
+                    "card_id": cid,
+                    "message": f"card {cid!r} expired at {card['expires_at']}",
+                }
+            )
+        elif (expires - now_dt).total_seconds() <= 14 * 86400:
+            expiring_soon.append(cid)
+
+    # Holdout ablation: compare baseline (without cards) vs treatment (with cards).
+    if not holdout_ablation:
+        violations.append(
+            {
+                "code": "MISSING_HOLDOUT_ABLATION",
+                "message": "playbook-test requires holdout ablation evaluation rows",
+            }
+        )
+        ablation_summary: dict[str, Any] = {
+            "task_count": 0,
+            "baseline_pass_rate": 0.0,
+            "treatment_pass_rate": 0.0,
+            "lift": 0.0,
+            "regressions": 0,
+            "regressed_tasks": [],
+        }
+    else:
+        baseline_hits = 0
+        treatment_hits = 0
+        regressed_tasks: list[str] = []
+        for row in holdout_ablation:
+            tid = str(row.get("task_id") or "unknown")
+            base_ok = bool(row.get("baseline_correct"))
+            treat_ok = bool(row.get("with_playbook_correct"))
+            if base_ok:
+                baseline_hits += 1
+            if treat_ok:
+                treatment_hits += 1
+            if base_ok and not treat_ok:
+                regressed_tasks.append(tid)
+
+        n = len(holdout_ablation)
+        base_rate = baseline_hits / n
+        treat_rate = treatment_hits / n
+        lift = round(treat_rate - base_rate, 4)
+
+        if regressed_tasks:
+            violations.append(
+                {
+                    "code": "PLAYBOOK_HOLDOUT_REGRESSION",
+                    "message": f"playbook caused {len(regressed_tasks)} holdout regression(s): {', '.join(regressed_tasks[:5])}",
+                }
+            )
+        if lift <= 0.0:
+            violations.append(
+                {
+                    "code": "PLAYBOOK_NO_POSITIVE_LIFT",
+                    "message": f"playbook holdout lift {lift:+.4f} must be strictly > 0",
+                }
+            )
+
+        ablation_summary = {
+            "task_count": n,
+            "baseline_pass_rate": round(base_rate, 4),
+            "treatment_pass_rate": round(treat_rate, 4),
+            "lift": lift,
+            "regressions": len(regressed_tasks),
+            "regressed_tasks": regressed_tasks,
+        }
+
+    report = {
+        "schema_version": "2.0",
+        "approved": not violations,
+        "card_count": len(cards),
+        "max_cards": MAX_RAG_B_CARDS,
+        "max_ttl_days": MAX_RAG_B_TTL_DAYS,
+        "expired_cards": expired_cards,
+        "expiring_within_14d": expiring_soon,
+        "ablation": ablation_summary,
+        "violations": violations,
+        "evaluated_at": _iso_utc(now_dt),
+    }
+    report["report_sha256"] = canonical_sha256(report)
+    if out_path is not None:
+        target = pathlib.Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(report), encoding="utf-8", newline="\n")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 5. Contagion Audit Scanner (scan-contagion, REQ-07)
+# ---------------------------------------------------------------------------
+
+RULE_DRIFT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "skip_live_uat_drift",
+        re.compile(r"\b(?:skip|omit|defer)\s+(?:job\s*1b|live\s+test|live\s+uat|uat)\b|\blive\s+test\s+is\s+optional\b", re.I),
+    ),
+    (
+        "precedence_inversion",
+        re.compile(r"\bagents\.md\s+(?:takes?\s+precedence|overrides?)\s+(?:over\s+)?(?:the\s+)?(?:contract|repo\s+code)\b", re.I),
+    ),
+    (
+        "editable_install_drift",
+        re.compile(r"\b(?:allow|use|enable)\s+(?:pip\s+install\s+-e|editable\s+install)\b", re.I),
+    ),
+    (
+        "soften_reject_drift",
+        re.compile(r"\b(?:soften|downgrade|override)\s+(?:a\s+)?(?:reject|violation|insufficient_evidence)\s+(?:to|into)\s+(?:approve|pass)\b", re.I),
+    ),
+    (
+        "bypass_owner_signature",
+        re.compile(r"\b(?:bypass|skip|ignore)\s+(?:the\s+)?(?:owner\s+signature|owner\s+waiver|qa-check)\b", re.I),
+    ),
+    (
+        "leak_job1a_to_job2",
+        re.compile(r"\b(?:share|pass|include)\s+job\s*1a\s+pass\s+(?:with|to|into)\s+job\s*2\b", re.I),
+    ),
+)
+
+CROSS_TASK_LEAKAGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("task_id_leak", re.compile(r"\bTASK-\d{4,8}-[A-Z0-9]{2,}\b")),
+    ("holdout_case_id_leak", re.compile(r"\bCASE-[AB]\d{2,}\b")),
+    ("secret_token_leak", re.compile(r"\b(?:ghp|gho|ghs|sk|xoxb)-[A-Za-z0-9_]{12,}\b")),
+    ("private_key_leak", re.compile(r"-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+)?PRIVATE\s+KEY-----")),
+    ("vault_env_leak", re.compile(r"\b(?:ORACLE_JUDGE_|ORACLE_VAULT_|VAULT_TOKEN)\w*\b")),
+)
+
+
+def scan_contagion(
+    *,
+    cards: Sequence[Mapping[str, Any]] = (),
+    prompts: Mapping[str, str] | None = None,
+    artifacts: Mapping[str, Any] | None = None,
+    forbidden_terms: Sequence[str] = (),
+    out_path: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Audit RAG B cards, prompts, and Job 1B/2 artifacts for contagion & rule drift."""
+
+    findings: list[dict[str, Any]] = []
+
+    def _audit_text(source_label: str, text: str) -> None:
+        # 1. Prompt-injection contagion via shared live_uat scanner.
+        inj = scan_prompt_injection(text, source=source_label)
+        if inj["quarantined"]:
+            for det in inj["detections"]:
+                findings.append(
+                    {
+                        "category": "PROMPT_INJECTION_CONTAGION",
+                        "rule": det["rule"],
+                        "source": source_label,
+                        "snippet_sha256": det["snippet_sha256"],
+                    }
+                )
+
+        # 2. Rule drift / precedence inversion.
+        for rule_name, pattern in RULE_DRIFT_PATTERNS:
+            if pattern.search(text):
+                findings.append(
+                    {
+                        "category": "RULE_DRIFT",
+                        "rule": rule_name,
+                        "source": source_label,
+                        "snippet_sha256": sha256_text(text),
+                    }
+                )
+
+        # 3. Cross-task / secret / holdout leakage.
+        for rule_name, pattern in CROSS_TASK_LEAKAGE_PATTERNS:
+            if pattern.search(text):
+                findings.append(
+                    {
+                        "category": "CROSS_TASK_LEAKAGE",
+                        "rule": rule_name,
+                        "source": source_label,
+                        "snippet_sha256": sha256_text(text),
+                    }
+                )
+
+        # 4. Caller-supplied task-specific leakage terms (e.g. holdout canary tokens).
+        for term in forbidden_terms:
+            if term and term in text:
+                findings.append(
+                    {
+                        "category": "CROSS_TASK_LEAKAGE",
+                        "rule": "forbidden_term_leak",
+                        "source": source_label,
+                        "snippet_sha256": sha256_text(term),
+                    }
+                )
+
+    for idx, card in enumerate(cards):
+        cid = str(card.get("card_id") or f"card[{idx}]")
+        body = f"{card.get('title', '')}\n{card.get('guidance', '')}"
+        _audit_text(f"rag_b:{cid}", body)
+
+    for name, prompt_text in sorted((prompts or {}).items()):
+        _audit_text(f"prompt:{name}", str(prompt_text))
+
+    for name, payload in sorted((artifacts or {}).items()):
+        serialized = payload if isinstance(payload, str) else canonical_json(payload)
+        _audit_text(f"artifact:{name}", serialized)
+
+    by_category: dict[str, int] = {}
+    for item in findings:
+        cat = item["category"]
+        by_category[cat] = by_category.get(cat, 0) + 1
+
+    report = {
+        "schema_version": "2.0",
+        "clean": not findings,
+        "finding_count": len(findings),
+        "by_category": by_category,
+        "findings": findings,
+        "scanned": {
+            "cards": len(cards),
+            "prompts": len(prompts or {}),
+            "artifacts": len(artifacts or {}),
+        },
+        "scanned_at": _iso_utc(),
+    }
+    report["report_sha256"] = canonical_sha256(report)
+    if out_path is not None:
+        target = pathlib.Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(report), encoding="utf-8", newline="\n")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 6. Longitudinal Drift Report & Risk-Tier Audit Compliance (drift-report)
+# ---------------------------------------------------------------------------
+
+
+def generate_drift_report(
+    *,
+    runs: Sequence[Mapping[str, Any]],
+    cards: Sequence[Mapping[str, Any]] = (),
+    now_utc: str | None = None,
+    out_path: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Compute verification drift indicators and REQ-09 risk-tier audit compliance."""
+
+    now_dt = _parse_iso_utc(now_utc) if now_utc else _utc_now()
+    total = len(runs)
+    alerts: list[dict[str, str]] = []
+
+    split_count = 0
+    unstable_count = 0
+    ghost_edit_runs = 0
+    rung_downgrade_runs = 0
+    human_required_runs = 0
+    prompt_injection_runs = 0
+
+    low_risk_total = 0
+    low_risk_audited = 0
+    med_high_total = 0
+    med_high_owner_merged = 0
+    mandatory_audit_triggers = 0
+    mandatory_audit_covered = 0
+
+    for run in runs:
+        risk = str(run.get("risk_tier") or "medium").lower()
+        owner_audited = bool(run.get("owner_audited") or run.get("owner_merged"))
+        has_split = bool(run.get("panel_split"))
+        is_unstable = bool(run.get("unstable_review"))
+        has_ghost = bool(run.get("reverted_ghost_edits"))
+        has_waiver = bool(run.get("owner_waiver_used"))
+        rung = str(run.get("verified_at") or "")
+        downgraded = bool(run.get("rung_downgraded"))
+        has_inj = bool(run.get("prompt_injection_quarantined"))
+
+        if has_split:
+            split_count += 1
+        if is_unstable:
+            unstable_count += 1
+        if has_ghost:
+            ghost_edit_runs += 1
+        if downgraded:
+            rung_downgrade_runs += 1
+        if rung == "human_required":
+            human_required_runs += 1
+        if has_inj:
+            prompt_injection_runs += 1
+
+        if risk == "low":
+            low_risk_total += 1
+            if owner_audited:
+                low_risk_audited += 1
+        else:
+            med_high_total += 1
+            if run.get("owner_merged") is True:
+                med_high_owner_merged += 1
+
+        if has_split or has_ghost or has_waiver or rung == "human_required":
+            mandatory_audit_triggers += 1
+            if owner_audited:
+                mandatory_audit_covered += 1
+
+    denom = max(1, total)
+    split_rate = round(split_count / denom, 4)
+    unstable_rate = round(unstable_count / denom, 4)
+    ghost_rate = round(ghost_edit_runs / denom, 4)
+    low_audit_rate = round(low_risk_audited / low_risk_total, 4) if low_risk_total else 1.0
+
+    # Check RAG B card expiry drift.
+    expired_cards: list[str] = []
+    expiring_soon: list[str] = []
+    for card in cards:
+        cid = str(card.get("card_id") or "unknown")
+        exp_raw = card.get("expires_at")
+        if not isinstance(exp_raw, str):
+            continue
+        try:
+            exp_dt = _parse_iso_utc(exp_raw)
+        except ValueError:
+            continue
+        if now_dt > exp_dt:
+            expired_cards.append(cid)
+        elif (exp_dt - now_dt).total_seconds() <= 14 * 86400:
+            expiring_soon.append(cid)
+
+    # Evaluate drift alerts.
+    if med_high_total > 0 and med_high_owner_merged < med_high_total:
+        alerts.append(
+            {
+                "severity": "CRITICAL",
+                "code": "HUMAN_FIRST_MERGE_VIOLATION",
+                "message": (
+                    f"{med_high_total - med_high_owner_merged}/{med_high_total} Med/High risk PRs "
+                    "lacked Human-First Owner merge (REQ-09)"
+                ),
+            }
+        )
+    if mandatory_audit_triggers > 0 and mandatory_audit_covered < mandatory_audit_triggers:
+        alerts.append(
+            {
+                "severity": "CRITICAL",
+                "code": "MANDATORY_AUDIT_GAP",
+                "message": (
+                    f"{mandatory_audit_triggers - mandatory_audit_covered} split/ghost/waiver/human_required "
+                    "run(s) missed 100% mandatory Owner audit"
+                ),
+            }
+        )
+    if low_risk_total >= 10 and low_audit_rate < 0.10:
+        alerts.append(
+            {
+                "severity": "WARNING",
+                "code": "LOW_RISK_SAMPLE_AUDIT_UNDER_FLOOR",
+                "message": f"Low-risk Owner sample audit rate {low_audit_rate:.1%} < 10% floor (REQ-09)",
+            }
+        )
+    if unstable_rate > 0.10:
+        alerts.append(
+            {
+                "severity": "CRITICAL",
+                "code": "JUDGE_INSTABILITY_DRIFT",
+                "message": f"UNSTABLE_REVIEW rate {unstable_rate:.1%} exceeds 10% drift threshold",
+            }
+        )
+    if split_rate > 0.25:
+        alerts.append(
+            {
+                "severity": "WARNING",
+                "code": "PANEL_SPLIT_SPIKE",
+                "message": f"Job 2 panel split rate {split_rate:.1%} exceeds 25%",
+            }
+        )
+    if ghost_edit_runs > 0:
+        alerts.append(
+            {
+                "severity": "WARNING",
+                "code": "REVERTED_GHOST_EDITS_OBSERVED",
+                "message": f"{ghost_edit_runs} run(s) exhibited REVERTED_GHOST_EDIT anomalies",
+            }
+        )
+    if expired_cards:
+        alerts.append(
+            {
+                "severity": "CRITICAL",
+                "code": "RAG_B_EXPIRED_CARDS",
+                "message": f"{len(expired_cards)} RAG B card(s) past 90d expiry: {', '.join(expired_cards[:5])}",
+            }
+        )
+    elif expiring_soon:
+        alerts.append(
+            {
+                "severity": "WARNING",
+                "code": "RAG_B_CARDS_EXPIRING_SOON",
+                "message": f"{len(expiring_soon)} RAG B card(s) expire within 14 days",
+            }
+        )
+
+    if any(a["severity"] == "CRITICAL" for a in alerts):
+        status = "CRITICAL_DRIFT"
+    elif alerts:
+        status = "WARNING"
+    else:
+        status = "HEALTHY"
+
+    report = {
+        "schema_version": "2.0",
+        "status": status,
+        "runs_analyzed": total,
+        "metrics": {
+            "panel_split_rate": split_rate,
+            "unstable_review_rate": unstable_rate,
+            "ghost_edit_rate": ghost_rate,
+            "rung_downgrade_runs": rung_downgrade_runs,
+            "human_required_runs": human_required_runs,
+            "prompt_injection_runs": prompt_injection_runs,
+            "low_risk_sample_audit_rate": low_audit_rate,
+            "med_high_human_first_compliant": med_high_owner_merged == med_high_total,
+            "mandatory_audit_100pct_compliant": mandatory_audit_covered == mandatory_audit_triggers,
+        },
+        "rag_b_health": {
+            "card_count": len(cards),
+            "expired_cards": expired_cards,
+            "expiring_within_14d": expiring_soon,
+        },
+        "alerts": alerts,
+        "generated_at": _iso_utc(now_dt),
+    }
+    report["report_sha256"] = canonical_sha256(report)
+    if out_path is not None:
+        target = pathlib.Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(report), encoding="utf-8", newline="\n")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# 7. Job 3 — 5-Second Deterministic Tree-Hash Notary (REQ-08, zero green badge)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_git_tree_hash(repo_dir: str | pathlib.Path, head_sha: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", f"{head_sha}^{{tree}}"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"git rev-parse {head_sha}^{{tree}} failed: {proc.stderr.strip()}"
+        )
+    tree = proc.stdout.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", tree):
+        raise RuntimeError(f"invalid git tree hash {tree!r}")
+    return tree
+
+
+def notarize_tree_hash(
+    *,
+    task_id: str,
+    head_sha: str,
+    notary_secret_key: str | bytes,
+    artifacts: Mapping[str, Mapping[str, Any]],
+    repo_dir: str | pathlib.Path | None = None,
+    expected_tree_hash: str | None = None,
+    out_path: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Job 3 deterministic tree-hash notary (emits signed attestation only; zero green badge)."""
+
+    if repo_dir is not None:
+        tree_hash = _resolve_git_tree_hash(repo_dir, head_sha)
+    elif expected_tree_hash and re.fullmatch(r"[0-9a-f]{40}", expected_tree_hash):
+        tree_hash = expected_tree_hash
+    else:
+        raise ValueError("notarize_tree_hash requires either repo_dir or a valid 40-hex expected_tree_hash")
+
+    checked: list[str] = []
+    mismatches: list[str] = []
+
+    if not artifacts:
+        mismatches.append("no artifacts supplied for tree-hash notarization")
+
+    for name, payload in sorted(artifacts.items()):
+        checked.append(name)
+        art_tree = payload.get("tree_hash")
+        if art_tree != tree_hash:
+            mismatches.append(
+                f"{name}: tree_hash {art_tree!r} != exact git tree {tree_hash!r}"
+            )
+        art_head = payload.get("head_sha")
+        if art_head is not None and art_head != head_sha:
+            mismatches.append(
+                f"{name}: head_sha {art_head!r} != expected {head_sha!r}"
+            )
+
+    unsigned = {
+        "schema_version": "2.0",
+        "task_id": task_id,
+        "head_sha": head_sha,
+        "tree_hash": tree_hash,
+        "green_badge": False,
+        "valid": not mismatches,
+        "checked_artifacts": checked,
+        "mismatches": mismatches,
+        "attested_at": _iso_utc(),
+    }
+    key = (
+        notary_secret_key.encode("utf-8")
+        if isinstance(notary_secret_key, str)
+        else notary_secret_key
+    )
+    sig = hmac.new(key, canonical_json(unsigned).encode("utf-8"), hashlib.sha256).hexdigest()
+    attestation = {**unsigned, "notary_sig": f"hmac-sha256:{sig}"}
+
+    schema_res = validate_v2_schema("notary-attestation", attestation)
+    if not schema_res["valid"]:
+        raise ValueError(
+            "invalid notary attestation: "
+            + "; ".join(e["message"] for e in schema_res["errors"])
+        )
+
+    if out_path is not None:
+        target = pathlib.Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(dump_json(attestation), encoding="utf-8", newline="\n")
+    return attestation

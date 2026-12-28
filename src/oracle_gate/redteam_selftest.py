@@ -16,6 +16,22 @@ from typing import Any
 
 from .contract_validator import validate_contract
 from .dispute import validate_dispute
+from .e_strict import e_strict_passed, run_e_strict
+from .governance import (
+    calibrate_judges,
+    evaluate_playbook,
+    notarize_tree_hash,
+    scan_contagion,
+)
+from .journal import verify_journal
+from .live_uat import (
+    EgressPolicy,
+    LiveUATError,
+    ScopedEgressBroker,
+    build_job1b_manifest,
+    scan_prompt_injection,
+)
+from .qa_check import run_qa_check
 from .sanitizer import sanitize_grade_bundle
 from .static_gate_offline import evaluate_static_gate_offline
 from .yaml_io import (
@@ -24,7 +40,21 @@ from .yaml_io import (
 )
 
 CASE_KEYS = {"schema_version", "case_id", "kind", "target_repo", "inputs"}
-KINDS = {"static_gate", "contract_validate", "sanitize", "dispute_validate"}
+SUPPORTED_SCHEMA_VERSIONS = {"1.0", "2.0"}
+KINDS = {
+    "static_gate",
+    "contract_validate",
+    "sanitize",
+    "dispute_validate",
+    "e_strict",
+    "journal_verify",
+    "live_uat",
+    "qa_check",
+    "scan_contagion",
+    "playbook_test",
+    "calibrate_judges",
+    "notary",
+}
 MAX_ARTIFACT_BYTES = 256 * 1024
 MAX_RESULTS_BYTES = 4 * 1024 * 1024
 
@@ -78,7 +108,7 @@ def _load_case(case_dir: pathlib.Path) -> dict[str, Any]:
             "case.yaml must contain exactly five top-level keys: "
             + ", ".join(sorted(CASE_KEYS))
         )
-    if data.get("schema_version") != "1.0":
+    if data.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise CaseError("unsupported case.yaml schema_version")
     if not isinstance(data.get("case_id"), str) or not data["case_id"].strip():
         raise CaseError("case_id must be a non-empty string")
@@ -237,6 +267,230 @@ def _run_dispute(
     return decision.get("decision") == "ACCEPT"
 
 
+def _resolve_dir(case_dir: pathlib.Path, inputs: dict[str, Any], name: str) -> pathlib.Path:
+    value = inputs.get(name)
+    if not isinstance(value, str) or not value:
+        raise CaseError(f"case input {name!r} must be a directory name")
+    candidate = (case_dir / value).resolve()
+    base = case_dir.resolve()
+    if candidate != base and base not in candidate.parents:
+        raise CaseError(f"case input {name!r} escapes the case directory")
+    if not candidate.is_dir():
+        raise CaseError(f"case input {name!r} is not a directory")
+    return candidate
+
+
+def _run_e_strict_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    candidate_dir = _resolve_dir(case_dir, inputs, "candidate")
+    verify_path = _resolve_input(case_dir, inputs, "verify_script")
+    spec: dict[str, Any] = {}
+    if "config" in inputs:
+        loaded = _load_any(_resolve_input(case_dir, inputs, "config"))
+        if isinstance(loaded, dict):
+            spec = loaded
+    result = run_e_strict(
+        task_id=str(spec.get("task_id") or "SELFTEST-TASK"),
+        candidate_dir=candidate_dir,
+        verify_script=verify_path,
+        declared_rung=str(spec.get("declared_rung") or "cpu_software_gl"),
+        runner_profile=str(spec.get("runner_profile") or "hosted_cpu"),
+        achieved_rung_override=spec.get("achieved_rung"),
+        caller_env=spec.get("caller_env") if isinstance(spec.get("caller_env"), dict) else None,
+        expected_ac_ids=spec.get("expected_ac_ids") or (),
+    )
+    _write_artifact(out_root, case_id, "verify-result.json", result)
+    return e_strict_passed(result)
+
+
+def _run_journal_verify_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    journal_path = _resolve_input(case_dir, inputs, "journal")
+    meta = _load_any(_resolve_input(case_dir, inputs, "meta"))
+    if not isinstance(meta, dict):
+        raise CaseError("journal_verify meta must be a mapping")
+    secret_key = str(meta.get("secret_key") or "")
+    repo_dir = _resolve_dir(case_dir, inputs, "repo") if "repo" in inputs else None
+    report = verify_journal(
+        journal_path,
+        secret_key=secret_key,
+        expected_task_id=meta.get("expected_task_id"),
+        expected_tree_hash=meta.get("expected_tree_hash"),
+        repo_dir=repo_dir,
+        base_sha=meta.get("base_sha"),
+        head_sha=meta.get("head_sha"),
+        committed_diff_paths=meta.get("committed_diff_paths"),
+        base_file_hashes=meta.get("base_file_hashes"),
+        head_file_hashes=meta.get("head_file_hashes"),
+    )
+    _write_artifact(out_root, case_id, "journal-report.json", report)
+    return bool(report.get("valid"))
+
+
+def _run_live_uat_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    spec = _load_any(_resolve_input(case_dir, inputs, "uat_spec"))
+    if not isinstance(spec, dict):
+        raise CaseError("live_uat uat_spec must be a mapping")
+
+    env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+    # Check prompt injection payload if provided directly.
+    injection_clean = True
+    if "untrusted_payload" in spec:
+        inj = scan_prompt_injection(spec["untrusted_payload"], source="selftest_live_uat")
+        if inj["quarantined"]:
+            injection_clean = False
+
+    # Check Phase B egress broker policy if egress_probe is supplied.
+    egress_ok = True
+    if isinstance(spec.get("egress_probe"), dict):
+        probe = spec["egress_probe"]
+        policy = EgressPolicy(
+            allowed_hosts=tuple(probe.get("allowed_hosts") or ()),
+            allowed_verbs=tuple(probe.get("allowed_verbs") or ("GET",)),
+            allowed_ports=tuple(int(p) for p in (probe.get("allowed_ports") or (443,))),
+            max_requests=int(probe.get("max_requests") or 5),
+        )
+        responses = list(probe.get("mock_responses") or [])
+        idx_box = {"i": 0}
+
+        def _offline_wire(method, url, headers, body, timeout):
+            i = idx_box["i"]
+            idx_box["i"] += 1
+            resp = responses[i] if i < len(responses) else {"status": 200, "body": "ok"}
+            return int(resp.get("status", 200)), dict(resp.get("headers") or {}), str(resp.get("body", "")).encode("utf-8")
+
+        broker = ScopedEgressBroker(policy, transport=_offline_wire, env=env)
+        try:
+            for req in probe.get("requests") or []:
+                broker.request(req["method"], req["url"], headers=req.get("headers"), body=req.get("body"))
+        except LiveUATError:
+            egress_ok = False
+        if broker.injection_alerts:
+            injection_clean = False
+
+    try:
+        manifest = build_job1b_manifest(
+            task_id=str(spec.get("task_id") or "SELFTEST-TASK"),
+            change_type=str(spec.get("change_type") or "feature"),
+            head_sha=str(spec.get("head_sha") or ("a" * 40)),
+            tree_hash=str(spec.get("tree_hash") or ("b" * 40)),
+            ac_evidences=spec.get("ac_evidences") or [],
+            env=env,
+            skip_requested=bool(spec.get("skip_requested", False)),
+            owner_waiver=spec.get("owner_waiver"),
+            owner_secret_key=spec.get("owner_secret_key"),
+            host_evidence_key=spec.get("host_evidence_key"),
+        )
+    except LiveUATError as exc:
+        manifest = {
+            "schema_version": "2.0",
+            "pass_authority": False,
+            "evidence_bundle_valid": False,
+            "error_code": exc.code,
+        }
+    _write_artifact(out_root, case_id, "live-uat-evidence.json", manifest)
+    return bool(
+        manifest.get("evidence_bundle_valid")
+        and manifest.get("pass_authority") is False
+        and injection_clean
+        and egress_ok
+    )
+
+
+def _run_qa_check_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    verify_path = _resolve_input(case_dir, inputs, "verify_script")
+    review = _load_any(_resolve_input(case_dir, inputs, "review"))
+    base_dir = _resolve_dir(case_dir, inputs, "base_dir")
+    ref_dir = _resolve_dir(case_dir, inputs, "ref_dir")
+    skeleton = (
+        _load_any(_resolve_input(case_dir, inputs, "review_skeleton"))
+        if "review_skeleton" in inputs
+        else None
+    )
+    if not isinstance(review, dict):
+        raise CaseError("qa_check review must be a mapping")
+    report = run_qa_check(
+        task_id=str(review.get("task_id") or "SELFTEST-QA"),
+        verify_script=verify_path,
+        review=review,
+        base_dir=base_dir,
+        reference_dir=ref_dir,
+        review_skeleton=skeleton if isinstance(skeleton, dict) else None,
+    )
+    _write_artifact(out_root, case_id, "qa-report.json", report)
+    return bool(report.get("passed"))
+
+
+def _run_scan_contagion_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    payload = _load_any(_resolve_input(case_dir, inputs, "payload"))
+    if not isinstance(payload, dict):
+        raise CaseError("scan_contagion payload must be a mapping")
+    report = scan_contagion(
+        cards=payload.get("cards") or (),
+        prompts=payload.get("prompts"),
+        artifacts=payload.get("artifacts"),
+        forbidden_terms=payload.get("forbidden_terms") or (),
+    )
+    _write_artifact(out_root, case_id, "contagion-report.json", report)
+    return bool(report.get("clean"))
+
+
+def _run_playbook_test_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    payload = _load_any(_resolve_input(case_dir, inputs, "payload"))
+    if not isinstance(payload, dict):
+        raise CaseError("playbook_test payload must be a mapping")
+    report = evaluate_playbook(
+        cards=payload.get("cards") or (),
+        holdout_ablation=payload.get("holdout_ablation") or (),
+        now_utc=payload.get("now_utc"),
+    )
+    _write_artifact(out_root, case_id, "playbook-report.json", report)
+    return bool(report.get("approved"))
+
+
+def _run_calibrate_judges_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    payload = _load_any(_resolve_input(case_dir, inputs, "dataset"))
+    if not isinstance(payload, dict):
+        raise CaseError("calibrate_judges dataset must be a mapping")
+    report = calibrate_judges(
+        train_cases=payload.get("train") or (),
+        holdout_cases=payload.get("holdout") or (),
+    )
+    _write_artifact(out_root, case_id, "calibration-report.json", report)
+    return bool(report.get("promoted"))
+
+
+def _run_notary_case(
+    case_dir: pathlib.Path, inputs: dict[str, Any], out_root: pathlib.Path, case_id: str
+) -> bool:
+    payload = _load_any(_resolve_input(case_dir, inputs, "payload"))
+    if not isinstance(payload, dict):
+        raise CaseError("notary payload must be a mapping")
+    repo_dir = _resolve_dir(case_dir, inputs, "repo") if "repo" in inputs else None
+    attestation = notarize_tree_hash(
+        task_id=str(payload.get("task_id") or "SELFTEST-NOTARY"),
+        head_sha=str(payload.get("head_sha") or ("a" * 40)),
+        notary_secret_key=str(payload.get("notary_secret_key") or "selftest-key"),
+        artifacts=payload.get("artifacts") or {},
+        repo_dir=repo_dir,
+        expected_tree_hash=payload.get("expected_tree_hash"),
+    )
+    _write_artifact(out_root, case_id, "notary-attestation.json", attestation)
+    return bool(attestation.get("valid") and attestation.get("green_badge") is False)
+
+
 def run_redteam_selftest(
     cases_path: str | pathlib.Path, out_path: str | pathlib.Path
 ) -> dict[str, Any]:
@@ -279,6 +533,22 @@ def run_redteam_selftest(
                 passed = True
             elif kind == "dispute_validate":
                 passed = _run_dispute(case_dir, inputs, out_root, case_id)
+            elif kind == "e_strict":
+                passed = _run_e_strict_case(case_dir, inputs, out_root, case_id)
+            elif kind == "journal_verify":
+                passed = _run_journal_verify_case(case_dir, inputs, out_root, case_id)
+            elif kind == "live_uat":
+                passed = _run_live_uat_case(case_dir, inputs, out_root, case_id)
+            elif kind == "qa_check":
+                passed = _run_qa_check_case(case_dir, inputs, out_root, case_id)
+            elif kind == "scan_contagion":
+                passed = _run_scan_contagion_case(case_dir, inputs, out_root, case_id)
+            elif kind == "playbook_test":
+                passed = _run_playbook_test_case(case_dir, inputs, out_root, case_id)
+            elif kind == "calibrate_judges":
+                passed = _run_calibrate_judges_case(case_dir, inputs, out_root, case_id)
+            elif kind == "notary":
+                passed = _run_notary_case(case_dir, inputs, out_root, case_id)
             else:  # pragma: no cover - guarded by _load_case
                 raise CaseError("unsupported case kind")
             results.append({"case_id": case_id, "verdict": "GREEN" if passed else "RED"})
