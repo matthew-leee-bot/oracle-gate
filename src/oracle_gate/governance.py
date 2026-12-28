@@ -62,14 +62,21 @@ def _parse_iso_utc(raw: str) -> _dt.datetime:
 # ---------------------------------------------------------------------------
 
 
+ESCALATION_EXIT_CODE: int = 2
+
+
 class EscalationStop(BaseException):
-    """Auto-stop signal terminating the Builder session cleanly with zero penalty."""
+    """Auto-stop signal terminating the Builder session cleanly with zero penalty.
+
+    Uses a dedicated non-zero ``exit_code`` (``2``) to distinguish an escalated
+    halt from a normal ``0`` completion while strictly keeping ``penalty == 0``.
+    """
 
     def __init__(self, packet: dict[str, Any]) -> None:
         super().__init__(f"ESCALATE_TO_HUMAN: {packet['blocker']}")
         self.packet = packet
         self.penalty = 0
-        self.exit_code = 0
+        self.exit_code = ESCALATION_EXIT_CODE
 
 
 def escalate_to_human(

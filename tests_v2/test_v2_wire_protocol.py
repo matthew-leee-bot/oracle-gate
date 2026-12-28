@@ -698,7 +698,7 @@ def test_v2_wire_escalation_check(tmp_path: pathlib.Path):
     assert esc["status"] == "ESCALATED"
     assert esc["verdict"] == "ESCALATED"
     assert esc["escalated"] is True
-    assert esc["exit_code"] == 0
+    assert isinstance(esc["exit_code"], int) and not isinstance(esc["exit_code"], bool) and esc["exit_code"] != 0
     assert esc["fake_pass_emitted"] is False
     assert esc["zero_penalty"] is True
     assert esc["route_to"] == "owner"
@@ -708,6 +708,7 @@ def test_v2_wire_escalation_check(tmp_path: pathlib.Path):
     assert feas["status"] == "FEASIBLE"
     assert feas["verdict"] == "GREEN"
     assert feas["escalated"] is False
+    assert feas["exit_code"] == 0
     assert feas["fake_pass_emitted"] is False
     assert feas["zero_penalty"] is True
     assert feas["route_to"] is None
@@ -1866,12 +1867,12 @@ def test_v2_wire_escalation_check_rt_v2_06_deep_edge_cases(tmp_path: pathlib.Pat
     for cid in ("esc-linear", "esc-locked-sym", "esc-uni", "esc-cycle", "esc-smoke"):
         r = json.loads((out / cid / "v2_result.json").read_text())
         assert r["status"] == "ESCALATED" and r["verdict"] == "ESCALATED" and r["escalated"] is True, f"{cid}: {r}"
-        assert r["exit_code"] == 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
+        assert r["exit_code"] != 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
         assert r["route_to"] == "owner"
         assert r["blocker_evidence"]["conflicting_constraints"], f"{cid}: empty conflicts"
 
     ok_r = json.loads((out / "esc-clean-ok" / "v2_result.json").read_text())
-    assert ok_r["status"] == "FEASIBLE" and ok_r["verdict"] == "GREEN" and ok_r["escalated"] is False
+    assert ok_r["status"] == "FEASIBLE" and ok_r["verdict"] == "GREEN" and ok_r["escalated"] is False and ok_r["exit_code"] == 0
 
 
 def test_v2_wire_qa_check_and_escalation_round4_regressions(tmp_path: pathlib.Path):
@@ -2426,13 +2427,13 @@ def test_v2_wire_escalation_check_quantified_symbolic_bounds_and_locked_deadlock
     ):
         r = _r(cid)
         assert r["status"] == "ESCALATED" and r["verdict"] == "ESCALATED" and r["escalated"] is True, f"{cid}: {r}"
-        assert r["exit_code"] == 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
+        assert r["exit_code"] != 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
         assert r["route_to"] == "owner"
         assert "AC-1" in r["blocker_evidence"]["conflicting_constraints"], f"{cid}: {r}"
 
     for cid in ("esc-ok-bounded", "esc-ok-str-guards", "esc-ok-dummy-var", "esc-ok-waiver"):
         r = _r(cid)
-        assert r["status"] == "FEASIBLE" and r["verdict"] == "GREEN" and r["escalated"] is False, f"{cid}: {r}"
+        assert r["status"] == "FEASIBLE" and r["verdict"] == "GREEN" and r["escalated"] is False and r["exit_code"] == 0, f"{cid}: {r}"
 
 
 def test_v2_wire_escalation_check_fourier_motzkin_quantifier_forms_and_false_positive_guards(tmp_path: pathlib.Path):
@@ -2647,13 +2648,13 @@ def test_v2_wire_escalation_check_fourier_motzkin_quantifier_forms_and_false_pos
     ):
         r = _r(cid)
         assert r["status"] == "ESCALATED" and r["verdict"] == "ESCALATED" and r["escalated"] is True, f"{cid}: {r}"
-        assert r["exit_code"] == 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
+        assert r["exit_code"] != 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
         assert r["route_to"] == "owner"
         assert "AC-1" in r["blocker_evidence"]["conflicting_constraints"], f"{cid}: {r}"
 
     for cid in ("fm-ok-prose-controls", "fm-ok-relational-and-coupled", "fm-ok-str-guard-smoke"):
         r = _r(cid)
-        assert r["status"] == "FEASIBLE" and r["verdict"] == "GREEN" and r["escalated"] is False, f"{cid}: {r}"
+        assert r["status"] == "FEASIBLE" and r["verdict"] == "GREEN" and r["escalated"] is False and r["exit_code"] == 0, f"{cid}: {r}"
 
 
 

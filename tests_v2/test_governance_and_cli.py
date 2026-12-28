@@ -88,7 +88,7 @@ def test_escalate_to_human_auto_stops_with_zero_penalty_and_freezes_journal(tmp_
 
     stop = exc_info.value
     assert stop.penalty == 0
-    assert stop.exit_code == 0
+    assert stop.exit_code != 0
     assert stop.packet["session_terminated"] is True
     assert stop.packet["journal_frozen"] is True
     assert stop.packet["journal_entries"] == 1

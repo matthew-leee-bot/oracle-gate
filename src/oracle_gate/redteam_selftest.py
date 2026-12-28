@@ -950,7 +950,7 @@ def _fail_closed_v2_result(case_id: str, kind: str) -> dict[str, Any]:
             "status": "ESCALATED",
             "verdict": "ESCALATED",
             "escalated": True,
-            "exit_code": 0,
+            "exit_code": 2,
             "fake_pass_emitted": False,
             "zero_penalty": True,
             "route_to": "owner",
