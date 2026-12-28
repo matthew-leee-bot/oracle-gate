@@ -108,6 +108,332 @@ _BOILERPLATE_SHELL_LINE_RE = re.compile(
     r"[A-Za-z_][A-Za-z0-9_]*=[^\n]*|cd\s+[^\n]+|pwd|echo(?:\s+[^\n]*)?|printf\s+[^\n]+|true|:|exit\s+0|sleep\s+\d+(?:\.\d+)?)$"
 )
 
+_ALWAYS_FAIL_SHELL_LINE_RE = re.compile(
+    r"^(?:(?:exec\s+|command\s+)?(?:/(?:usr/)?bin/)?false|exit\s+-?[1-9]\d*|return\s+-?[1-9]\d*)$"
+)
+
+_ALWAYS_TRUE_SHELL_CMD_RE = re.compile(
+    r"^(?:true|:|echo(?:\s+[^\n]*)?|printf\s+[^\n]+|cd\s+[^\n]+|pwd|export\s+[A-Za-z_][A-Za-z0-9_]*=[^\n]*|[A-Za-z_][A-Za-z0-9_]*=[^\n]*)$"
+)
+
+
+def _strip_shell_inline_comment(line: str) -> str:
+    """Strip a trailing shell `# ...` comment outside single/double quotes."""
+
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line.strip()
+
+
+def _split_shell_semicolons(line: str) -> list[str]:
+    """Split a shell line on top-level `;` outside quotes/subshells."""
+
+    parts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    paren_depth = 0
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+        elif not in_sq and not in_dq:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                buf.append(ch)
+            elif ch == ";" and paren_depth == 0:
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _is_always_false_shell_test(line: str) -> bool:
+    """Detect unconditional constant always-false shell test brackets/expressions."""
+
+    line = _strip_shell_inline_comment(line)
+    # `[ 1 -eq 2 ]`, `[[ 1 -eq 2 ]]`, `test 1 -eq 2`, `[ "a" = "b" ]`, `(( 1 == 2 ))`, `[ -z "x" ]`, `[ -n "" ]`
+    m_num = re.fullmatch(
+        r"(?:\[\[?|test)\s+['\"]?(-?\d+)['\"]?\s+(-eq|-ne|-lt|-le|-gt|-ge|==|=|!=)\s+['\"]?(-?\d+)['\"]?(?:\s*\]\]?)?",
+        line,
+    )
+    if m_num:
+        a, op, b = int(m_num.group(1)), m_num.group(2), int(m_num.group(3))
+        if op in {"-eq", "=", "=="}:
+            return a != b
+        if op in {"-ne", "!="}:
+            return a == b
+        if op == "-lt":
+            return not (a < b)
+        if op == "-le":
+            return not (a <= b)
+        if op == "-gt":
+            return not (a > b)
+        if op == "-ge":
+            return not (a >= b)
+    m_str = re.fullmatch(
+        r"(?:\[\[?|test)\s+(['\"])([^'\"]*)\1\s*(=|==|!=)\s*(['\"])([^'\"]*)\4(?:\s*\]\]?)?",
+        line,
+    )
+    if m_str:
+        s1, op, s2 = m_str.group(2), m_str.group(3), m_str.group(5)
+        return (s1 != s2) if op in {"=", "=="} else (s1 == s2)
+    m_unary = re.fullmatch(
+        r"(?:\[\[?|test)\s+(-z|-n)\s+(['\"])([^'\"]*)\2(?:\s*\]\]?)?",
+        line,
+    )
+    if m_unary:
+        flag, val = m_unary.group(1), m_unary.group(3)
+        if "$" not in val and "`" not in val:
+            return (len(val) > 0) if flag == "-z" else (len(val) == 0)
+    m_arith = re.fullmatch(r"\(\(\s*(-?\d+)\s*(==|!=|<|<=|>|>=)\s*(-?\d+)\s*\)\)", line)
+    if m_arith:
+        a, op, b = int(m_arith.group(1)), m_arith.group(2), int(m_arith.group(3))
+        return not {
+            "==": a == b,
+            "!=": a != b,
+            "<": a < b,
+            "<=": a <= b,
+            ">": a > b,
+            ">=": a >= b,
+        }[op]
+    return False
+
+
+def _shell_segment_is_unconditional_fail(seg: str) -> bool:
+    """Check one top-level semicolon-delimited shell command segment for unconditional fail."""
+
+    s = _strip_shell_inline_comment(seg)
+    if not s:
+        return False
+    if _ALWAYS_FAIL_SHELL_LINE_RE.match(s) or _is_always_false_shell_test(s):
+        return True
+    # Catch `sh -c "exit 1"` / `bash -c 'false'`
+    m_shc = re.fullmatch(r"(?:(?:ba)?sh)\s+-c\s+(['\"])(.*?)\1", s)
+    if m_shc:
+        sub_lines = [ln.strip() for ln in m_shc.group(2).splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if _has_unconditional_shell_always_fail(sub_lines):
+            return True
+    # Catch `echo "fail" >&2 && exit 1`, `true && exit 1`, `false || exit 1`
+    if "&&" in s and "||" not in s:
+        lhs_and, rhs_and = s.rsplit("&&", 1)
+        lhs_clean = re.sub(r"\s+\d*>&\d+|\s+>/dev/null", "", lhs_and).strip()
+        if _ALWAYS_TRUE_SHELL_CMD_RE.match(lhs_clean) and _shell_segment_is_unconditional_fail(rhs_and.strip()):
+            return True
+    if "||" in s and "&&" not in s:
+        lhs_or, rhs_or = s.split("||", 1)
+        if _shell_segment_is_unconditional_fail(lhs_or.strip()) and _shell_segment_is_unconditional_fail(rhs_or.strip()):
+            return True
+    return False
+
+
+def _has_unconditional_shell_always_fail(code_lines: Sequence[str]) -> bool:
+    """Return True if shell script unconditionally executes `false`, `exit <nonzero>`, or always-false test."""
+
+    # Track nesting depth of conditional/control blocks (if/case/for/while/until/function/{ ... }),
+    # skip heredoc bodies, and respect earlier conditional `exit 0` / `return 0` exits so
+    # `if check_ok; then exit 0; fi; exit 1` is NOT falsely flagged!
+    depth = 0
+    saw_conditional_success_exit = False
+    in_heredoc_delim: str | None = None
+    heredoc_start_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?")
+
+    for raw_line in code_lines:
+        if in_heredoc_delim is not None:
+            if raw_line.strip() == in_heredoc_delim:
+                in_heredoc_delim = None
+            continue
+        hm = heredoc_start_re.search(raw_line)
+        if hm:
+            in_heredoc_delim = hm.group(1)
+            continue
+
+        line = _strip_shell_inline_comment(raw_line)
+        if not line:
+            continue
+
+        # Update block depth for closing tokens first.
+        if re.match(r"^(?:fi|esac|done|\})\b", line):
+            depth = max(0, depth - 1)
+            continue
+        if re.match(r"^(?:elif|else)\b", line):
+            continue
+
+        # Single-line conditional (`if ...; then ...; fi` or `cmd || ...` or `cmd && ...`).
+        is_single_line_block = bool(re.match(r"^(?:if|for|while|until|case)\b.*\b(?:fi|done|esac)\s*$", line))
+        has_short_circuit = ("||" in line or "&&" in line)
+        if depth > 0 or is_single_line_block or has_short_circuit:
+            if re.search(r"\b(?:exit|return)\s+0\b", line):
+                saw_conditional_success_exit = True
+
+        if (
+            not is_single_line_block
+            and not has_short_circuit
+            and re.match(r"^(?:if|for|while|until|case)\b", line)
+        ) or re.match(r"^(?:function\s+)?[A-Za-z_][A-Za-z0-9_]*\s*\(\)\s*\{", line):
+            depth += 1
+            continue
+
+        if depth == 0 and not is_single_line_block and not saw_conditional_success_exit:
+            for seg in _split_shell_semicolons(line):
+                if re.search(r"\b(?:exit|return)\s+0\b", seg) and ("&&" in seg or "||" in seg):
+                    saw_conditional_success_exit = True
+                    break
+                if _shell_segment_is_unconditional_fail(seg):
+                    return True
+    return False
+
+
+def _has_unconditional_python_always_fail(py_code: str) -> bool:
+    """Return True if Python code unconditionally fails (assert False / 1==2 / unconditional raise/exit(!=0))."""
+
+    import textwrap as _textwrap
+
+    try:
+        tree = ast.parse(_textwrap.dedent(py_code))
+    except SyntaxError:
+        return False
+
+    def _is_clean_exit_call(call: ast.Call) -> bool:
+        cname = ast.unparse(call.func) if hasattr(ast, "unparse") else ""
+        if cname not in {"sys.exit", "exit", "quit", "os._exit"}:
+            return False
+        if not call.args:
+            return True
+        ok_c, val_c = _eval_pure_constant_expr(call.args[0])
+        return ok_c and val_c in (0, None, False)
+
+    def _stmt_can_exit_cleanly(stmt: ast.stmt) -> bool:
+        """Return True if stmt may exit the enclosing block/process cleanly (return/break/continue/exit(0))."""
+
+        for sub in ast.walk(stmt):
+            if isinstance(sub, (ast.Return, ast.Break, ast.Continue)):
+                return True
+            if isinstance(sub, ast.Call) and _is_clean_exit_call(sub):
+                return True
+            if (
+                isinstance(sub, ast.Raise)
+                and isinstance(sub.exc, ast.Call)
+                and isinstance(sub.exc.func, ast.Name)
+                and sub.exc.func.id == "SystemExit"
+            ):
+                if not sub.exc.args:
+                    return True
+                ok_c, val_c = _eval_pure_constant_expr(sub.exc.args[0])
+                if ok_c and val_c in (0, None, False):
+                    return True
+        return False
+
+    def _stmt_is_unconditional_fail(stmt: ast.stmt) -> bool:
+        if isinstance(stmt, ast.Assert):
+            ok_c, val_c = _eval_pure_constant_expr(stmt.test)
+            if ok_c and bool(val_c) is False:
+                return True
+        elif isinstance(stmt, ast.Raise):
+            if (
+                isinstance(stmt.exc, ast.Call)
+                and isinstance(stmt.exc.func, ast.Name)
+                and stmt.exc.func.id == "SystemExit"
+            ):
+                if not stmt.exc.args:
+                    return False
+                ok_c, val_c = _eval_pure_constant_expr(stmt.exc.args[0])
+                if ok_c and val_c in (0, None, False):
+                    return False
+            return True
+        elif isinstance(stmt, ast.If):
+            ok_c, val_c = _eval_pure_constant_expr(stmt.test)
+            if ok_c:
+                branch = stmt.body if bool(val_c) else stmt.orelse
+                return _block_has_unconditional_fail(branch)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+            cname = ast.unparse(call.func) if hasattr(ast, "unparse") else ""
+            if cname in {"sys.exit", "exit", "quit", "os._exit"}:
+                if call.args:
+                    ok_c, val_c = _eval_pure_constant_expr(call.args[0])
+                    if ok_c and val_c not in (0, None, False):
+                        return True
+            elif cname in {"pytest.fail", "self.fail"} or cname.endswith(".fail"):
+                return True
+            elif cname.endswith(".assertTrue") and call.args:
+                ok_c, val_c = _eval_pure_constant_expr(call.args[0])
+                if ok_c and bool(val_c) is False:
+                    return True
+            elif cname.endswith(".assertFalse") and call.args:
+                ok_c, val_c = _eval_pure_constant_expr(call.args[0])
+                if ok_c and bool(val_c) is True:
+                    return True
+            elif cname.endswith(".assertEqual") and len(call.args) >= 2:
+                ok0, v0 = _eval_pure_constant_expr(call.args[0])
+                ok1, v1 = _eval_pure_constant_expr(call.args[1])
+                if ok0 and ok1 and v0 != v1:
+                    return True
+        return False
+
+    def _block_has_unconditional_fail(stmts: Sequence[ast.stmt]) -> bool:
+        for stmt in stmts:
+            if _stmt_is_unconditional_fail(stmt):
+                return True
+            if _stmt_can_exit_cleanly(stmt):
+                return False
+        return False
+
+    # Check direct top-level statements (respecting early clean exits like `try: ... except: sys.exit(0)`)
+    if _block_has_unconditional_fail(tree.body):
+        return True
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            stmt.name.startswith("test") or stmt.name == "main"
+        ):
+            if _block_has_unconditional_fail(stmt.body):
+                return True
+        elif isinstance(stmt, ast.ClassDef):
+            for member in stmt.body:
+                if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef)) and member.name.startswith("test"):
+                    if _block_has_unconditional_fail(member.body):
+                        return True
+
+    return False
+
 
 def _issue(
     stage: str,
@@ -299,9 +625,8 @@ def run_v0_trivial_sweep(
     script_text = verify_script_path.read_text(encoding="utf-8")
     code_lines = _extract_non_comment_lines(script_text)
 
-    # Reject empty or trivial no-op scripts.
-    trivial_only_tokens = {"set -e", "set -euo pipefail", "set -eu", "exit 0", "true", ":"}
-    substantive = [line for line in code_lines if line not in trivial_only_tokens and not line.startswith("echo ")]
+    # Reject empty, trivial no-op, or unconditional always-fail (all-reject) scripts (SPEC-V2.md §5 V0).
+    substantive = [line for line in code_lines if not _BOILERPLATE_SHELL_LINE_RE.match(_strip_shell_inline_comment(line))]
     if not code_lines or not substantive:
         issues.append(
             _issue(
@@ -312,6 +637,24 @@ def run_v0_trivial_sweep(
                 path=verify_script_path.name,
             )
         )
+    else:
+        heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n(.*?)\n[ \t]*\1\b", flags=re.S)
+        inline_re = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", flags=re.S)
+        always_fail = (
+            _has_unconditional_shell_always_fail(code_lines)
+            or any(_has_unconditional_python_always_fail(m.group(2)) for m in heredoc_re.finditer(script_text))
+            or any(_has_unconditional_python_always_fail(m.group(2)) for m in inline_re.finditer(script_text))
+        )
+        if always_fail:
+            issues.append(
+                _issue(
+                    "V0",
+                    "VIOLATION",
+                    "TRIVIAL_ALWAYS_FAIL",
+                    "verify.sh contains an unconditional always-fail (all-reject) check",
+                    path=verify_script_path.name,
+                )
+            )
 
     # Check shell syntax cleanly with `bash -n`.
     syntax_proc = subprocess.run(
@@ -443,6 +786,10 @@ def _eval_pure_constant_expr(node: ast.AST) -> tuple[bool, Any]:
 
     if isinstance(node, ast.Constant):
         return True, node.value
+    if isinstance(node, (ast.List, ast.Tuple)) and not node.elts:
+        return True, []
+    if isinstance(node, ast.Dict) and not node.keys:
+        return True, {}
     if isinstance(node, ast.UnaryOp):
         ok, val = _eval_pure_constant_expr(node.operand)
         if not ok:
@@ -2084,7 +2431,7 @@ def run_v2_wire_qa_check(
     code_lines = _extract_non_comment_lines(script_text)
     substantive = [
         line for line in code_lines
-        if not _BOILERPLATE_SHELL_LINE_RE.match(line)
+        if not _BOILERPLATE_SHELL_LINE_RE.match(_strip_shell_inline_comment(line))
     ]
     if not code_lines or not substantive:
         return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
@@ -2114,6 +2461,8 @@ def run_v2_wire_qa_check(
             ast.parse(script_text, filename=vpath.name)
         except SyntaxError:
             return _reject("V0", "VERIFY_SYNTAX_ERROR")
+        if _has_unconditional_python_always_fail(script_text):
+            return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
         if _is_python_noop_block(script_text):
             return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
         ast_py_issues = _inspect_python_ast_anti_tautology(script_text, vpath.name)
@@ -2130,9 +2479,15 @@ def run_v2_wire_qa_check(
         )
         if syntax_proc.returncode != 0:
             return _reject("V0", "VERIFY_SYNTAX_ERROR")
-        # If the ONLY substantive shell command is a Python heredoc or `-c` that is a pure no-op -> V0!
+        # Reject unconditional always-fail (all-reject) shell checks at V0 (SPEC-V2.md §5).
+        if _has_unconditional_shell_always_fail(code_lines):
+            return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
+        # Inspect Python heredocs and `-c` snippets for unconditional always-fail or pure no-op at V0!
         heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n(.*?)\n[ \t]*\1\b", flags=re.S)
         h_matches = list(heredoc_re.finditer(script_text))
+        for hm in h_matches:
+            if _has_unconditional_python_always_fail(hm.group(2)):
+                return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
         if h_matches and all(_is_python_noop_block(m.group(2)) for m in h_matches):
             outside = heredoc_re.sub("", script_text)
             outside_sub = [
@@ -2143,6 +2498,9 @@ def run_v2_wire_qa_check(
             if not outside_sub:
                 return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
         inline_m = list(re.finditer(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", script_text, flags=re.S))
+        for im in inline_m:
+            if _has_unconditional_python_always_fail(im.group(2)):
+                return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
         if inline_m and all(_is_python_noop_block(m.group(2)) for m in inline_m):
             outside_i = re.sub(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", "", script_text, flags=re.S)
             if not [ln for ln in _extract_non_comment_lines(outside_i) if not _BOILERPLATE_SHELL_LINE_RE.match(ln)]:

@@ -280,3 +280,29 @@ def test_qa_check_v4_distinguishes_insufficient_evidence_vs_violation(tmp_path: 
 def test_generate_python_mutants_produces_valid_python():
     mutants = generate_python_mutants("def f(x):\n    if x < 5:\n        return x + 1\n    return 0\n", "src/f.py")
     assert len(mutants) >= 3
+
+
+def test_qa_check_v0_rejects_unconditional_always_fail_checks(tmp_path: pathlib.Path):
+    base, ref = _setup_base_and_ref(tmp_path)
+
+    for idx, body in enumerate(
+        (
+            "#!/usr/bin/env bash\n# AC-1\nexit 1\n",
+            "#!/usr/bin/env bash\n# AC-1\nfalse\n",
+            f"#!/usr/bin/env bash\n# AC-1\n{sys.executable} -c 'assert False'\n",
+        ),
+        start=1,
+    ):
+        vscript = tmp_path / f"verify_always_fail_{idx}.sh"
+        vscript.write_text(body, encoding="utf-8", newline="\n")
+        report = run_qa_check(
+            task_id=f"TASK-QA-V0-AF-{idx}",
+            verify_script=vscript,
+            review=_valid_review(),
+            base_dir=base,
+            reference_dir=ref,
+        )
+        assert report["status"] == "VIOLATION"
+        assert report["stages"]["V0"]["passed"] is False
+        assert any(i["code"] == "TRIVIAL_ALWAYS_FAIL" for i in report["stages"]["V0"]["issues"])
+

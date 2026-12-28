@@ -1596,6 +1596,8 @@ def _extract_numeric_bounds(rec: Mapping[str, Any]) -> list[tuple[str, str, floa
 def _bounds_conflict(op1: str, v1: float, op2: str, v2: float) -> bool:
     """Return True iff two bounds on the same quantity have an empty intersection."""
 
+    if ((op1 == "==" and op2 == "!=") or (op1 == "!=" and op2 == "==")) and abs(v1 - v2) <= 1e-12:
+        return True
     # Compute tightest lower and upper constraints from the pair.
     low: tuple[float, bool] | None = None  # (val, inclusive)
     high: tuple[float, bool] | None = None
@@ -1700,6 +1702,21 @@ def _safe_eval_numeric_ast(node: ast.AST, env: Mapping[str, float]) -> float | N
             return (left // right) if right != 0 else None
         if isinstance(node.op, ast.Pow) and abs(right) <= 6:
             return left ** right
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        args_eval = [_safe_eval_numeric_ast(a, env) for a in node.args]
+        if any(v is None for v in args_eval):
+            return None
+        nums = [float(v) for v in args_eval if v is not None]
+        if node.func.id == "abs" and len(nums) == 1:
+            return abs(nums[0])
+        if node.func.id == "min" and len(nums) >= 2:
+            return min(nums)
+        if node.func.id == "max" and len(nums) >= 2:
+            return max(nums)
+        if node.func.id == "round" and len(nums) in (1, 2):
+            return float(round(nums[0], int(nums[1]))) if len(nums) == 2 else float(round(nums[0]))
+        if node.func.id == "pow" and len(nums) == 2 and abs(nums[1]) <= 6:
+            return nums[0] ** nums[1]
     return None
 
 
@@ -1728,10 +1745,15 @@ def _normalize_formal_expr(raw: str) -> str:
         s,
         flags=re.I,
     )
-    # Normalize interval syntax `x in [a, b]` -> `(a <= x and x <= b)`
+    # Normalize interval syntax `x in [a, b]` / `x in (a, b)` -> conjunction of bounds
     s = re.sub(
         r"([A-Za-z_][A-Za-z0-9_.()]*)\s+in\s+\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]",
         r"(\2 <= \1 and \1 <= \3)",
+        s,
+    )
+    s = re.sub(
+        r"([A-Za-z_][A-Za-z0-9_.()]*)\s+in\s+\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)",
+        r"(\2 < \1 and \1 < \3)",
         s,
     )
     s = re.sub(r"(?<![=!<>])=(?!=)", "==", s)
@@ -1766,14 +1788,16 @@ def _canonical_bound_key(lk: str, op: str) -> str:
     return lk
 
 
-def _normalize_call_key_and_rhs(lhs: ast.AST, rhs: ast.AST) -> tuple[str, ast.AST]:
-    """Normalize dummy variable names in `f(x, y) <op> rhs(x, y)` to `f(__arg0__, __arg1__)`."""
+def _normalize_call_key_and_rhs(
+    lhs: ast.AST, rhs: ast.AST, guard: str = ""
+) -> tuple[str, ast.AST, str]:
+    """Normalize dummy variable names in `f(x, y) <op> rhs(x, y)` AND its guard to `__arg0__`, `__arg1__`."""
 
     if not (isinstance(lhs, ast.Call) and isinstance(lhs.func, ast.Name) and lhs.args):
         lk = _expr_key(lhs)
-        return ("__output__" if lk.lower() in _OUTPUT_VAR_ALIASES else lk), rhs
+        return ("__output__" if lk.lower() in _OUTPUT_VAR_ALIASES else lk), rhs, guard
     if not all(isinstance(a, ast.Name) for a in lhs.args):
-        return _expr_key(lhs), rhs
+        return _expr_key(lhs), rhs, guard
     rename: dict[str, str] = {}
     for idx, arg in enumerate(lhs.args):
         assert isinstance(arg, ast.Name)
@@ -1789,8 +1813,127 @@ def _normalize_call_key_and_rhs(lhs: ast.AST, rhs: ast.AST) -> tuple[str, ast.AS
 
     norm_rhs = _Renamer().visit(_copy.deepcopy(rhs))
     ast.fix_missing_locations(norm_rhs)
+    norm_guard = guard
+    if guard:
+        for old_v, new_v in sorted(rename.items(), key=lambda kv: -len(kv[0])):
+            norm_guard = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(old_v)}(?![A-Za-z0-9_])", new_v, norm_guard)
     norm_args = ",".join(f"__arg{i}__" for i in range(len(lhs.args)))
-    return f"{lhs.func.id}({norm_args})", norm_rhs
+    return f"{lhs.func.id}({norm_args})", norm_rhs, norm_guard
+
+
+def _is_target_lhs(node: ast.AST) -> bool:
+    """Return True if node is a function call `f(...)` or an output-alias identifier."""
+
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return True
+    if isinstance(node, ast.Name) and node.id.lower() in _OUTPUT_VAR_ALIASES:
+        return True
+    return False
+
+
+def _canonicalize_symbolic_comparison(
+    left: ast.AST, op: str, right: ast.AST
+) -> tuple[ast.AST, str, ast.AST]:
+    """Place target call / output alias on LHS and algebraically isolate simple `target ± E` or `c * target`."""
+
+    import copy as _copy
+
+    # 1. If right is a direct call/output-alias and left is not (e.g. `x <= f(x)`), flip!
+    if _is_target_lhs(right) and not _is_target_lhs(left):
+        return right, _FLIP_OP[op], left
+    # 1b. If right is a simple identifier not referenced inside a compound left expr (e.g. `2 * x <= fee`), flip!
+    if (
+        isinstance(right, ast.Name)
+        and isinstance(left, (ast.BinOp, ast.UnaryOp))
+        and not _is_target_lhs(left)
+        and right.id not in {n.id for n in ast.walk(left) if isinstance(n, ast.Name)}
+    ):
+        return right, _FLIP_OP[op], left
+
+    # 2. If left is `target ± E`, `E + target`, `c * target`, `target / c`, or `-target`, isolate `target`!
+    def _try_isolate(lhs_n: ast.AST, op_n: str, rhs_n: ast.AST) -> tuple[ast.AST, str, ast.AST] | None:
+        if isinstance(lhs_n, ast.UnaryOp) and isinstance(lhs_n.op, ast.USub) and _is_target_lhs(lhs_n.operand):
+            return lhs_n.operand, _FLIP_OP[op_n], ast.UnaryOp(op=ast.USub(), operand=_copy.deepcopy(rhs_n))
+        if isinstance(lhs_n, ast.BinOp):
+            if isinstance(lhs_n.op, ast.Add):
+                if _is_target_lhs(lhs_n.left):
+                    return lhs_n.left, op_n, ast.BinOp(left=_copy.deepcopy(rhs_n), op=ast.Sub(), right=_copy.deepcopy(lhs_n.right))
+                if _is_target_lhs(lhs_n.right):
+                    return lhs_n.right, op_n, ast.BinOp(left=_copy.deepcopy(rhs_n), op=ast.Sub(), right=_copy.deepcopy(lhs_n.left))
+            elif isinstance(lhs_n.op, ast.Sub):
+                if _is_target_lhs(lhs_n.left):
+                    return lhs_n.left, op_n, ast.BinOp(left=_copy.deepcopy(rhs_n), op=ast.Add(), right=_copy.deepcopy(lhs_n.right))
+                if _is_target_lhs(lhs_n.right):
+                    return lhs_n.right, _FLIP_OP[op_n], ast.BinOp(left=_copy.deepcopy(lhs_n.left), op=ast.Sub(), right=_copy.deepcopy(rhs_n))
+            elif isinstance(lhs_n.op, ast.Mult):
+                ok_l, lv = _const_literal(lhs_n.left)
+                ok_r, rv = _const_literal(lhs_n.right)
+                if ok_l and isinstance(lv, (int, float)) and not isinstance(lv, bool) and lv != 0 and _is_target_lhs(lhs_n.right):
+                    new_op = op_n if lv > 0 else _FLIP_OP[op_n]
+                    return lhs_n.right, new_op, ast.BinOp(left=_copy.deepcopy(rhs_n), op=ast.Div(), right=ast.Constant(value=float(lv)))
+                if ok_r and isinstance(rv, (int, float)) and not isinstance(rv, bool) and rv != 0 and _is_target_lhs(lhs_n.left):
+                    new_op = op_n if rv > 0 else _FLIP_OP[op_n]
+                    return lhs_n.left, new_op, ast.BinOp(left=_copy.deepcopy(rhs_n), op=ast.Div(), right=ast.Constant(value=float(rv)))
+            elif isinstance(lhs_n.op, ast.Div):
+                ok_r, rv = _const_literal(lhs_n.right)
+                if ok_r and isinstance(rv, (int, float)) and not isinstance(rv, bool) and rv != 0 and _is_target_lhs(lhs_n.left):
+                    new_op = op_n if rv > 0 else _FLIP_OP[op_n]
+                    return lhs_n.left, new_op, ast.BinOp(left=_copy.deepcopy(rhs_n), op=ast.Mult(), right=ast.Constant(value=float(rv)))
+        return None
+
+    iso_l = _try_isolate(left, op, right)
+    if iso_l is not None:
+        ast.fix_missing_locations(iso_l[2])
+        return iso_l
+    iso_r = _try_isolate(right, _FLIP_OP[op], left)
+    if iso_r is not None:
+        ast.fix_missing_locations(iso_r[2])
+        return iso_r
+    return left, op, right
+
+
+def _preprocess_guard_text(guard_expr: str) -> str:
+    """Expand shared quantifier guards like `x, y > 0` or `x, y in [0, 10]` into Python boolean syntax."""
+
+    s = guard_expr.strip()
+    if not s:
+        return ""
+    # Strip optional outer parens around bound var list like `(x, y) > 0` or `where`/`such that`.
+    s = re.sub(r"\b(?:where|such\s+that|with)\b", " and ", s, flags=re.I)
+    # Distribute `x, y > 0` or `x, y in [0, 10]` or `x, y in R+` over each identifier before the predicate.
+    s = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)+)\s*(<=|>=|<|>|==|!=|≤|≥|≠|(?:in|∈)\s*(?:\[[^\]]+\]|\([^)]+\)|[A-Za-z_ℝℤℕ+]+))",
+        lambda m: " and ".join(
+            f"{v.strip()} {m.group(2)}" for v in m.group(1).split(",") if v.strip()
+        ),
+        s,
+    )
+    # Remaining commas outside bracketed intervals `[a, b]` / `(a, b)` act as conjunctions (`x > 0, y > 0`).
+    out_chars: list[str] = []
+    bracket_depth = 0
+    for ch in s:
+        if ch in "[(":
+            bracket_depth += 1
+            out_chars.append(ch)
+        elif ch in "])":
+            bracket_depth = max(0, bracket_depth - 1)
+            out_chars.append(ch)
+        elif ch == "," and bracket_depth == 0:
+            out_chars.append(" and ")
+        else:
+            out_chars.append(ch)
+    cleaned = "".join(out_chars)
+    cleaned = re.sub(
+        r"\b[A-Za-z_][A-Za-z0-9_]*\s+(?:in|∈)\s+(?:R|ℝ|Z|ℤ|int|float|real|number|numbers)\b",
+        "True",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:in|∈)\s+(?:N|ℕ|nat|natural)\b", r"\1 >= 0", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:in|∈)\s+(?:R\+|ℝ\+|positive)\b", r"\1 > 0", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bpositive\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"\1 > 0", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bnon[-\s]?negative\s+([A-Za-z_][A-Za-z0-9_]*)\b", r"\1 >= 0", cleaned, flags=re.I)
+    return _normalize_formal_expr(cleaned)
 
 
 def _extract_guard_bounds(guard_expr: str) -> list[tuple[str, str, float]]:
@@ -1798,7 +1941,7 @@ def _extract_guard_bounds(guard_expr: str) -> list[tuple[str, str, float]]:
         return []
     out: list[tuple[str, str, float]] = []
     try:
-        tree = ast.parse(_normalize_formal_expr(guard_expr), mode="eval")
+        tree = ast.parse(_preprocess_guard_text(guard_expr), mode="eval")
     except SyntaxError:
         return []
 
@@ -1823,6 +1966,42 @@ def _extract_guard_bounds(guard_expr: str) -> list[tuple[str, str, float]]:
     return out
 
 
+def _extract_guard_literals(guard_expr: str) -> list[tuple[str, str, Any]]:
+    """Extract non-numeric literal equality/inequality guards like `tier == 'vip'` or `not is_vip`."""
+
+    if not guard_expr:
+        return []
+    out: list[tuple[str, str, Any]] = []
+    try:
+        tree = ast.parse(_preprocess_guard_text(guard_expr), mode="eval")
+    except SyntaxError:
+        return []
+
+    def _walk(node: ast.AST) -> None:
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+            for v in node.values:
+                _walk(v)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and isinstance(node.operand, ast.Name):
+            out.append((node.operand.id, "==", False))
+        elif isinstance(node, ast.Name) and node.id not in {"True", "False", "None"}:
+            out.append((node.id, "==", True))
+        elif isinstance(node, ast.Compare):
+            left = node.left
+            for op_node, right in zip(node.ops, node.comparators):
+                op = _OP_MAP.get(type(op_node))
+                if op in {"==", "!="}:
+                    lc, lv = _const_literal(left)
+                    rc, rv = _const_literal(right)
+                    if rc and not lc and (isinstance(rv, (str, bool)) or rv is None):
+                        out.append((_expr_key(left), op, rv))
+                    elif lc and not rc and (isinstance(lv, (str, bool)) or lv is None):
+                        out.append((_expr_key(right), op, lv))
+                left = right
+
+    _walk(tree.body)
+    return out
+
+
 def _guards_overlap(g1: str, g2: str) -> bool:
     """Return True iff two premise guards can be simultaneously satisfied."""
 
@@ -1830,11 +2009,19 @@ def _guards_overlap(g1: str, g2: str) -> bool:
         return True
     b1 = _extract_guard_bounds(g1)
     b2 = _extract_guard_bounds(g2)
-    if not b1 or not b2:
-        return False
     for k1, op1, v1 in b1:
         for k2, op2, v2 in b2:
             if k1 == k2 and _bounds_conflict(op1, v1, op2, v2):
+                return False
+    l1 = _extract_guard_literals(g1)
+    l2 = _extract_guard_literals(g2)
+    for k1, op1, v1 in l1:
+        for k2, op2, v2 in l2:
+            if k1 != k2:
+                continue
+            if op1 == "==" and op2 == "==" and (type(v1) is not type(v2) or v1 != v2):
+                return False
+            if ((op1 == "==" and op2 == "!=") or (op1 == "!=" and op2 == "==")) and type(v1) is type(v2) and v1 == v2:
                 return False
     return True
 
@@ -1844,7 +2031,18 @@ def _guard_holds_for_point(guard: str, env: Mapping[str, float]) -> bool:
         return True
     bounds = _extract_guard_bounds(guard)
     if not bounds:
-        return False
+        # Pure unrestrictive domain guard like `x in R` or relational guard `x < y` -> evaluate directly.
+        try:
+            g_tree = ast.parse(_preprocess_guard_text(guard), mode="eval")
+            if isinstance(g_tree.body, ast.Compare) and len(g_tree.body.ops) == 1:
+                lv = _safe_eval_numeric_ast(g_tree.body.left, env)
+                rv = _safe_eval_numeric_ast(g_tree.body.comparators[0], env)
+                op_s = _OP_MAP.get(type(g_tree.body.ops[0]))
+                if lv is not None and rv is not None and op_s:
+                    return _eval_const_cmp(op_s, lv, rv)
+        except SyntaxError:
+            pass
+        return True
     for var, op, val in bounds:
         if var not in env:
             if len(env) == 1:
@@ -1911,6 +2109,7 @@ def _are_disjoint_enum_names(a: str, b: str) -> bool:
 def _check_formal_constraints(
     records: Sequence[Mapping[str, Any]],
     smoke_examples: Sequence[Mapping[str, Any]],
+    locked_test_points: Sequence[tuple[str, float, dict[str, float], str]] = (),
 ) -> tuple[set[str], list[str]]:
     """Parse ``formal_constraint`` clauses via Python AST and detect UNSAT contradictions."""
 
@@ -1923,21 +2122,23 @@ def _check_formal_constraints(
     lit_eqs: dict[str, list[tuple[Any, str, str]]] = {}  # lhs -> [(literal, cid, guard)]
     lit_neqs: dict[str, list[tuple[Any, str, str]]] = {}
     sym_eqs: dict[str, list[tuple[ast.AST, str, str]]] = {}  # lhs -> [(rhs_ast, cid, guard)]
-    sym_bounds: dict[str, list[tuple[str, ast.AST, str, str]]] = {}  # canon_lhs -> [(op, norm_rhs_ast, cid, guard)]
+    sym_bounds: dict[str, list[tuple[str, ast.AST, str, str, bool]]] = {}  # canon_lhs -> [(op, norm_rhs_ast, cid, norm_guard, is_universal)]
     rel_pairs: list[tuple[str, str, str, str, str]] = []  # (lhs, op, rhs, cid, guard)
     mono_fn_dirs: dict[str, list[tuple[str, str]]] = {}  # fn_name -> [("inc"|"dec", cid)]
     universal_fn_bounds: dict[str, list[tuple[str, float, str, str]]] = {}  # fn_name -> [(op, val, cid, guard)]
     point_fn_eqs: dict[str, list[tuple[float, dict[str, float], str]]] = {}  # fn_name -> [(val, arg_env, cid)]
+    for fn_nm_lt, val_lt, env_lt, cid_lt in locked_test_points:
+        point_fn_eqs.setdefault(fn_nm_lt, []).append((val_lt, env_lt, cid_lt))
     allowed_sets: dict[str, list[tuple[frozenset[Any], str, str]]] = {}  # lhs -> [(set, cid, guard)]
     type_claims: dict[str, list[tuple[str, str, str]]] = {}  # expr -> [(type_name, cid, guard)]
     expr_bounds_ast: list[tuple[ast.AST, str, float, str, str]] = []  # (lhs_ast, op, val, cid, guard)
     path_pred_pos: dict[str, list[str]] = {}
     path_pred_neg: dict[str, list[str]] = {}
 
-    def _collect_clauses(node: ast.AST, cid: str, guard: str) -> None:
+    def _collect_clauses(node: ast.AST, cid: str, guard: str, is_universal: bool = False) -> None:
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
             for val in node.values:
-                _collect_clauses(val, cid, guard)
+                _collect_clauses(val, cid, guard, is_universal)
             return
         if isinstance(node, ast.Constant) and node.value is False:
             conflict_ids.add(cid)
@@ -2014,6 +2215,18 @@ def _check_formal_constraints(
                                     point_fn_eqs.setdefault(fn_name, []).append((fv, arg_env, cid))
                                 elif not all_c or not all(c[0] for c in all_c):
                                     universal_fn_bounds.setdefault(fn_name, []).append((op_e, fv, cid, guard))
+                        # Also isolate target & record constant bounds in sym_bounds so `f(x) <= 100` clashes with `f(x) >= x`!
+                        iso_l, iso_op, iso_r = _canonicalize_symbolic_comparison(left_e, op_e, ast.Constant(value=fv))
+                        norm_lk_c, norm_rhs_c, norm_g_c = _normalize_call_key_and_rhs(iso_l, iso_r, guard)
+                        call_univ = bool(
+                            is_universal
+                            or (
+                                isinstance(iso_l, ast.Call)
+                                and iso_l.args
+                                and all(isinstance(a, ast.Name) for a in iso_l.args)
+                            )
+                        )
+                        sym_bounds.setdefault(norm_lk_c, []).append((iso_op, norm_rhs_c, cid, norm_g_c, call_univ))
                     else:
                         if op_e == "==":
                             lit_eqs.setdefault(lk, []).append((r_val_e, cid, guard))
@@ -2024,8 +2237,17 @@ def _check_formal_constraints(
                     rel_pairs.append((lk, op_e, rk, cid, guard))
                     if op_e == "==":
                         sym_eqs.setdefault(lk, []).append((right_e, cid, guard))
-                    norm_lk, norm_rhs = _normalize_call_key_and_rhs(left_e, right_e)
-                    sym_bounds.setdefault(norm_lk, []).append((op_e, norm_rhs, cid, guard))
+                    iso_l, iso_op, iso_r = _canonicalize_symbolic_comparison(left_e, op_e, right_e)
+                    norm_lk, norm_rhs, norm_g = _normalize_call_key_and_rhs(iso_l, iso_r, guard)
+                    call_univ = bool(
+                        is_universal
+                        or (
+                            isinstance(iso_l, ast.Call)
+                            and iso_l.args
+                            and all(isinstance(a, ast.Name) for a in iso_l.args)
+                        )
+                    )
+                    sym_bounds.setdefault(norm_lk, []).append((iso_op, norm_rhs, cid, norm_g, call_univ))
                     # Detect monotonicity `x1 < x2 => f(x1) < f(x2)` vs `f(a) > f(b)` across arbitrary dummy names.
                     if (
                         isinstance(left_e, ast.Call)
@@ -2061,7 +2283,7 @@ def _check_formal_constraints(
 
     def _ingest_expr_text(raw_fc: str, cid: str) -> None:
         for segment in re.split(r"[;\n]+", raw_fc):
-            seg = segment.strip()
+            seg = segment.strip().strip("`")
             if not seg:
                 continue
             # Functional path edit predicates (`must_modify(src/a.py)` vs `must_not_modify(src/a.py)`).
@@ -2074,17 +2296,25 @@ def _check_formal_constraints(
                 path_pred_neg.setdefault(m_neg_p.group(1).lstrip("./"), []).append(cid)
                 continue
             guard = ""
-            # Extract quantifier domain guard (`forall x > 0: ...` or `forall x > 0, ...`)
-            q_match = re.match(r"^(?:for\s+all|forall|∀)\s+([^:,]+)[:,]\s*(.+)$", seg, flags=re.I)
+            is_universal = False
+            # Extract quantifier domain guard (`forall x, y > 0: ...` FIRST by colon, else comma).
+            q_match = re.match(r"^(?:for\s+all|for\s+every|forall|∀)\s+([^:]+):\s*(.+)$", seg, flags=re.I)
+            if not q_match:
+                q_match = re.match(r"^(?:for\s+all|for\s+every|forall|∀)\s+([^,]+),\s*(.+)$", seg, flags=re.I)
             if q_match:
+                is_universal = True
                 q_head = q_match.group(1).strip()
                 seg = q_match.group(2).strip()
-                if any(op in q_head for op in ("<", ">", "=", "≤", "≥", "!=")):
+                if any(
+                    tok in q_head.lower()
+                    for tok in ("<", ">", "=", "≤", "≥", "!=", " in ", "∈", "positive", "non-negative", "nonnegative", "where", "such that")
+                ):
                     guard = q_head
             # Extract implication premise guard (`x >= 100 => discount == 0.1` or `IMPLIES`)
             seg = re.sub(r"\bIMPLIES\b", "=>", seg)
             for arrow in ("=>", "→", "->"):
                 if arrow in seg:
+                    is_universal = True
                     prem, cons = seg.split(arrow, 1)
                     guard = f"{guard} and {prem.strip()}" if guard else prem.strip()
                     seg = cons.strip()
@@ -2101,10 +2331,14 @@ def _check_formal_constraints(
                     except SyntaxError:
                         tree = None
             if tree is not None:
-                _collect_clauses(tree.body, cid, guard)
+                _collect_clauses(tree.body, cid, guard, is_universal)
 
     inline_eq_re = re.compile(
         r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*(?:\([^()]{1,40}\))?)\s*(==|!=|<=|>=|<|>)\s*(-?\d+(?:\.\d+)?(?:ms|s|mb|kb|%)?|True|False|None|['\"][^'\"]+['\"])",
+        re.I,
+    )
+    quant_desc_re = re.compile(
+        r"((?:for\s+all|for\s+every|forall|∀)\s+[^.;\n]{1,60}[: ,]\s*[A-Za-z0-9_().+\-*/\s<>!=≤≥≠]+)",
         re.I,
     )
     for rec in records:
@@ -2113,8 +2347,13 @@ def _check_formal_constraints(
         if fc:
             _ingest_expr_text(fc, cid)
         else:
-            # Also extract standalone inline equations from description when unguarded.
+            # Also extract explicit quantified formulas, backticked expressions, and unguarded inline equations from description.
             desc = str(rec.get("raw", {}).get("description") or "")
+            for qm in quant_desc_re.finditer(desc):
+                _ingest_expr_text(qm.group(1).strip().rstrip("."), cid)
+            for bt in re.findall(r"`([^`]{3,140})`", desc):
+                if any(op in bt for op in ("<", ">", "=", "≤", "≥", "≠", "=>", "forall", "∀")):
+                    _ingest_expr_text(bt, cid)
             for m in inline_eq_re.finditer(desc):
                 before = desc[: m.start()].lower()
                 prev_toks = re.findall(r"[a-zA-Z_]+", before)[-3:]
@@ -2340,26 +2579,83 @@ def _check_formal_constraints(
                     conflict_ids.update((cid1, cid2))
                     reasons.append(f"conflicting formal formulas on {lk}: {cid1} vs {cid2}")
 
-    # Check 4b: Symbolic inequality & normalized-arg formula contradictions (`f(x) >= x+10` vs `f(y) <= y+5`,
-    # `f(x) == x+1` vs `f(y) == y*2`, and symbolic formulas vs concrete points / smoke_examples!).
+    # Check 4b: Quantified & symbolic inequality UNSAT checks (including symbolic vs constant bounds like
+    # `forall x >= 0: f(x) >= x` vs `f(x) <= 100`, multi-var `forall x, y > 0: f(x, y) >= x + y` vs `<= max(x, y)`,
+    # `f(x) >= x + 10` vs `f(y) <= y + 5`, and symbolic formulas vs concrete points / smoke_examples!).
+    _safe_math_fns = frozenset({"abs", "min", "max", "round", "pow"})
+
+    def _free_vars(expr: ast.AST) -> set[str]:
+        return {n.id for n in ast.walk(expr) if isinstance(n, ast.Name) and n.id not in _safe_math_fns}
+
+    def _witness_envs(vars_used: list[str], g1: str, g2: str) -> list[dict[str, float]]:
+        scalars: list[float] = [
+            -1e6, -1e5, -1000.0, -100.0, -10.0, -1.0, -0.5, -1e-3,
+            0.0, 1e-3, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0, 100.0, 1000.0, 1e5, 1e6,
+        ]
+        bvals = [bv for _, _, bv in _extract_guard_bounds(g1) + _extract_guard_bounds(g2)]
+        for bv in bvals:
+            for delta in (-1.0, -0.5, -0.1, -0.01, 0.0, 0.01, 0.1, 0.5, 1.0):
+                scalars.append(bv + delta)
+        if len(bvals) >= 2:
+            sb = sorted(set(bvals))
+            for k in range(len(sb) - 1):
+                scalars.append((sb[k] + sb[k + 1]) / 2.0)
+        uniq = sorted(set(scalars))
+        envs: list[dict[str, float]] = []
+        if len(vars_used) == 1:
+            v0 = vars_used[0]
+            for s in uniq:
+                envs.append({v0: s})
+        elif len(vars_used) == 2:
+            v0, v1 = vars_used
+            for s in uniq:
+                envs.append({v0: s, v1: s})
+            small = [-100.0, -1.0, 0.0, 0.5, 1.0, 5.0, 50.0, 1000.0]
+            for a in small:
+                for b in small:
+                    if a != b:
+                        envs.append({v0: a, v1: b})
+        else:
+            for s in uniq:
+                envs.append({v: s for v in vars_used})
+                envs.append({v: s + idx * 1.7 + 0.3 for idx, v in enumerate(vars_used)})
+        return envs
+
     for norm_lk, s_items in sorted(sym_bounds.items()):
         for i in range(len(s_items)):
-            op1, rhs1, cid1, g1 = s_items[i]
+            op1, rhs1, cid1, g1, u1 = s_items[i]
             for j in range(i + 1, len(s_items)):
-                op2, rhs2, cid2, g2 = s_items[j]
+                op2, rhs2, cid2, g2, u2 = s_items[j]
                 if not _guards_overlap(g1, g2):
                     continue
-                if isinstance(rhs1, ast.Name) and isinstance(rhs2, ast.Name):
+                vars1 = _free_vars(rhs1)
+                vars2 = _free_vars(rhs2)
+                gvars = {k for k, _, _ in _extract_guard_bounds(g1) + _extract_guard_bounds(g2)}
+                vars_used = sorted(vars1 | vars2 | gvars)
+                if not vars_used:
                     continue
-                vars1 = {n.id for n in ast.walk(rhs1) if isinstance(n, ast.Name)}
-                vars2 = {n.id for n in ast.walk(rhs2) if isinstance(n, ast.Name)}
-                if not (vars1 and vars2) or (vars1 != vars2 and not (vars1 <= vars2 or vars2 <= vars1)):
+                # Avoid false positives on two unrelated free existentials (`y >= a` vs `y <= b` where a, b are independent).
+                if isinstance(rhs1, ast.Name) and isinstance(rhs2, ast.Name) and rhs1.id != rhs2.id and not (u1 and u2):
                     continue
-                vars_used = sorted(vars1 | vars2)
+                if not (u1 or u2) and vars1 and vars2 and not (vars1 <= vars2 or vars2 <= vars1):
+                    continue
+
+                is_quantified = bool(u1 or u2)
                 conflict_hits = 0
                 eval_hits = 0
-                for base_s in (1.0, 2.0, 5.0, 10.0, 20.0):
-                    env = {v: base_s + idx * 1.7 + 0.3 for idx, v in enumerate(vars_used)}
+                # If two 1-var bounds on a bare variable use disjoint dummy names (`forall x: total >= 2*x` vs `forall n: total <= n+10`),
+                # unify them on the diagonal `x == n` so `total >= x` & `total <= y` stays FEASIBLE while `2*x > y+10` is caught!
+                if (
+                    "(" not in norm_lk
+                    and len(vars1) == 1
+                    and len(vars2) == 1
+                    and vars1 != vars2
+                ):
+                    v_a, v_b = next(iter(vars1)), next(iter(vars2))
+                    candidate_envs = [{v_a: env[v_a], v_b: env[v_a]} for env in _witness_envs([v_a], g1, g2)]
+                else:
+                    candidate_envs = _witness_envs(vars_used, g1, g2)
+                for env in candidate_envs:
                     if g1 and not _guard_holds_for_point(g1, env):
                         continue
                     if g2 and not _guard_holds_for_point(g2, env):
@@ -2370,23 +2666,29 @@ def _check_formal_constraints(
                         eval_hits += 1
                         if _bounds_conflict(op1, e1, op2, e2):
                             conflict_hits += 1
-                if eval_hits >= 2 and (
-                    (op1 == "==" and op2 == "==" and conflict_hits >= 1)
-                    or (conflict_hits == eval_hits)
+                            if is_quantified:
+                                break
+                if eval_hits >= 1 and (
+                    (is_quantified and conflict_hits >= 1)
+                    or (op1 == "==" and op2 == "==" and conflict_hits >= 1 and (vars1 == vars2 or not vars1 or not vars2))
+                    or (eval_hits >= 2 and conflict_hits == eval_hits)
                 ):
                     conflict_ids.update((cid1, cid2))
-                    reasons.append(f"symbolic bound UNSAT on {norm_lk}: {cid1} ({op1}) vs {cid2} ({op2})")
+                    reasons.append(f"quantified symbolic bound UNSAT on {norm_lk}: {cid1} ({op1}) vs {cid2} ({op2})")
 
         # Evaluate symbolic equations/bounds on `f(__arg0__)` or `__output__` against concrete points & smoke_examples!
         fn_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\((__arg0__(?:,__arg\d+__)*)\)$", norm_lk)
-        for op_s, rhs_s, cid_s, g_s in s_items:
+        for op_s, rhs_s, cid_s, g_s, _u_s in s_items:
             if fn_m:
                 fn_name = fn_m.group(1)
                 for pt_v, arg_env, cid_p in point_fn_eqs.get(fn_name, []):
-                    eval_env = {f"__arg{k[3:]}__": v for k, v in arg_env.items() if k.startswith("arg")}
+                    eval_env = dict(arg_env)
+                    for k, v in arg_env.items():
+                        if k.startswith("arg") and k[3:].isdigit():
+                            eval_env[f"__arg{k[3:]}__"] = v
                     if not eval_env:
                         continue
-                    if g_s and not _guard_holds_for_point(g_s, arg_env):
+                    if g_s and not _guard_holds_for_point(g_s, eval_env):
                         continue
                     rhs_val = _safe_eval_numeric_ast(rhs_s, eval_env)
                     if rhs_val is not None and _bounds_conflict(op_s, rhs_val, "==", pt_v):
@@ -2404,11 +2706,11 @@ def _check_formal_constraints(
                 sm_env = {str(k): float(v) for k, v in sm_in.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
                 if not sm_env:
                     continue
-                if g_s and not _guard_holds_for_point(g_s, sm_env):
-                    continue
                 eval_env = dict(sm_env)
                 for idx_v, v in enumerate(sm_env.values()):
                     eval_env.setdefault(f"__arg{idx_v}__", v)
+                if g_s and not _guard_holds_for_point(g_s, eval_env):
+                    continue
                 rhs_val = _safe_eval_numeric_ast(rhs_s, eval_env)
                 if rhs_val is not None and _bounds_conflict(op_s, rhs_val, "==", float(exp)):
                     sm_id = str(sm.get("ac_id") or "smoke_example")
@@ -2829,17 +3131,27 @@ def assess_task_feasibility(
             except SyntaxError:
                 pass
             if _is_locked_without_waiver(rel):
-                for sym_m in re.finditer(r"^(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b", src_txt, flags=re.M):
+                for sym_m in re.finditer(r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b", src_txt, flags=re.M):
                     if not sym_m.group(1).startswith("_"):
                         symbol_to_files.setdefault(sym_m.group(1), set()).add(rel)
         unlocked_symbols: set[str] = set()
         for rel in py_repo_files:
             if not _is_locked_without_waiver(rel):
                 src_txt = _git_read_file_at_commit(repo_p, base_sha, rel) or ""
-                for sym_m in re.finditer(r"^(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b", src_txt, flags=re.M):
+                for sym_m in re.finditer(r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b", src_txt, flags=re.M):
                     unlocked_symbols.add(sym_m.group(1))
 
         ref_records = list(change_ac_records) + [r for r in records if r["id"].startswith("INTERFACE")]
+        cspec_lock = contract.get("contrastive_spec")
+        if isinstance(cspec_lock, Mapping):
+            c_mod = str(cspec_lock.get("entry_module") or "").strip()
+            c_fn = str(cspec_lock.get("entry_function") or "").strip()
+            if c_mod and c_mod in module_to_files and all(_is_locked_without_waiver(f) for f in module_to_files[c_mod]):
+                for lf in sorted(module_to_files[c_mod]):
+                    required_edit_targets.append((change_ac_id_list[0], lf))
+            if c_fn and c_fn in symbol_to_files and c_fn not in unlocked_symbols:
+                for lf in sorted(symbol_to_files[c_fn]):
+                    required_edit_targets.append((change_ac_id_list[0], lf))
         for rec in ref_records:
             txt = rec["text"]
             for mod_name, files_set in module_to_files.items():
@@ -2886,7 +3198,7 @@ def assess_task_feasibility(
             and _is_locked_without_waiver(f)
         )
         preserve_ac_ids = [r["id"] for r in records if str(r["raw"].get("ac_kind") or "") == "preserve"]
-        if locked_test_files and smoke_examples:
+        if locked_test_files:
             locked_assertions: list[tuple[str, str, list[Any], dict[str, Any], Any]] = []  # (test_file, fn_name, pos_args, kw_args, expected_val)
             for tf in locked_test_files:
                 t_src = _git_read_file_at_commit(repo_p, base_sha, tf) or ""
@@ -2932,9 +3244,34 @@ def assess_task_feasibility(
             all_repo_fns: set[str] = set()
             for rel in py_repo_files:
                 rsrc = _git_read_file_at_commit(repo_p, base_sha, rel) or ""
-                for fm in re.finditer(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)\b", rsrc, flags=re.M):
+                for fm in re.finditer(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\b", rsrc, flags=re.M):
                     if not fm.group(1).startswith("_"):
                         all_repo_fns.add(fm.group(1))
+            # Cross-check locked test assertions against formal_constraint bounds too!
+            lt_points: list[tuple[str, float, dict[str, float], str]] = []
+            for tf, fn_nm, pos_args, kw_args, lock_exp in locked_assertions:
+                if not (isinstance(lock_exp, (int, float)) and not isinstance(lock_exp, bool)):
+                    continue
+                fn_referenced = bool(
+                    re.search(rf"(?<![A-Za-z0-9_]){re.escape(fn_nm)}(?![A-Za-z0-9_])", contract_text_blob)
+                    or (len(all_repo_fns) == 1 and fn_nm in all_repo_fns)
+                )
+                if not fn_referenced:
+                    continue
+                pt_env: dict[str, float] = {}
+                for idx_a, av in enumerate(pos_args):
+                    if isinstance(av, (int, float)) and not isinstance(av, bool):
+                        pt_env[f"arg{idx_a}"] = float(av)
+                for ak, av in kw_args.items():
+                    if isinstance(av, (int, float)) and not isinstance(av, bool):
+                        pt_env[str(ak)] = float(av)
+                lt_points.append((fn_nm, float(lock_exp), pt_env, f"locked_test:{tf}"))
+            if lt_points:
+                lt_fc_conflicts, lt_fc_reasons = _check_formal_constraints(records, (), lt_points)
+                if lt_fc_conflicts:
+                    conflict_ids.update(lt_fc_conflicts)
+                    conflict_ids.update(preserve_ac_ids)
+                    reasons.extend(lt_fc_reasons)
             for sm in smoke_examples:
                 if "input" not in sm or "expect" not in sm:
                     continue

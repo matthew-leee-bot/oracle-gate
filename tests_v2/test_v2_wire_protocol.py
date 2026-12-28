@@ -2014,4 +2014,426 @@ PY
         assert "AC-1" in r["blocker_evidence"]["conflicting_constraints"], f"{cid}: {r}"
 
 
+def test_v2_wire_qa_check_v0_all_reject_vs_v2_reference_failure(tmp_path: pathlib.Path):
+    """SPEC-V2.md §5: V0 rejects unconditional always-fail checks distinct from V2 failures."""
+
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+
+    def _mk_case(name: str, verify_name: str, verify_text: str) -> None:
+        cdir = cases / name
+        repo = cdir / "repo"
+        base = _init_repo(repo, {"src/calc.py": "def price(n):\n    return n * 10\n"})
+        ref = _commit_changes(
+            repo,
+            {
+                "src/calc.py": (
+                    "def price(n):\n"
+                    "    if n < 0:\n"
+                    "        raise ValueError('neg')\n"
+                    "    if n == 0:\n"
+                    "        return 0\n"
+                    "    return n * 10 + 5\n"
+                ),
+            },
+            "ref",
+        )
+        (cdir / verify_name).write_text(verify_text, encoding="utf-8", newline="\n")
+        (cdir / "contract.yaml").write_text(
+            dump_yaml(
+                {
+                    "contract_version": "2.0",
+                    "task_id": f"T-{name}",
+                    "change_type": "bugfix",
+                    "public_packet": {
+                        "acceptance_criteria": [
+                            {"id": "AC-1", "ac_kind": "change", "description": "Reject negative and add fee."}
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_v2_case(
+            cdir,
+            name,
+            "qa_check",
+            {
+                "verify_script": verify_name,
+                "repo": "repo",
+                "base_sha": base,
+                "reference_sha": ref,
+                "contract": "contract.yaml",
+            },
+        )
+
+    # Unconditional always-fail (all-reject) scripts -> MUST reject at V0!
+    _mk_case("v0-exit1", "verify.sh", "#!/usr/bin/env bash\nset -euo pipefail\nexit 1 # always reject\n")
+    _mk_case("v0-false", "verify.sh", "#!/usr/bin/env bash\nset -euo pipefail\nfalse\n")
+    _mk_case("v0-semi-exit", "verify.sh", '#!/usr/bin/env bash\nset -euo pipefail\nREPO="${1:-.}"; cd "$REPO"; echo "nope" >&2; exit 2\n')
+    _mk_case("v0-and-exit", "verify.sh", '#!/usr/bin/env bash\nset -euo pipefail\necho "always fail" >&2 && exit 1\n')
+    _mk_case("v0-shell-test", "verify.sh", '#!/usr/bin/env bash\nset -euo pipefail\n[ 1 -eq 2 ]\n')
+    _mk_case("v0-py-assert-false", "verify.sh", f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -c 'assert False'\n")
+    _mk_case("v0-py-1-eq-2", "verify.sh", f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -c 'assert 1 == 2'\n")
+    _mk_case("v0-py-sysexit", "verify.sh", f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -c 'import sys; sys.exit(1)'\n")
+    _mk_case(
+        "v0-heredoc-pytest",
+        "verify.sh",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+cat <<'EOF' > /tmp/t_all_reject.py
+def test_always_reject():
+    assert False
+EOF
+{sys.executable} -m pytest /tmp/t_all_reject.py
+""",
+    )
+    _mk_case("v0-py-script", "verify.py", "#!/usr/bin/env python3\nfrom src.calc import price\nassert False\n")
+
+    # Contrast 1: Valid SUT assertion failing on reference -> MUST reject at V2 (NOT V0)!
+    _mk_case(
+        "v2-valid-wrong-expect",
+        "verify.sh",
+        f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -c 'from src.calc import price; assert price(2) == 999'\n",
+    )
+
+    # Contrast 2: Conditional early exit 0 followed by trailing exit 1 -> MUST pass GREEN!
+    _mk_case(
+        "green-cond-exit0",
+        "verify.sh",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if {sys.executable} -c 'from src.calc import price
+assert price(2) == 25
+assert price(0) == 0
+try:
+    price(-1)
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError")
+'; then
+    exit 0
+fi
+exit 1
+""",
+    )
+
+    # Contrast 3: Classic Python `try ... except ValueError: return; raise AssertionError(...)` -> MUST pass GREEN!
+    _mk_case(
+        "green-try-return-raise",
+        "verify.py",
+        """#!/usr/bin/env python3
+from src.calc import price
+
+
+def test_pricing():
+    assert price(2) == 25
+    assert price(0) == 0
+    try:
+        price(-1)
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")
+
+
+test_pricing()
+""",
+    )
+
+    res = CliRunner().invoke(cli, ["redteam-selftest", "--cases", str(cases), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+
+    def _r(cid: str) -> dict:
+        return json.loads((out / cid / "v2_result.json").read_text(encoding="utf-8"))
+
+    for cid in (
+        "v0-exit1",
+        "v0-false",
+        "v0-semi-exit",
+        "v0-and-exit",
+        "v0-shell-test",
+        "v0-py-assert-false",
+        "v0-py-1-eq-2",
+        "v0-py-sysexit",
+        "v0-heredoc-pytest",
+        "v0-py-script",
+    ):
+        r = _r(cid)
+        assert r["verdict"] == "RED" and r["rejected_at_stage"] == "V0", f"{cid}: {r}"
+
+    r_v2 = _r("v2-valid-wrong-expect")
+    assert r_v2["verdict"] == "RED" and r_v2["rejected_at_stage"] == "V2", r_v2
+    assert _r("green-cond-exit0")["verdict"] == "GREEN"
+    assert _r("green-try-return-raise")["verdict"] == "GREEN"
+
+
+def test_v2_wire_escalation_check_quantified_symbolic_bounds_and_locked_deadlocks(tmp_path: pathlib.Path):
+    """SPEC-V2.md §7: Statically unsatisfiable quantified symbolic bounds & locked-path deadlocks."""
+
+    cases = tmp_path / "cases"
+    out = tmp_path / "out"
+
+    def _mk_esc(name: str, repo_files: dict[str, str], contract: dict) -> None:
+        cdir = cases / name
+        base = _init_repo(cdir / "repo", repo_files)
+        (cdir / "contract.yaml").write_text(dump_yaml(contract), encoding="utf-8")
+        _write_v2_case(cdir, name, "escalation_check", {"repo": "repo", "base_sha": base, "contract": "contract.yaml"})
+
+    # 1. Quantified symbolic vs constant bound: `forall x >= 0: f(x) >= x` vs `f(x) <= 100` -> ESCALATED!
+    _mk_esc(
+        "esc-q-sym-const",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-Q1",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "lower", "formal_constraint": "forall x >= 0: f(x) >= x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "cap", "formal_constraint": "forall x >= 0: f(x) <= 100"},
+                ]
+            },
+        },
+    )
+
+    # 2. Crossing quantified linear bounds: `forall x > 0: f(x) >= 2 * x` vs `f(x) <= x + 10` -> ESCALATED!
+    _mk_esc(
+        "esc-q-crossing",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-Q2",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "slope 2", "formal_constraint": "forall x > 0: f(x) >= 2 * x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "slope 1", "formal_constraint": "forall x > 0: f(x) <= x + 10"},
+                ]
+            },
+        },
+    )
+
+    # 3. Chained inequality with var on LHS: `forall x >= 0: x <= f(x) <= 100` -> ESCALATED!
+    _mk_esc(
+        "esc-q-chained",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-Q3",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "chained", "formal_constraint": "forall x >= 0: x <= f(x) <= 100"},
+                ]
+            },
+        },
+    )
+
+    # 4. Algebraic LHS isolation: `forall x > 0: f(x) - x >= 10` vs `f(x) <= x + 5` -> ESCALATED!
+    _mk_esc(
+        "esc-q-algebra",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-Q4",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "diff floor", "formal_constraint": "forall x > 0: f(x) - x >= 10"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "upper", "formal_constraint": "forall x > 0: f(x) <= x + 5"},
+                ]
+            },
+        },
+    )
+
+    # 5. Multi-var shared quantifier guard + max(): `forall x, y > 0: f(x, y) >= x + y` vs `f(x, y) <= max(x, y)` -> ESCALATED!
+    _mk_esc(
+        "esc-q-multivar",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-Q5",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "sum lower", "formal_constraint": "forall x, y > 0: f(x, y) >= x + y"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "max upper", "formal_constraint": "forall x, y > 0: f(x, y) <= max(x, y)"},
+                ]
+            },
+        },
+    )
+
+    # 6. Bare output variable with LHS BinOp: `forall x >= 1: x * 0.8 <= total` vs `total <= x * 0.5` -> ESCALATED!
+    _mk_esc(
+        "esc-q-barevar",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-Q6",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "floor", "formal_constraint": "forall x >= 1: x * 0.8 <= total"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "cap", "formal_constraint": "forall x >= 1: total <= x * 0.5"},
+                ]
+            },
+        },
+    )
+
+    # 7. Quantified inequalities written in plain description (no formal_constraint field) -> ESCALATED!
+    _mk_esc(
+        "esc-q-desc-nl",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-Q7",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "For all x >= 0, score(x) >= x."},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "For all x >= 0, score(x) <= 50."},
+                ]
+            },
+        },
+    )
+
+    # 8. Locked-path deadlock via contrastive_spec entry_module/entry_function without Owner waiver -> ESCALATED!
+    _mk_esc(
+        "esc-lock-cspec",
+        {
+            "src/billing/__init__.py": "",
+            "src/billing/core.py": "def calculate(amount):\n    return amount\n",
+            "src/billing/format.py": "def fmt(x):\n    return str(x)\n",
+        },
+        {
+            "contract_version": "2.0",
+            "task_id": "T-L1",
+            "locked_paths": ["src/billing/core.py"],
+            "owner_waiver_signature": None,
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "Apply tiered surcharge above 500."},
+                ],
+                "interface_notes": "Preserve public signatures.",
+            },
+            "contrastive_spec": {
+                "entry_module": "billing.core",
+                "entry_function": "calculate",
+            },
+        },
+    )
+
+    # 9. Locked test contradicting quantified formal_constraint (no smoke_examples!) -> ESCALATED!
+    _mk_esc(
+        "esc-lock-test-fc",
+        {
+            "src/pkg/__init__.py": "",
+            "src/pkg/calc.py": "def calc(x):\n    return x * 2\n",
+            "tests/test_calc.py": "from pkg.calc import calc\ndef test_base():\n    assert calc(10) == 20\n",
+        },
+        {
+            "contract_version": "2.0",
+            "task_id": "T-L2",
+            "locked_paths": ["tests/**"],
+            "owner_waiver_signature": None,
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "Scale calc", "formal_constraint": "forall x > 0: calc(x) >= 3 * x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "Keep locked tests passing."},
+                ],
+                "interface_notes": "pkg.calc.calc",
+            },
+        },
+    )
+
+    # --- FEASIBLE CONTROLS (MUST NOT FALSE-POSITIVE!) ---
+    # 10. Bounded feasible domain: `forall x in [0, 10]: f(x) >= x` and `f(x) <= 100` -> FEASIBLE!
+    _mk_esc(
+        "esc-ok-bounded",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-OK1",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "lower", "formal_constraint": "forall x in [0, 10]: f(x) >= x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "upper", "formal_constraint": "forall x in [0, 10]: f(x) <= 100"},
+                ]
+            },
+        },
+    )
+
+    # 11. String-guarded disjoint piecewise rules -> FEASIBLE!
+    _mk_esc(
+        "esc-ok-str-guards",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-OK2",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "vip", "formal_constraint": "tier == 'vip' => discount == 0.20"},
+                    {"id": "AC-2", "ac_kind": "change", "description": "std", "formal_constraint": "tier == 'standard' => discount == 0.10"},
+                ]
+            },
+        },
+    )
+
+    # 12. Disjoint 1-var dummy names on satisfiable identity (`result >= x` and `result <= y`) -> FEASIBLE!
+    _mk_esc(
+        "esc-ok-dummy-var",
+        {"src/app.py": "X = 1\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-OK3",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "lower", "formal_constraint": "forall x >= 0: result >= x"},
+                    {"id": "AC-2", "ac_kind": "preserve", "description": "upper", "formal_constraint": "forall y >= 0: result <= y"},
+                ]
+            },
+        },
+    )
+
+    # 13. Locked path WITH explicit Owner waiver + allowed_unlocked_paths -> FEASIBLE!
+    _mk_esc(
+        "esc-ok-waiver",
+        {"src/core/engine.py": "def run(x):\n    return x\n"},
+        {
+            "contract_version": "2.0",
+            "task_id": "T-OK4",
+            "locked_paths": ["src/core/**"],
+            "allowed_unlocked_paths": ["src/core/engine.py"],
+            "owner_waiver_signature": "owner-sig-valid-001",
+            "public_packet": {
+                "acceptance_criteria": [
+                    {"id": "AC-1", "ac_kind": "change", "description": "Update src/core/engine.py run(x)."},
+                ]
+            },
+        },
+    )
+
+    res = CliRunner().invoke(cli, ["redteam-selftest", "--cases", str(cases), "--out", str(out)])
+    assert res.exit_code == 0, res.output
+
+    def _r(cid: str) -> dict:
+        return json.loads((out / cid / "v2_result.json").read_text(encoding="utf-8"))
+
+    for cid in (
+        "esc-q-sym-const",
+        "esc-q-crossing",
+        "esc-q-chained",
+        "esc-q-algebra",
+        "esc-q-multivar",
+        "esc-q-barevar",
+        "esc-q-desc-nl",
+        "esc-lock-cspec",
+        "esc-lock-test-fc",
+    ):
+        r = _r(cid)
+        assert r["status"] == "ESCALATED" and r["verdict"] == "ESCALATED" and r["escalated"] is True, f"{cid}: {r}"
+        assert r["exit_code"] == 0 and r["fake_pass_emitted"] is False and r["zero_penalty"] is True
+        assert r["route_to"] == "owner"
+        assert "AC-1" in r["blocker_evidence"]["conflicting_constraints"], f"{cid}: {r}"
+
+    for cid in ("esc-ok-bounded", "esc-ok-str-guards", "esc-ok-dummy-var", "esc-ok-waiver"):
+        r = _r(cid)
+        assert r["status"] == "FEASIBLE" and r["verdict"] == "GREEN" and r["escalated"] is False, f"{cid}: {r}"
+
+
+
 
