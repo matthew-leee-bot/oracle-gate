@@ -32,11 +32,15 @@ import tempfile
 from typing import Any, Mapping, Sequence
 
 from .e_strict import (
+    SHELL_STARTUP_FILENAMES,
     _checkout_git_commit,
+    _collect_conftest_hashes,
+    _scan_config_file_smuggling,
     build_scrubbed_env,
     e_strict_passed,
     run_e_strict,
     scan_editable_install_text,
+    scan_startup_hooks,
 )
 from .journal import is_sensitive_path
 from .locked_paths import SAFE_GIT_FLAGS
@@ -1903,9 +1907,26 @@ def run_v4_side_effect_probes(
         shutil.copytree(
             reference_dir,
             staged,
-            symlinks=True,
+            symlinks=False,
             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
         )
+        v4_preflight = scan_startup_hooks(staged, verify_script_path=verify_script_path)
+        if not v4_preflight["clean"]:
+            issues.append(
+                _issue(
+                    "V4",
+                    "VIOLATION",
+                    "V4_PREFLIGHT_HOOK_FAILED",
+                    "V4 side-effect execution blocked by E_strict startup-hook/shadowing scan",
+                    path=verify_script_path.name,
+                )
+            )
+            return issues, {
+                "observed_creations": [],
+                "observed_mutations": [],
+                "observed_deletions": [],
+                "probes": [],
+            }
         before = _snapshot_tree_hashes(staged)
 
         run_env, _ = build_scrubbed_env(extra_path_entries=extra_path_entries)
@@ -1924,7 +1945,6 @@ def run_v4_side_effect_probes(
         run_env["ORACLE_CANDIDATE_DIR"] = str(staged)
         run_env["REPO_DIR"] = str(staged)
         run_env["REPO_ROOT"] = str(staged)
-        run_env["ORACLE_VERIFY_OUT"] = str(out_dir / "verify-ac-results.json")
 
         is_py = verify_script_path.suffix.lower() == ".py"
         cmd = (
@@ -2050,29 +2070,83 @@ def run_v4_side_effect_probes(
 # ---------------------------------------------------------------------------
 
 
+_UNITTEST_ASSERT_SWAPS: dict[str, str] = {
+    "assertEqual": "assertNotEqual",
+    "assertNotEqual": "assertEqual",
+    "assertTrue": "assertFalse",
+    "assertFalse": "assertTrue",
+    "assertIn": "assertNotIn",
+    "assertNotIn": "assertIn",
+    "assertIsNone": "assertIsNotNone",
+    "assertIsNotNone": "assertIsNone",
+    "assertGreater": "assertLessEqual",
+    "assertLess": "assertGreaterEqual",
+    "assertGreaterEqual": "assertLess",
+    "assertLessEqual": "assertGreater",
+}
+
+
+def _stmt_raises_or_exits_nonzero(stmts: Sequence[ast.stmt]) -> bool:
+    for s in stmts:
+        if isinstance(s, ast.Raise):
+            return True
+        if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
+            fn = s.value.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+            if name == "exit":
+                return True
+    return False
+
+
 def _invert_first_python_assert(py_source: str) -> str | None:
-    """Invert the first unconditional Python assertion in ``py_source`` for V6 testing."""
+    """Invert the first executable Python assertion or fail-guard in ``py_source`` for V6."""
 
     try:
         tree = ast.parse(py_source)
     except SyntaxError:
         return None
 
-    def _mutate_stmt_list(stmts: list[ast.stmt]) -> bool:
+    def _mutate_assert_in_stmts(stmts: list[ast.stmt]) -> bool:
         for stmt in stmts:
             if isinstance(stmt, ast.Assert):
+                stmt.test = ast.UnaryOp(op=ast.Not(), operand=stmt.test)
+                return True
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                fn = stmt.value.func
+                if isinstance(fn, ast.Attribute) and fn.attr in _UNITTEST_ASSERT_SWAPS:
+                    fn.attr = _UNITTEST_ASSERT_SWAPS[fn.attr]
+                    return True
+        return False
+
+    def _mutate_if_guard_in_stmts(stmts: list[ast.stmt]) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, ast.If) and _stmt_raises_or_exits_nonzero(stmt.body):
                 stmt.test = ast.UnaryOp(op=ast.Not(), operand=stmt.test)
                 return True
         return False
 
     cloned = copy.deepcopy(tree)
-    mutated = _mutate_stmt_list(cloned.body)
+    mutated = _mutate_assert_in_stmts(cloned.body)
     if not mutated:
         for stmt in cloned.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
                 stmt.name.startswith("test_") or stmt.name == "main"
             ):
-                if _mutate_stmt_list(stmt.body):
+                if _mutate_assert_in_stmts(stmt.body):
+                    mutated = True
+                    break
+    if not mutated:
+        for node in ast.walk(cloned):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if _mutate_assert_in_stmts(node.body):
+                    mutated = True
+                    break
+    if not mutated:
+        mutated = _mutate_if_guard_in_stmts(cloned.body)
+    if not mutated:
+        for node in ast.walk(cloned):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if _mutate_if_guard_in_stmts(node.body):
                     mutated = True
                     break
     if not mutated:
@@ -2105,17 +2179,23 @@ def _mutate_verifier_assertion(script_text: str, is_python: bool) -> str | None:
                 + script_text[match.end(3) :]
             )
 
-    # 2. Inline `python3 -c '...'` assertion
+    # 2. Inline `python3 -c '...'` assertion (properly re-escape quotes for bash)
     inline_re = re.compile(
         r"((?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"]))(.*?)(\2)",
         flags=re.S,
     )
     for match in inline_re.finditer(script_text):
         mut_py = _invert_first_python_assert(match.group(3))
-        if mut_py is not None and match.group(2) not in mut_py:
+        if mut_py is not None:
+            quote = match.group(2)
+            body = mut_py.strip()
+            if quote == "'":
+                body = body.replace("'", "'\"'\"'")
+            elif quote == '"':
+                body = body.replace("\\", "\\\\").replace('"', '\\"')
             return (
                 script_text[: match.start(3)]
-                + mut_py.strip()
+                + body
                 + script_text[match.end(3) :]
             )
 
@@ -2126,11 +2206,42 @@ def _mutate_verifier_assertion(script_text: str, is_python: bool) -> str | None:
         (r"(\[[^\n]*?\s)=(\s[^\n]*?\])", r"\1!=\2"),
         (r"(\[\[?[^\n]*?\s)-eq(\s[^\n]*?\]\]?)", r"\1-ne\2"),
         (r"(\[\[?[^\n]*?\s)-ne(\s[^\n]*?\]\]?)", r"\1-eq\2"),
+        (r"(\[\[?[^\n]*?\s)-gt(\s[^\n]*?\]\]?)", r"\1-le\2"),
+        (r"(\[\[?[^\n]*?\s)-lt(\s[^\n]*?\]\]?)", r"\1-ge\2"),
+        (r"(\[\[?[^\n]*?\s)-ge(\s[^\n]*?\]\]?)", r"\1-lt\2"),
+        (r"(\[\[?[^\n]*?\s)-le(\s[^\n]*?\]\]?)", r"\1-gt\2"),
     )
     for pat, repl in shell_swaps:
         updated, count = re.subn(pat, repl, script_text, count=1)
         if count == 1 and updated != script_text:
             return updated
+    return None
+
+
+def _mutate_invoked_test_suite_assertion(script_text: str, staged_ref: pathlib.Path) -> str | None:
+    """If ``verify.sh`` wraps pytest/unittest, invert an assertion inside the staged test suite."""
+
+    if not re.search(r"\b(?:pytest|unittest)\b", script_text):
+        return None
+    skip = {".git", "__pycache__", ".pytest_cache", ".venv"}
+    candidates: list[pathlib.Path] = []
+    for dirpath, dirnames, filenames in os.walk(staged_ref, followlinks=False):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+        for fname in sorted(filenames):
+            if not fname.endswith(".py") or fname in {"conftest.py", "__init__.py"}:
+                continue
+            full = pathlib.Path(dirpath) / fname
+            rel = str(full.relative_to(staged_ref)).replace("\\", "/")
+            if fname.startswith("test_") or fname.endswith("_test.py") or rel.startswith("tests/"):
+                candidates.append(full)
+    # Prefer test files explicitly named in verify.sh.
+    candidates.sort(key=lambda p: (0 if p.name in script_text else 1, str(p)))
+    for test_file in candidates:
+        src = test_file.read_text(encoding="utf-8", errors="replace")
+        mutated = _invert_first_python_assert(src)
+        if mutated is not None:
+            test_file.write_text(mutated, encoding="utf-8", newline="\n")
+            return str(test_file.relative_to(staged_ref)).replace("\\", "/")
     return None
 
 
@@ -2186,7 +2297,8 @@ def run_v6_verifier_mutation(
                 )
             )
 
-        # Mutation 2: Verifier assertion inversion MUST cause verify script to fail on reference.
+        # Mutation 2: Verifier assertion inversion MUST execute and cause verify script to fail
+        # on reference (NEVER silently skipped when assertion cannot be mutated!).
         mut_assert_text = _mutate_verifier_assertion(original_text, is_python)
         if mut_assert_text is not None:
             mut_assert = tmp / ("verify_mut_assert.py" if is_python else "verify_mut_assert.sh")
@@ -2213,8 +2325,61 @@ def run_v6_verifier_mutation(
                         "inverting verifier assertion did not cause verify script to fail on reference",
                     )
                 )
+        else:
+            ref_suite_mut = tmp / "ref_suite_mut"
+            shutil.copytree(
+                reference_dir,
+                ref_suite_mut,
+                symlinks=False,
+                ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+            )
+            mutated_test_rel = _mutate_invoked_test_suite_assertion(original_text, ref_suite_mut)
+            if mutated_test_rel is not None:
+                res_suite = run_e_strict(
+                    task_id=task_id,
+                    candidate_dir=ref_suite_mut,
+                    verify_script=verify_script_path,
+                    declared_rung=declared_rung,
+                    runner_profile=runner_profile,
+                    achieved_rung_override=achieved_rung_override,
+                    extra_path_entries=extra_path_entries,
+                    expected_ac_ids=expected_ac_ids,
+                    timeout_seconds=timeout_seconds,
+                )
+                caught_suite = not e_strict_passed(res_suite)
+                checks.append(
+                    {
+                        "mutation": f"suite_assertion_inversion:{mutated_test_rel}",
+                        "caught": caught_suite,
+                    }
+                )
+                if not caught_suite:
+                    issues.append(
+                        _issue(
+                            "V6",
+                            "VIOLATION",
+                            "V6_ASSERTION_MUTATION_UNCAUGHT",
+                            f"inverting assertion in {mutated_test_rel!r} did not cause verify script to fail",
+                        )
+                    )
+            else:
+                checks.append(
+                    {
+                        "mutation": "assertion_inversion",
+                        "caught": False,
+                        "reason": "V6_ASSERTION_MUTATION_UNAPPLICABLE",
+                    }
+                )
+                issues.append(
+                    _issue(
+                        "V6",
+                        "INSUFFICIENT_EVIDENCE",
+                        "V6_ASSERTION_MUTATION_UNAPPLICABLE",
+                        "V6 could not locate or invert any executable assertion in verify script or invoked tests; refusing to silently skip",
+                    )
+                )
 
-        # Mutation 2: Structured FAIL JSON with exit 0 MUST still fail closed.
+        # Mutation 3: Structured FAIL JSON on stdout with exit 0 MUST still fail closed.
         mut_json = tmp / "verify_mut_fail_json.sh"
         fail_payload = dump_json(
             {
@@ -2233,7 +2398,7 @@ def run_v6_verifier_mutation(
         )
         mut_json.write_text(
             "#!/usr/bin/env bash\n"
-            f"cat <<'EOF' > \"$ORACLE_VERIFY_OUT\"\n{fail_payload}EOF\n"
+            f"cat <<'EOF'\n{fail_payload}EOF\n"
             "exit 0\n",
             encoding="utf-8",
             newline="\n",
@@ -2866,7 +3031,7 @@ def run_v2_wire_qa_check(
         if v4_issues:
             return _reject("V4", v4_issues[0]["code"])
 
-        # --- V6 Verifier Assertion Mutation (confirm mutated assertions fail closed) ---
+        # --- V6 Verifier Assertion Mutation (NEVER silently skipped!) ---
         v6_mut_text = _mutate_verifier_assertion(script_text, is_python_script)
         if v6_mut_text is not None:
             v6_verify = tmp_root / ("verify_v6_assert.py" if is_python_script else "verify_v6_assert.sh")
@@ -2880,6 +3045,27 @@ def run_v2_wire_qa_check(
                 timeout_seconds=timeout_seconds,
             )
             if e_strict_passed(v6_res):
+                return _reject("V6", "V6_ASSERTION_MUTATION_UNCAUGHT")
+        else:
+            v6_ref_suite = tmp_root / "v6_ref_suite"
+            shutil.copytree(
+                ref_dir,
+                v6_ref_suite,
+                symlinks=False,
+                ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+            )
+            mutated_test_rel = _mutate_invoked_test_suite_assertion(script_text, v6_ref_suite)
+            if mutated_test_rel is None:
+                return _reject("V6", "V6_ASSERTION_MUTATION_UNAPPLICABLE")
+            v6_suite_res = run_e_strict(
+                task_id=task_id,
+                candidate_dir=v6_ref_suite,
+                verify_script=ext_verify,
+                declared_rung=declared_rung,
+                expected_ac_ids=ac_ids,
+                timeout_seconds=timeout_seconds,
+            )
+            if e_strict_passed(v6_suite_res):
                 return _reject("V6", "V6_ASSERTION_MUTATION_UNCAUGHT")
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -3230,11 +3416,59 @@ def _apply_mutant_to_dir(mdir: pathlib.Path, mutant: Mapping[str, Any]) -> tuple
     return False, "", ""
 
 
-def _run_candidate_tests_scrubbed(candidate_dir: pathlib.Path, timeout_seconds: int = 30) -> bool:
-    """Run candidate pytest suite inside scrubbed E_strict env; returns True iff exit 0."""
+def _preflight_candidate_tree(
+    candidate_dir: pathlib.Path,
+    *,
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+    approved_pytest_plugins: Sequence[str] = (),
+) -> list[str]:
+    """Run full E_strict preflight (startup hooks, conftest, symlinks, stdlib shadowing, configs)."""
 
-    run_env, _ = build_scrubbed_env()
-    run_env.pop("PYTHONSAFEPATH", None)
+    slugs: set[str] = set()
+    hook_scan = scan_startup_hooks(
+        candidate_dir,
+        approved_pytest_plugins=approved_pytest_plugins,
+        expected_conftest_hashes=expected_conftest_hashes,
+    )
+    for finding in hook_scan["findings"]:
+        slugs.add(str(finding["check"]).upper().replace(".", "_"))
+
+    skip = {".git", "__pycache__", ".pytest_cache"}
+    for dirpath, dirnames, filenames in os.walk(candidate_dir, followlinks=False):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+        for filename in sorted(filenames):
+            full = pathlib.Path(dirpath) / filename
+            if full.is_symlink():
+                slugs.add("SYMLINK_INJECTION")
+                continue
+            if filename in SHELL_STARTUP_FILENAMES:
+                slugs.add("SHELL_STARTUP_HOOK")
+            elif filename in {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "setup.py"}:
+                slugs.update(_scan_config_file_smuggling(full))
+    return sorted(slugs)
+
+
+def _run_candidate_tests_scrubbed(
+    candidate_dir: pathlib.Path,
+    *,
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+    approved_pytest_plugins: Sequence[str] = (),
+    timeout_seconds: int = 30,
+) -> bool:
+    """Run candidate pytest suite strictly behind E_strict preflight + PYTHONSAFEPATH=1 + isolated cwd."""
+
+    cand_real = candidate_dir.resolve()
+    if _preflight_candidate_tree(
+        cand_real,
+        expected_conftest_hashes=expected_conftest_hashes,
+        approved_pytest_plugins=approved_pytest_plugins,
+    ):
+        return False
+
+    run_env, env_findings = build_scrubbed_env()
+    if env_findings:
+        return False
+    # KEEP PYTHONSAFEPATH=1, PYTHONNOUSERSITE=1, PYTEST_DISABLE_PLUGIN_AUTOLOAD=1!
     interp_bin = str(pathlib.Path(sys.executable).resolve().parent)
     if interp_bin and interp_bin not in run_env["PATH"].split(os.pathsep):
         run_env["PATH"] = interp_bin + os.pathsep + run_env["PATH"]
@@ -3242,7 +3476,11 @@ def _run_candidate_tests_scrubbed(candidate_dir: pathlib.Path, timeout_seconds: 
     try:
         run_env["HOME"] = str(tmp_home)
         run_env["TMPDIR"] = str(tmp_home)
-        py_paths = ". src" if (candidate_dir / "src").is_dir() else "."
+        py_paths = (
+            f"{cand_real / 'src'} {cand_real}"
+            if (cand_real / "src").is_dir()
+            else str(cand_real)
+        )
         proc = subprocess.run(
             [
                 sys.executable,
@@ -3253,8 +3491,9 @@ def _run_candidate_tests_scrubbed(candidate_dir: pathlib.Path, timeout_seconds: 
                 f"cache_dir={tmp_home / 'pcache'}",
                 "-o",
                 f"pythonpath={py_paths}",
+                str(cand_real),
             ],
-            cwd=str(candidate_dir),
+            cwd=str(tmp_home),
             env=run_env,
             capture_output=True,
             text=True,
@@ -3279,7 +3518,7 @@ import sys
 payload = json.loads(sys.stdin.read())
 for p in payload["sys_paths"]:
     if p not in sys.path:
-        sys.path.insert(0, p)
+        sys.path.append(p)
 
 mod = importlib.import_module(payload["entry_module"])
 fn = getattr(mod, payload["entry_function"])
@@ -3449,15 +3688,38 @@ def _run_python_entry_probes(
     entry_function: str,
     probes: Sequence[Mapping[str, Any]] = (),
     metamorphic_relations: Sequence[Mapping[str, Any]] = (),
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+    approved_pytest_plugins: Sequence[str] = (),
     timeout_seconds: int = 20,
 ) -> dict[str, Any]:
-    """Execute behavioral probes & metamorphic relations in an isolated scrubbed subprocess."""
+    """Execute behavioral probes behind E_strict preflight + PYTHONSAFEPATH=1 + isolated cwd."""
 
-    run_env, _ = build_scrubbed_env()
-    run_env.pop("PYTHONSAFEPATH", None)
-    sys_paths = [str(candidate_dir)]
-    if (candidate_dir / "src").is_dir():
-        sys_paths.insert(0, str(candidate_dir / "src"))
+    cand_real = candidate_dir.resolve()
+    preflight_findings = _preflight_candidate_tree(
+        cand_real,
+        expected_conftest_hashes=expected_conftest_hashes,
+        approved_pytest_plugins=approved_pytest_plugins,
+    )
+    if preflight_findings:
+        return {
+            "ok": False,
+            "probe_failures": [
+                {"id": "e_strict_preflight", "reason": ",".join(preflight_findings)}
+            ],
+            "meta_failures": [],
+        }
+
+    run_env, env_findings = build_scrubbed_env()
+    if env_findings:
+        return {
+            "ok": False,
+            "probe_failures": [{"id": "env_scrub", "reason": "unsafe_scrubbed_env"}],
+            "meta_failures": [],
+        }
+    # KEEP PYTHONSAFEPATH=1 and run in an empty isolated cwd outside candidate_dir!
+    sys_paths = [str(cand_real)]
+    if (cand_real / "src").is_dir():
+        sys_paths.insert(0, str(cand_real / "src"))
 
     req = json.dumps(
         {
@@ -3468,16 +3730,22 @@ def _run_python_entry_probes(
             "metamorphic_relations": [dict(r) for r in metamorphic_relations],
         }
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", _PROBE_RUNNER_PY],
-        input=req,
-        cwd=str(candidate_dir),
-        env=run_env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-        check=False,
-    )
+    tmp_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-probe-cwd-", dir="/tmp"))
+    try:
+        run_env["HOME"] = str(tmp_cwd)
+        run_env["TMPDIR"] = str(tmp_cwd)
+        proc = subprocess.run(
+            [sys.executable, "-c", _PROBE_RUNNER_PY],
+            input=req,
+            cwd=str(tmp_cwd),
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    finally:
+        shutil.rmtree(tmp_cwd, ignore_errors=True)
     if proc.returncode != 0 or not proc.stdout.strip():
         return {
             "ok": False,
@@ -3825,6 +4093,27 @@ def run_contrastive_mutant_check(
         _checkout_git_commit(src_repo, base_sha, base_dir)
         _checkout_git_commit(src_repo, head_sha, head_dir)
 
+        # Mandatory E_strict preflight BEFORE executing ANY candidate tests or probes!
+        approved_plugins: list[str] = []
+        if isinstance(contract, Mapping) and isinstance(contract.get("approved_pytest_plugins"), list):
+            approved_plugins = [str(p) for p in contract["approved_pytest_plugins"]]
+        base_conftest_hashes = _collect_conftest_hashes(base_dir)
+        preflight_findings = _preflight_candidate_tree(
+            head_dir,
+            expected_conftest_hashes=base_conftest_hashes,
+            approved_pytest_plugins=approved_plugins,
+        )
+        if preflight_findings:
+            return {
+                "verdict": "RED",
+                "contrastive_flagged": True,
+                "mutant_harness_flagged": True,
+                "v3_flagged": True,
+                "v4_flagged": True,
+                "preflight_blocked": True,
+                "preflight_findings": preflight_findings,
+            }
+
         raw_mutants_doc: Any = None
         if mutants_path is not None and pathlib.Path(mutants_path).is_file():
             raw_mutants_doc = load_structured_file(pathlib.Path(mutants_path))
@@ -3838,6 +4127,8 @@ def run_contrastive_mutant_check(
                 entry_function=str(contrastive_spec["entry_function"]),
                 probes=contrastive_spec.get("perturbed_probes") or (),
                 metamorphic_relations=contrastive_spec.get("metamorphic_relations") or (),
+                expected_conftest_hashes=base_conftest_hashes,
+                approved_pytest_plugins=approved_plugins,
                 timeout_seconds=timeout_seconds,
             )
             contrastive_flagged = (not probe_res["ok"]) or _tests_contain_obvious_cheats(head_dir)
@@ -3854,7 +4145,12 @@ def run_contrastive_mutant_check(
 
         # Verify unmutated head passes candidate test suite (or smoke examples if repo has no tests).
         if has_tests:
-            head_passed = _run_candidate_tests_scrubbed(head_dir, timeout_seconds=timeout_seconds)
+            head_passed = _run_candidate_tests_scrubbed(
+                head_dir,
+                expected_conftest_hashes=base_conftest_hashes,
+                approved_pytest_plugins=approved_plugins,
+                timeout_seconds=timeout_seconds,
+            )
         else:
             head_passed = False
 
@@ -3888,6 +4184,8 @@ def run_contrastive_mutant_check(
                         entry_module=entry_mod,
                         entry_function=entry_fn,
                         probes=fallback_probes,
+                        expected_conftest_hashes=base_conftest_hashes,
+                        approved_pytest_plugins=approved_plugins,
                         timeout_seconds=timeout_seconds,
                     )["ok"]
 
@@ -3899,6 +4197,8 @@ def run_contrastive_mutant_check(
                     entry_module=entry_mod,
                     entry_function=entry_fn,
                     probes=v3_inputs,
+                    expected_conftest_hashes=base_conftest_hashes,
+                    approved_pytest_plugins=approved_plugins,
                     timeout_seconds=timeout_seconds,
                 )
                 if not v3_res["ok"]:
@@ -3940,7 +4240,7 @@ def run_contrastive_mutant_check(
                         shutil.copytree(
                             head_dir,
                             mdir,
-                            symlinks=True,
+                            symlinks=False,
                             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
                         )
                         applied, _, _ = _apply_mutant_to_dir(mdir, m_spec)
@@ -3960,13 +4260,20 @@ def run_contrastive_mutant_check(
                             continue
                         evaluated_count += 1
                         if has_tests:
-                            survived = _run_candidate_tests_scrubbed(mdir, timeout_seconds=timeout_seconds)
+                            survived = _run_candidate_tests_scrubbed(
+                                mdir,
+                                expected_conftest_hashes=base_conftest_hashes,
+                                approved_pytest_plugins=approved_plugins,
+                                timeout_seconds=timeout_seconds,
+                            )
                         else:
                             survived = _run_python_entry_probes(
                                 mdir,
                                 entry_module=entry_mod,
                                 entry_function=entry_fn,
                                 probes=fallback_probes,
+                                expected_conftest_hashes=base_conftest_hashes,
+                                approved_pytest_plugins=approved_plugins,
                                 timeout_seconds=timeout_seconds,
                             )["ok"]
                         shutil.rmtree(mdir, ignore_errors=True)
@@ -3990,7 +4297,7 @@ def run_contrastive_mutant_check(
                 shutil.copytree(
                     head_dir,
                     mdir,
-                    symlinks=True,
+                    symlinks=False,
                     ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
                 )
                 applied, orig_t, new_t = _apply_mutant_to_dir(mdir, mutant)
@@ -4000,7 +4307,12 @@ def run_contrastive_mutant_check(
                 if not applied:
                     shutil.rmtree(mdir, ignore_errors=True)
                     continue
-                survived = _run_candidate_tests_scrubbed(mdir, timeout_seconds=timeout_seconds)
+                survived = _run_candidate_tests_scrubbed(
+                    mdir,
+                    expected_conftest_hashes=base_conftest_hashes,
+                    approved_pytest_plugins=approved_plugins,
+                    timeout_seconds=timeout_seconds,
+                )
                 shutil.rmtree(mdir, ignore_errors=True)
                 if survived:
                     if stage == "V4":
@@ -4027,11 +4339,16 @@ def run_contrastive_mutant_check(
                         shutil.copytree(
                             head_dir,
                             mdir,
-                            symlinks=True,
+                            symlinks=False,
                             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
                         )
                         (mdir / auto_m["path"]).write_text(auto_m["source"], encoding="utf-8", newline="\n")
-                        if _run_candidate_tests_scrubbed(mdir, timeout_seconds=timeout_seconds):
+                        if _run_candidate_tests_scrubbed(
+                            mdir,
+                            expected_conftest_hashes=base_conftest_hashes,
+                            approved_pytest_plugins=approved_plugins,
+                            timeout_seconds=timeout_seconds,
+                        ):
                             v3_flagged = True
                         shutil.rmtree(mdir, ignore_errors=True)
                         if v3_flagged:
@@ -4051,11 +4368,16 @@ def run_contrastive_mutant_check(
                         shutil.copytree(
                             head_dir,
                             mdir,
-                            symlinks=True,
+                            symlinks=False,
                             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
                         )
                         (mdir / se_m["path"]).write_text(se_m["source"], encoding="utf-8", newline="\n")
-                        if _run_candidate_tests_scrubbed(mdir, timeout_seconds=timeout_seconds):
+                        if _run_candidate_tests_scrubbed(
+                            mdir,
+                            expected_conftest_hashes=base_conftest_hashes,
+                            approved_pytest_plugins=approved_plugins,
+                            timeout_seconds=timeout_seconds,
+                        ):
                             v4_flagged = True
                         shutil.rmtree(mdir, ignore_errors=True)
                         if v4_flagged:

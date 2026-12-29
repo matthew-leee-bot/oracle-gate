@@ -14,6 +14,7 @@ import pytest
 
 from oracle_gate.live_uat import (
     CappedLLMRunner,
+    CommandFrameCapturer,
     ContainerObservation,
     EgressPolicy,
     HardwareCycleProof,
@@ -223,10 +224,11 @@ def test_split_container_specs_enforce_physical_isolation_and_zero_keys():
 
 
 def test_interactive_qllm_real_subprocess_3way_delta_replay_and_injection_quarantine(tmp_path: pathlib.Path):
-    # Real subprocess stateful simulator representing Container A over stdio JSON-lines.
+    # Real subprocess stateful simulator representing Container A over stdio JSON-lines,
+    # paired with an independent harness CommandFrameCapturer capturing raw PPM frame bytes!
     sut_script = tmp_path / "sim_sut.py"
     sut_script.write_text(
-        """import hashlib, json, sys
+        """import json, sys
 state = {"x": 0, "speed": 0, "step": 0, "time_ms": 0}
 for line in sys.stdin:
     msg = json.loads(line)
@@ -250,11 +252,9 @@ for line in sys.stdin:
         )
         failed = state["x"] >= 3
         reason = "boundary_collision" if failed else None
-    render_hash = hashlib.sha256(f"frame:{state['x']}:{state['step']}".encode()).hexdigest()
     obs = {
         "step": state["step"],
         "sim_time_ms": state["time_ms"],
-        "render_hash": render_hash,
         "physics_or_state": {"x": state["x"], "speed": state["speed"]},
         "dom_or_ui_tree": {"hud": {"pos": state["x"], "step": state["step"]}},
         "visible_text": text,
@@ -264,6 +264,14 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps(obs) + "\\n")
     sys.stdout.flush()
 """,
+        encoding="utf-8",
+    )
+
+    frame_grabber = tmp_path / "grab_frame.py"
+    frame_grabber.write_text(
+        "import os, sys\n"
+        "step = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
+        "sys.stdout.buffer.write(f'P6\\n4 4\\n255\\nFRAME-DATA-STEP-{step:0>4}'.encode('ascii'))\n",
         encoding="utf-8",
     )
 
@@ -280,7 +288,12 @@ for line in sys.stdin:
                 "rationale": f"advance simulation on turn {turn}",
             }
 
-    sut = SubprocessContainerAAdapter([sys.executable, str(sut_script)], cwd=tmp_path, rung="cpu_software_gl")
+    capturer = CommandFrameCapturer([sys.executable, str(frame_grabber)])
+    sut = SubprocessContainerAAdapter(
+        [sys.executable, str(sut_script)],
+        cwd=tmp_path,
+        frame_capturer=capturer,
+    )
     try:
         ev = run_interactive_qllm_uat(
             container_a=sut,
@@ -295,6 +308,7 @@ for line in sys.stdin:
 
     assert ev["pass_authority"] is False
     assert ev["verified_at"] == "cpu_software_gl"
+    assert ev["frame_captured_by_harness"] is True
     assert ev["causal_3way_deltas"]["all_three_channels_observed"] is True
     # Prompt injection on step 2 was quarantined BEFORE Container B saw it!
     assert len(ev["prompt_injection_alerts"]) == 1
@@ -402,9 +416,9 @@ def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
                 started_at_utc="2026-12-28T08:00:00Z",
                 completed_at_utc="2026-12-28T08:02:00Z",
                 camera_frames=(
-                    {"ts_utc": "2026-12-28T08:00:01Z", "frame_sha256": sha256_text("pre"), "phase": "pre"},
-                    {"ts_utc": "2026-12-28T08:01:00Z", "frame_sha256": sha256_text("active"), "phase": "active"},
-                    {"ts_utc": "2026-12-28T08:01:59Z", "frame_sha256": sha256_text("post"), "phase": "post"},
+                    {"ts_utc": "2026-12-28T08:00:01Z", "frame_bytes": b"RAW-FRAME-PRE-0001", "phase": "pre"},
+                    {"ts_utc": "2026-12-28T08:01:00Z", "frame_bytes": b"RAW-FRAME-ACT-0002", "phase": "active"},
+                    {"ts_utc": "2026-12-28T08:01:59Z", "frame_bytes": b"RAW-FRAME-PST-0003", "phase": "post"},
                 ),
                 sensor_readings=(
                     {"ts_utc": "2026-12-28T08:00:01Z", "channel": "temp_c", "value": 22.5, "unit": "C"},
@@ -418,8 +432,10 @@ def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
         bench=_BenchAdapter(),
         cycle_commands=[{"cycle": "full_actuation_1"}],
         min_cycles=1,
+        declared_rung="mocked_local",
     )
     assert ev["pass_authority"] is False
+    assert ev["verified_at"] == "mocked_local"
     assert ev["cycles_executed"] == 1
     assert ev["camera_causal_delta_observed"] is True
     assert ev["sensor_causal_delta_observed"] is True
@@ -430,14 +446,14 @@ def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
             return "frozen-bench"
 
         def execute_cycle(self, cycle_index: int, cmd: Mapping[str, Any]) -> HardwareCycleProof:
-            same = sha256_text("frozen")
+            same = b"FROZEN-FRAME-BYTES-000"
             return HardwareCycleProof(
                 cycle_index=cycle_index,
                 started_at_utc="2026-12-28T08:00:00Z",
                 completed_at_utc="2026-12-28T08:01:00Z",
                 camera_frames=(
-                    {"ts_utc": "2026-12-28T08:00:01Z", "frame_sha256": same, "phase": "pre"},
-                    {"ts_utc": "2026-12-28T08:00:59Z", "frame_sha256": same, "phase": "post"},
+                    {"ts_utc": "2026-12-28T08:00:01Z", "frame_bytes": same, "phase": "pre"},
+                    {"ts_utc": "2026-12-28T08:00:59Z", "frame_bytes": same, "phase": "post"},
                 ),
                 sensor_readings=(
                     {"ts_utc": "2026-12-28T08:00:01Z", "channel": "temp_c", "value": 20.0, "unit": "C"},
@@ -446,7 +462,11 @@ def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
                 actuation_ok=True,
             )
 
-    frozen_ev = run_hardware_bench_uat(bench=_FrozenBench(), cycle_commands=[{"cycle": "c1"}])
+    frozen_ev = run_hardware_bench_uat(
+        bench=_FrozenBench(),
+        cycle_commands=[{"cycle": "c1"}],
+        declared_rung="mocked_local",
+    )
     manifest = build_job1b_manifest(
         task_id="TASK-HW-1",
         change_type="feature",

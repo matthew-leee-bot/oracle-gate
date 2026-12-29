@@ -66,8 +66,7 @@ payload = {{
         }}
     ]
 }}
-with open(os.environ["ORACLE_VERIFY_OUT"], "w", encoding="utf-8") as fh:
-    json.dump(payload, fh)
+print(json.dumps(payload))
 PY
 """,
         encoding="utf-8",
@@ -219,8 +218,7 @@ else:
     raise AssertionError("expected ValueError")
 assert total_price(0, 10) == 0
 
-with open(os.environ["ORACLE_VERIFY_OUT"], "w", encoding="utf-8") as fh:
-    json.dump({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "declared_rung": "cpu_software_gl", "verified_at": "cpu_software_gl", "assertions_passed": 2, "assertions_failed": 0, "failure_class": None}}]}}, fh)
+print(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "declared_rung": "cpu_software_gl", "verified_at": "cpu_software_gl", "assertions_passed": 2, "assertions_failed": 0, "failure_class": None}}]}}))
 PY
 """,
         encoding="utf-8",

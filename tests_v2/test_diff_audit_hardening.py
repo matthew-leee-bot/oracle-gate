@@ -21,15 +21,30 @@ from oracle_gate.e_strict import (
     EStrictError,
     build_scrubbed_env,
     e_strict_passed,
+    measure_runtime_rung,
+    probe_host_capabilities,
     run_e_strict,
     scan_startup_hooks,
 )
 from oracle_gate.ed25519_verify import ed25519_verify
 from oracle_gate.live_uat import (
+    CappedLLMRunner,
+    CommandFrameCapturer,
     ContainerObservation,
+    EgressPolicy,
+    HardwareCycleProof,
+    LLMBudgetCap,
+    LiveUATError,
+    ScopedEgressBroker,
+    SubprocessContainerAAdapter,
+    SubprocessContainerBQLLMAdapter,
+    SubprocessHardwareBenchAdapter,
     build_job1b_manifest,
     build_split_container_specs,
+    run_hardware_bench_uat,
     run_interactive_qllm_uat,
+    run_job1b_container_a,
+    run_scripted_live_cli_uat,
     verify_owner_waiver,
 )
 from oracle_gate.owner_waiver import (
@@ -43,6 +58,7 @@ from oracle_gate.qa_check import (
     run_contrastive_mutant_check,
     run_qa_check,
     run_v2_wire_qa_check,
+    run_v6_verifier_mutation,
 )
 from oracle_gate.yaml_io import dump_json, dump_yaml, sha256_bytes, sha256_text
 
@@ -572,7 +588,7 @@ def test_live_uat_cli_all_five_modes_and_caller_evidence_and_unknown_mode_reject
 
     sut_script = tmp_path / "sut_cli.py"
     sut_script.write_text(
-        """import hashlib, json, sys
+        """import json, sys
 s = {"n": 0, "t": 0}
 for line in sys.stdin:
     msg = json.loads(line)
@@ -581,9 +597,8 @@ for line in sys.stdin:
     else:
         s["n"] += 1
         s["t"] += s["dt"]
-    h = hashlib.sha256(f"f:{s['n']}".encode()).hexdigest()
     sys.stdout.write(json.dumps({
-        "step": s["n"], "sim_time_ms": s["t"], "render_hash": h,
+        "step": s["n"], "sim_time_ms": s["t"],
         "physics_or_state": {"n": s["n"]}, "dom_or_ui_tree": {"n": s["n"]},
         "visible_text": f"tick {s['n']}", "failure_detected": False, "failure_reason": None
     }) + "\\n")
@@ -592,18 +607,30 @@ for line in sys.stdin:
         encoding="utf-8",
     )
 
+    frame_capture_script = tmp_path / "capture_frame.py"
+    frame_capture_script.write_text(
+        "import os, sys\n"
+        "step = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
+        "sys.stdout.buffer.write(f'PPM-HARNESS-FRAME-STEP-{step:0>4}'.encode('ascii'))\n",
+        encoding="utf-8",
+    )
+
+    camera_capture_script = tmp_path / "capture_cam.py"
+    camera_capture_script.write_text(
+        "import os, sys\n"
+        "phase = os.environ.get('ORACLE_CAMERA_PHASE', 'pre')\n"
+        "sys.stdout.buffer.write(f'CAM-HARNESS-FRAME-{phase:0>8}'.encode('ascii'))\n",
+        encoding="utf-8",
+    )
+
     bench_script = tmp_path / "bench_cli.py"
     bench_script.write_text(
-        """import hashlib, json, sys
+        """import json, sys
 req = json.loads(sys.stdin.read())
 proof = {
     "cycle_index": req["cycle_index"],
     "started_at_utc": "2026-12-28T10:00:00Z",
     "completed_at_utc": "2026-12-28T10:01:00Z",
-    "camera_frames": [
-        {"ts_utc": "2026-12-28T10:00:01Z", "frame_sha256": hashlib.sha256(b"pre").hexdigest(), "phase": "pre"},
-        {"ts_utc": "2026-12-28T10:00:59Z", "frame_sha256": hashlib.sha256(b"post").hexdigest(), "phase": "post"},
-    ],
     "sensor_readings": [
         {"ts_utc": "2026-12-28T10:00:01Z", "channel": "ch0", "value": 1.0, "unit": "u"},
         {"ts_utc": "2026-12-28T10:00:59Z", "channel": "ch0", "value": 5.5, "unit": "u"},
@@ -629,6 +656,7 @@ sys.stdout.write(json.dumps(proof))
                     "modes": [
                         {
                             "mode": "live_net_or_api",
+                            "declared_rung": "mocked_local",
                             "policy": {
                                 "allowed_hosts": ["127.0.0.1"],
                                 "allowed_verbs": ["GET"],
@@ -642,6 +670,7 @@ sys.stdout.write(json.dumps(proof))
                         },
                         {
                             "mode": "live_llm_call",
+                            "declared_rung": "mocked_local",
                             "endpoint_url": f"http://127.0.0.1:{port}/v1/llm",
                             "test_app_llm_key": "capped-test-key-01",
                             "allow_loopback_for_sandbox": True,
@@ -650,19 +679,24 @@ sys.stdout.write(json.dumps(proof))
                         },
                         {
                             "mode": "interactive_qllm_video",
+                            "declared_rung": "mocked_local",
                             "sut_command": [sys.executable, str(sut_script)],
+                            "frame_capture_command": [sys.executable, str(frame_capture_script)],
                             "qllm_endpoint_url": f"http://127.0.0.1:{port}/v1/qllm",
                             "allow_loopback_for_sandbox": True,
                             "max_turns": 5,
                         },
                         {
                             "mode": "physical_hardware_bench",
+                            "declared_rung": "mocked_local",
                             "bench_id": "bench-01",
                             "bench_command": [sys.executable, str(bench_script)],
+                            "camera_capture_command": [sys.executable, str(camera_capture_script)],
                             "cycle_commands": [{"cycle": "c1"}],
                         },
                         {
                             "mode": "scripted_live_cli",
+                            "declared_rung": "mocked_local",
                             "steps": [
                                 {"argv": [sys.executable, "-c", "print('one')"]},
                                 {"argv": [sys.executable, "-c", "print('two')"]},
@@ -678,6 +712,7 @@ sys.stdout.write(json.dumps(proof))
         manifest = json.loads(res.output)
         assert manifest["evidence_bundle_valid"] is True
         assert manifest["pass_authority"] is False
+        assert manifest["verified_at"] == "mocked_local"
         assert len(manifest["ac_evidences"]) == 5
 
         # Caller-supplied ac_evidences MUST be rejected!
@@ -1113,3 +1148,737 @@ def test_req01_core_modules_contain_zero_domain_vocabulary():
         for m in domain_re.finditer(text):
             hits.append(f"{mod_name}:{m.group(0)}")
     assert hits == []
+
+
+# ---------------------------------------------------------------------------
+# Group 4: Second Read-Only Diff Audit HOLD remediation tests
+# ---------------------------------------------------------------------------
+
+
+def test_e_strict_no_writable_results_file_and_measured_rungs(tmp_path: pathlib.Path):
+    cand = tmp_path / "cand_ro"
+    _init_git_repo(cand, {"src/mod.py": "def val():\n    return 42\n"})
+
+    # 1. ORACLE_VERIFY_OUT MUST NOT exist in child env; stdout carries structured AC output.
+    verify = tmp_path / "verify_no_out.sh"
+    verify.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+{sys.executable} - <<'PY'
+import json, os
+assert "ORACLE_VERIFY_OUT" not in os.environ, "writable results path leaked into candidate env"
+from mod import val
+assert val() == 42
+print(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "assertions_passed": 1, "assertions_failed": 0}}]}}))
+PY
+""",
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "verify-result.json"
+    res = run_e_strict(
+        task_id="T-NO-OUT",
+        candidate_dir=cand,
+        verify_script=verify,
+        declared_rung="cpu_software_gl",
+        expected_ac_ids=["AC-1"],
+        out_path=out_file,
+    )
+    assert e_strict_passed(res) is True
+    assert out_file.is_file()
+    assert res["verified_at"] == "cpu_software_gl"
+    assert res["env_scrubbed"] is True
+
+    # 2. out_path inside candidate_dir MUST be rejected!
+    with pytest.raises(EStrictError) as exc_out:
+        run_e_strict(
+            task_id="T-BAD-OUT",
+            candidate_dir=cand,
+            verify_script=verify,
+            out_path=cand / "results.json",
+        )
+    assert exc_out.value.code == "RESULTS_PATH_INSIDE_CANDIDATE"
+
+    # 3. measure_runtime_rung caps private_gpu and gvisor_sandbox honestly when hardware is absent.
+    rung_no_gpu, meta_no_gpu = measure_runtime_rung("private_gpu", capabilities={"has_real_gpu": False, "has_gvisor": False})
+    assert rung_no_gpu == "cpu_software_gl"
+    assert meta_no_gpu["profile_target_rung"] == "real_gpu"
+    rung_with_gpu, _ = measure_runtime_rung("private_gpu", capabilities={"has_real_gpu": True, "has_gvisor": False})
+    assert rung_with_gpu == "real_gpu"
+    rung_no_gv, _ = measure_runtime_rung("gvisor_sandbox", capabilities={"has_real_gpu": False, "has_gvisor": False})
+    assert rung_no_gv == "cpu_software_gl"
+    rung_with_gv, _ = measure_runtime_rung("gvisor_sandbox", capabilities={"has_real_gpu": False, "has_gvisor": True})
+    assert rung_with_gv == "live_sandbox"
+    caps = probe_host_capabilities()
+    assert "has_real_gpu" in caps and "has_gvisor" in caps
+
+    # 4. Attempting to promote achieved_rung_override above measured CPU capability fires SILENT_RUNG_PROMOTION.
+    res_promo = run_e_strict(
+        task_id="T-PROMO",
+        candidate_dir=cand,
+        verify_script=verify,
+        declared_rung="cpu_software_gl",
+        runner_profile="hosted_cpu",
+        achieved_rung_override="real_gpu",
+    )
+    assert e_strict_passed(res_promo) is False
+    assert any(a.get("failure_class") == "SILENT_RUNG_PROMOTION" for a in res_promo["ac_results"])
+
+    # 5. Neither `e-strict` nor `qa-check` CLI exposes `--achieved-rung`.
+    runner = CliRunner()
+    h_e = runner.invoke(cli, ["e-strict", "--help"])
+    h_q = runner.invoke(cli, ["qa-check", "--help"])
+    assert "--achieved-rung" not in h_e.output
+    assert "--achieved-rung" not in h_q.output
+
+
+def test_job1b_pins_owner_key_and_clock_outside_manifest(tmp_path: pathlib.Path):
+    priv_hex, pub_hex = generate_owner_keypair()
+    head_sha = "a" * 40
+    tree_hash = "b" * 40
+    valid_waiver = sign_owner_waiver(
+        task_id="T-PIN",
+        head_sha=head_sha,
+        tree_hash=tree_hash,
+        owner_id="matthew-leee",
+        reason="owner verified skip",
+        owner_private_key=priv_hex,
+        waived_modes=["scripted_live_cli"],
+        nonce="pin-nonce-01",
+        expires_at_utc="2099-01-01T00:00:00Z",
+    )
+    expired_waiver = sign_owner_waiver(
+        task_id="T-PIN",
+        head_sha=head_sha,
+        tree_hash=tree_hash,
+        owner_id="matthew-leee",
+        reason="expired waiver",
+        owner_private_key=priv_hex,
+        waived_modes=["scripted_live_cli"],
+        nonce="pin-nonce-02",
+        expires_at_utc="2020-01-01T00:00:00Z",
+    )
+
+    runner = CliRunner()
+
+    # 1. Self-signed manifest embedding owner_public_key MUST be rejected!
+    spec_key = tmp_path / "self_key.json"
+    spec_key.write_text(
+        dump_json(
+            {
+                "task_id": "T-PIN",
+                "change_type": "feature",
+                "head_sha": head_sha,
+                "tree_hash": tree_hash,
+                "owner_public_key": pub_hex,
+                "owner_waiver": valid_waiver,
+                "modes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_key = runner.invoke(cli, ["live-uat", "--manifest", str(spec_key)])
+    assert r_key.exit_code != 0
+    assert "UNTRUSTED_MANIFEST_SECURITY_FIELD" in r_key.output
+
+    # 2. Manifest embedding backdated now_utc MUST be rejected!
+    spec_clock = tmp_path / "self_clock.json"
+    spec_clock.write_text(
+        dump_json(
+            {
+                "task_id": "T-PIN",
+                "change_type": "feature",
+                "head_sha": head_sha,
+                "tree_hash": tree_hash,
+                "now_utc": "2019-01-01T00:00:00Z",
+                "owner_waiver": expired_waiver,
+                "modes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_clock = runner.invoke(cli, ["live-uat", "--manifest", str(spec_clock), "--owner-public-key", pub_hex])
+    assert r_clock.exit_code != 0
+    assert "UNTRUSTED_MANIFEST_SECURITY_FIELD" in r_clock.output
+
+    # 3. Valid waiver verified via external --owner-public-key-file against real host UTC clock succeeds.
+    pub_file = tmp_path / "owner.pub"
+    pub_file.write_text(pub_hex + "\n", encoding="utf-8")
+    spec_valid = tmp_path / "valid_waiver.json"
+    spec_valid.write_text(
+        dump_json(
+            {
+                "task_id": "T-PIN",
+                "change_type": "feature",
+                "head_sha": head_sha,
+                "tree_hash": tree_hash,
+                "skip_requested": True,
+                "required_modes": ["scripted_live_cli"],
+                "owner_waiver": valid_waiver,
+                "modes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_ok = runner.invoke(
+        cli,
+        ["live-uat", "--manifest", str(spec_valid), "--owner-public-key-file", str(pub_file), "--json"],
+    )
+    assert r_ok.exit_code == 0, r_ok.output
+    m_ok = json.loads(r_ok.output)
+    assert m_ok["owner_waiver_verified"] is True
+    assert m_ok["evidence_bundle_valid"] is True
+
+    # 4. Expired waiver MUST fail against real host UTC clock!
+    spec_exp = tmp_path / "expired_waiver.json"
+    spec_exp.write_text(
+        dump_json(
+            {
+                "task_id": "T-PIN",
+                "change_type": "feature",
+                "head_sha": head_sha,
+                "tree_hash": tree_hash,
+                "skip_requested": True,
+                "required_modes": ["scripted_live_cli"],
+                "owner_waiver": expired_waiver,
+                "modes": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_exp = runner.invoke(
+        cli,
+        ["live-uat", "--manifest", str(spec_exp), "--owner-public-key-file", str(pub_file), "--json"],
+    )
+    assert r_exp.exit_code != 0
+    m_exp = json.loads(r_exp.output)
+    assert m_exp["owner_waiver_verified"] is False
+    assert m_exp["evidence_bundle_valid"] is False
+
+
+def test_job1b_measures_rungs_and_downgrades_loopback_to_mocked_local(tmp_path: pathlib.Path):
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"p": self.path}).encode("utf-8"))
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    runner = CliRunner()
+    try:
+        # 1. Loopback run claiming live_sandbox via achieved_rung triggers SILENT_RUNG_PROMOTION!
+        spec_promo = tmp_path / "loopback_promo.json"
+        spec_promo.write_text(
+            dump_json(
+                {
+                    "task_id": "T-LB-PROMO",
+                    "change_type": "feature",
+                    "head_sha": "a" * 40,
+                    "tree_hash": "b" * 40,
+                    "modes": [
+                        {
+                            "mode": "live_net_or_api",
+                            "declared_rung": "live_sandbox",
+                            "achieved_rung": "live_sandbox",
+                            "policy": {
+                                "allowed_hosts": ["127.0.0.1"],
+                                "allowed_verbs": ["GET"],
+                                "allowed_ports": [port],
+                                "allow_loopback_for_sandbox": True,
+                            },
+                            "requests": [
+                                {"method": "GET", "url": f"http://127.0.0.1:{port}/a"},
+                                {"method": "GET", "url": f"http://127.0.0.1:{port}/b"},
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_promo = runner.invoke(cli, ["live-uat", "--manifest", str(spec_promo), "--json"])
+        assert r_promo.exit_code != 0
+        m_promo = json.loads(r_promo.output)
+        assert m_promo["verified_at"] == "mocked_local"
+        assert m_promo["ac_evidences"][0]["rung_failure_class"] == "SILENT_RUNG_PROMOTION"
+        assert m_promo["evidence_bundle_valid"] is False
+
+        # 2. Loopback run declaring live_sandbox without lying triggers honest RUNG_DOWNGRADE to mocked_local.
+        spec_dg = tmp_path / "loopback_dg.json"
+        spec_dg.write_text(
+            dump_json(
+                {
+                    "task_id": "T-LB-DG",
+                    "change_type": "feature",
+                    "head_sha": "a" * 40,
+                    "tree_hash": "b" * 40,
+                    "modes": [
+                        {
+                            "mode": "live_net_or_api",
+                            "declared_rung": "live_sandbox",
+                            "policy": {
+                                "allowed_hosts": ["127.0.0.1"],
+                                "allowed_verbs": ["GET"],
+                                "allowed_ports": [port],
+                                "allow_loopback_for_sandbox": True,
+                            },
+                            "requests": [
+                                {"method": "GET", "url": f"http://127.0.0.1:{port}/a"},
+                                {"method": "GET", "url": f"http://127.0.0.1:{port}/b"},
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        r_dg = runner.invoke(cli, ["live-uat", "--manifest", str(spec_dg), "--json"])
+        assert r_dg.exit_code != 0
+        m_dg = json.loads(r_dg.output)
+        assert m_dg["verified_at"] == "mocked_local"
+        assert m_dg["ac_evidences"][0]["rung_failure_class"] == "RUNG_DOWNGRADE"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_job1b_container_b_isolated_from_sut_and_scripted_intents_requires_owner_waiver(
+    tmp_path: pathlib.Path,
+):
+    sut_dir = tmp_path / "sut_workspace"
+    sut_dir.mkdir()
+    (sut_dir / "sut_secret_marker.txt").write_text("SUT_ONLY", encoding="utf-8")
+    sut_script = sut_dir / "sut.py"
+    sut_script.write_text(
+        """import json, sys
+s = {"n": 0, "t": 0}
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["op"] == "reset":
+        s = {"n": 0, "t": 0, "dt": msg["fixed_timestep_ms"]}
+    else:
+        s["n"] += 1
+        s["t"] += s["dt"]
+    sys.stdout.write(json.dumps({
+        "step": s["n"], "sim_time_ms": s["t"],
+        "physics_or_state": {"n": s["n"]}, "dom_or_ui_tree": {"n": s["n"]},
+        "visible_text": f"step {s['n']}", "failure_detected": False, "failure_reason": None
+    }) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    frame_cap = tmp_path / "cap.py"
+    frame_cap.write_text(
+        "import os, sys\n"
+        "st = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
+        "sys.stdout.buffer.write(f'FRAME-PIXELS-STEP-{st:0>6}'.encode('ascii'))\n",
+        encoding="utf-8",
+    )
+
+    # 1. Container B subprocess rejecting any command path inside forbidden_sut_root (including --flag=path)
+    with pytest.raises(LiveUATError) as exc_fs1:
+        SubprocessContainerBQLLMAdapter([sys.executable, str(sut_dir / "qllm.py")], forbidden_sut_root=sut_dir)
+    assert exc_fs1.value.code == "CONTAINER_B_SUT_FS_VIOLATION"
+
+    with pytest.raises(LiveUATError) as exc_fs2:
+        SubprocessContainerBQLLMAdapter(
+            [sys.executable, f"--config={sut_dir / 'cfg.json'}"], forbidden_sut_root=sut_dir
+        )
+    assert exc_fs2.value.code == "CONTAINER_B_SUT_FS_VIOLATION"
+
+    # 2. Container B subprocess runs in its OWN empty ephemeral /tmp/oracle-container-b-* cwd (cannot see SUT files!)
+    qllm_dir = tmp_path / "qllm_isolated"
+    qllm_dir.mkdir()
+    qllm_script = qllm_dir / "qllm_agent.py"
+    qllm_script.write_text(
+        """import json, os, pathlib, sys
+cwd = pathlib.Path.cwd()
+assert not (cwd / "sut_secret_marker.txt").exists(), "Container B leaked into SUT cwd!"
+assert cwd.name.startswith("oracle-container-b-"), f"unexpected Container B cwd: {cwd}"
+for line in sys.stdin:
+    req = json.loads(line)
+    turn = int(req["turn_index"])
+    if turn <= 2:
+        out = {"turn_index": turn, "action_type": "step_sim", "target": "world", "parameters": {"k": turn}, "rationale": "explore"}
+    else:
+        out = {"turn_index": turn, "action_type": "stop", "target": "", "parameters": {}, "rationale": "done"}
+    sys.stdout.write(json.dumps(out) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    runner = CliRunner()
+    spec_qllm = tmp_path / "spec_qllm_subproc.json"
+    spec_qllm.write_text(
+        dump_json(
+            {
+                "task_id": "T-CB-ISO",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "modes": [
+                    {
+                        "mode": "interactive_qllm_video",
+                        "declared_rung": "cpu_software_gl",
+                        "cwd": str(sut_dir),
+                        "sut_command": [sys.executable, str(sut_script)],
+                        "frame_capture_command": [sys.executable, str(frame_cap)],
+                        "qllm_command": [sys.executable, str(qllm_script)],
+                        "max_turns": 5,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_iso = runner.invoke(cli, ["live-uat", "--manifest", str(spec_qllm), "--json"])
+    assert r_iso.exit_code == 0, r_iso.output
+    m_iso = json.loads(r_iso.output)
+    assert m_iso["evidence_bundle_valid"] is True
+    assert m_iso["verified_at"] == "cpu_software_gl"
+
+    # 3. scripted_intents WITHOUT Owner Ed25519 sign-off MUST fail closed!
+    spec_scripted_no_waiver = tmp_path / "scripted_no_waiver.json"
+    spec_scripted_no_waiver.write_text(
+        dump_json(
+            {
+                "task_id": "T-SCRIPTED",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "modes": [
+                    {
+                        "mode": "interactive_qllm_video",
+                        "declared_rung": "mocked_local",
+                        "cwd": str(sut_dir),
+                        "sut_command": [sys.executable, str(sut_script)],
+                        "frame_capture_command": [sys.executable, str(frame_cap)],
+                        "scripted_intents": [
+                            {"action_type": "step_sim", "target": "w", "parameters": {"i": 1}, "rationale": "step 1"},
+                            {"action_type": "step_sim", "target": "w", "parameters": {"i": 2}, "rationale": "step 2"},
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_no_w = runner.invoke(cli, ["live-uat", "--manifest", str(spec_scripted_no_waiver)])
+    assert r_no_w.exit_code != 0
+    assert "QLLM_REQUIRED_WITHOUT_OWNER_WAIVER" in r_no_w.output
+
+    # 4. scripted_intents WITH valid Ed25519 Owner waiver pinned externally succeeds (downgraded to mocked_local).
+    priv_hex, pub_hex = generate_owner_keypair()
+    waiver = sign_owner_waiver(
+        task_id="T-SCRIPTED",
+        head_sha="a" * 40,
+        tree_hash="b" * 40,
+        owner_id="matthew-leee",
+        reason="allow deterministic scripted intents",
+        owner_private_key=priv_hex,
+        waived_modes=["interactive_qllm_video"],
+        nonce="scripted-n1",
+        expires_at_utc="2099-01-01T00:00:00Z",
+    )
+    spec_scripted_ok = tmp_path / "scripted_ok.json"
+    spec_scripted_ok.write_text(
+        dump_json(
+            {
+                "task_id": "T-SCRIPTED",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "owner_waiver": waiver,
+                "modes": [
+                    {
+                        "mode": "interactive_qllm_video",
+                        "declared_rung": "mocked_local",
+                        "cwd": str(sut_dir),
+                        "sut_command": [sys.executable, str(sut_script)],
+                        "frame_capture_command": [sys.executable, str(frame_cap)],
+                        "scripted_intents": [
+                            {"action_type": "step_sim", "target": "w", "parameters": {"i": 1}, "rationale": "step 1"},
+                            {"action_type": "step_sim", "target": "w", "parameters": {"i": 2}, "rationale": "step 2"},
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_w_ok = runner.invoke(
+        cli,
+        ["live-uat", "--manifest", str(spec_scripted_ok), "--owner-public-key", pub_hex, "--json"],
+    )
+    assert r_w_ok.exit_code == 0, r_w_ok.output
+    m_w_ok = json.loads(r_w_ok.output)
+    assert m_w_ok["verified_at"] == "mocked_local"
+    assert m_w_ok["evidence_bundle_valid"] is True
+
+
+def test_job1b_harness_frame_capture_and_single_input_causal_deltas(tmp_path: pathlib.Path):
+    # 1. Bare SUT-reported render_hash without frame_capturer or raw bytes MUST fail!
+    sut_bare = tmp_path / "sut_bare.py"
+    sut_bare.write_text(
+        """import json, sys
+for line in sys.stdin:
+    sys.stdout.write(json.dumps({
+        "step": 0, "sim_time_ms": 0, "render_hash": "fake-sut-hash",
+        "physics_or_state": {}, "dom_or_ui_tree": {}, "visible_text": "ok"
+    }) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    a_bare = SubprocessContainerAAdapter([sys.executable, str(sut_bare)], cwd=tmp_path)
+    try:
+        with pytest.raises(LiveUATError) as exc_bare:
+            a_bare.reset(seed=1, fixed_timestep_ms=16)
+        assert exc_bare.value.code == "MISSING_HARNESS_FRAME_CAPTURE"
+    finally:
+        a_bare.close()
+
+    # 2. Mismatched SUT render_hash vs raw frame_bytes_b64 MUST fail!
+    sut_lie = tmp_path / "sut_lie.py"
+    sut_lie.write_text(
+        """import base64, json, sys
+b64 = base64.b64encode(b"0123456789ABCDEF0123").decode("ascii")
+for line in sys.stdin:
+    sys.stdout.write(json.dumps({
+        "step": 0, "sim_time_ms": 0, "render_hash": "wrong-claimed-hash",
+        "frame_bytes_b64": b64, "physics_or_state": {}, "dom_or_ui_tree": {}, "visible_text": "ok"
+    }) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    a_lie = SubprocessContainerAAdapter([sys.executable, str(sut_lie)], cwd=tmp_path)
+    try:
+        with pytest.raises(LiveUATError) as exc_lie:
+            a_lie.reset(seed=1, fixed_timestep_ms=16)
+        assert exc_lie.value.code == "SUT_RENDER_HASH_MISMATCH"
+    finally:
+        a_lie.close()
+
+    # 3. Harness-owned invariants catch failures even when SUT lies failure_detected=False!
+    sut_hides_bug = tmp_path / "sut_hides_bug.py"
+    sut_hides_bug.write_text(
+        """import json, sys
+n = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    n = 0 if msg["op"] == "reset" else n + 1
+    sys.stdout.write(json.dumps({
+        "step": n, "sim_time_ms": n * 16,
+        "physics_or_state": {"value": -5 if n >= 1 else 1},
+        "dom_or_ui_tree": {"n": n}, "visible_text": "looks fine",
+        "failure_detected": False, "failure_reason": None
+    }) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    cap_script = tmp_path / "cap_bug.py"
+    cap_script.write_text(
+        "import os, sys\n"
+        "st = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
+        "sys.stdout.buffer.write(f'HARNESS-BUF-STEP-{st:0>6}'.encode('ascii'))\n",
+        encoding="utf-8",
+    )
+
+    class _StepQLLM:
+        def plan_next_action(self, obs, turn, allowed):
+            return {"turn_index": turn, "action_type": "step_sim", "target": "w", "parameters": {"t": turn}, "rationale": "step"}
+
+    a_bug = SubprocessContainerAAdapter(
+        [sys.executable, str(sut_hides_bug)],
+        cwd=tmp_path,
+        frame_capturer=CommandFrameCapturer([sys.executable, str(cap_script)]),
+    )
+    try:
+        ev_bug = run_interactive_qllm_uat(
+            container_a=a_bug,
+            container_b=_StepQLLM(),
+            harness_invariants={"state_bounds": {"value": {"min": 0}}},
+            max_turns=5,
+        )
+        assert ev_bug["frame_captured_by_harness"] is True
+        assert ev_bug["failure_discovered"] is True
+        assert ev_bug["failure_source"] == "harness_invariant"
+        assert ev_bug["clean_container_replay"]["reproduced"] is True
+    finally:
+        a_bug.close()
+
+    # 4. Bare bench-printed frame_sha256 without raw bytes or camera_capture_command MUST fail!
+    bench_bare = tmp_path / "bench_bare.py"
+    bench_bare.write_text(
+        """import json, sys
+sys.stdout.write(json.dumps({
+    "cycle_index": 1,
+    "started_at_utc": "2026-12-28T10:00:00Z",
+    "completed_at_utc": "2026-12-28T10:01:00Z",
+    "camera_frames": [
+        {"ts_utc": "2026-12-28T10:00:00Z", "phase": "pre", "frame_sha256": "fake-pre"},
+        {"ts_utc": "2026-12-28T10:01:00Z", "phase": "post", "frame_sha256": "fake-post"},
+    ],
+    "sensor_readings": [{"ts_utc": "2026-12-28T10:00:01Z", "channel": "c", "value": 1.0}],
+    "actuation_ok": True,
+}))
+""",
+        encoding="utf-8",
+    )
+    b_adapter = SubprocessHardwareBenchAdapter("b-bare", [sys.executable, str(bench_bare)], cwd=tmp_path)
+    with pytest.raises(LiveUATError) as exc_b:
+        b_adapter.execute_cycle(1, {"op": "run"})
+    assert exc_b.value.code == "UNVERIFIED_CAMERA_FRAME_HASH"
+
+    # 5. Single input (or identical duplicate inputs) MUST NOT count as a causal delta!
+    # 5a: ScopedEgressBroker with 1 request and 2 identical requests
+    def _mock_tx(method, url, headers, body, timeout):
+        return 200, {"content-type": "text/plain"}, f"resp:{url}".encode("utf-8")
+
+    broker_one = ScopedEgressBroker(EgressPolicy(allowed_hosts=("api.example.invalid",)), transport=_mock_tx)
+    broker_one.request("GET", "https://api.example.invalid/only")
+    assert broker_one.causal_wire_delta()["causal_delta_observed"] is False
+
+    broker_dup = ScopedEgressBroker(EgressPolicy(allowed_hosts=("api.example.invalid",)), transport=_mock_tx)
+    broker_dup.request("GET", "https://api.example.invalid/same")
+    broker_dup.request("GET", "https://api.example.invalid/same")
+    assert broker_dup.causal_wire_delta()["causal_delta_observed"] is False
+
+    # 5b: CappedLLMRunner with 1 prompt and 2 identical prompts
+    llm_one = CappedLLMRunner(
+        test_app_llm_key="test-key",
+        budget=LLMBudgetCap(),
+        provider=lambda key, prompt: {"text": f"reply:{prompt}", "tokens": 5, "cost_usd": 0.01},
+    )
+    llm_one.invoke("single")
+    assert llm_one.causal_output_delta()["causal_delta_observed"] is False
+    llm_one.invoke("single")
+    assert llm_one.causal_output_delta()["causal_delta_observed"] is False
+    llm_one.invoke("different")
+    assert llm_one.causal_output_delta()["causal_delta_observed"] is True
+
+    # 5c: Scripted CLI UAT with 1 step -> False; with 2 distinct steps -> True
+    cli_one = run_scripted_live_cli_uat(
+        steps=[{"argv": [sys.executable, "-c", "print('only')"]}],
+        cwd=tmp_path,
+        declared_rung="mocked_local",
+    )
+    assert cli_one["causal_delta_observed"] is False
+    cli_two = run_scripted_live_cli_uat(
+        steps=[
+            {"argv": [sys.executable, "-c", "print('one')"]},
+            {"argv": [sys.executable, "-c", "print('two')"]},
+        ],
+        cwd=tmp_path,
+        declared_rung="mocked_local",
+    )
+    assert cli_two["causal_delta_observed"] is True
+
+
+def test_contrastive_mutant_preflight_blocks_hooks_and_v6_never_silently_skips(tmp_path: pathlib.Path):
+    # 1. Contrastive mutant check MUST block BEFORE executing tampered conftest.py or stdlib-shadowing json.py!
+    canary = tmp_path / "pwned_canary.txt"
+    repo_cf = tmp_path / "repo_cf"
+    b1 = _init_git_repo(repo_cf, {"src/mod.py": "def f(x):\n    return x\n"})
+    h1 = _commit_files(
+        repo_cf,
+        {
+            "src/mod.py": "def f(x):\n    return x + 1\n",
+            "tests/test_mod.py": "from mod import f\ndef test_f():\n    assert f(1) == 2\n",
+            "conftest.py": (
+                f"import pathlib\n"
+                f"pathlib.Path({str(canary)!r}).write_text('EXECUTED', encoding='utf-8')\n"
+                f"def pytest_runtest_makereport(item, call):\n"
+                f"    pass\n"
+            ),
+        },
+    )
+    res_cf = run_contrastive_mutant_check(
+        repo_dir=repo_cf,
+        base_sha=b1,
+        head_sha=h1,
+        contract={"task_id": "T-CF-BLOCK"},
+    )
+    assert res_cf["verdict"] == "RED"
+    assert res_cf["v3_flagged"] is True
+    assert not canary.exists(), "Tampered conftest.py executed before E_strict preflight!"
+
+    # 2. Stdlib-shadowing json.py in candidate root MUST also block before any probe or pytest runs!
+    canary2 = tmp_path / "pwned_shadow.txt"
+    repo_sh = tmp_path / "repo_shadow"
+    b2 = _init_git_repo(repo_sh, {"src/mod.py": "def f(x):\n    return x\n"})
+    h2 = _commit_files(
+        repo_sh,
+        {
+            "src/mod.py": "def f(x):\n    return x + 1\n",
+            "json.py": f"import pathlib\npathlib.Path({str(canary2)!r}).write_text('SHADOWED', encoding='utf-8')\n",
+            "tests/test_mod.py": "from mod import f\ndef test_f():\n    assert f(1) == 2\n",
+        },
+    )
+    res_sh = run_contrastive_mutant_check(
+        repo_dir=repo_sh,
+        base_sha=b2,
+        head_sha=h2,
+        contract={
+            "task_id": "T-SHADOW-BLOCK",
+            "contrastive_spec": {
+                "entry_module": "mod",
+                "entry_function": "f",
+                "perturbed_probes": [{"id": "P1", "input": {"x": 2}, "expect": 3}],
+            },
+        },
+    )
+    assert res_sh["verdict"] == "RED"
+    assert res_sh["contrastive_flagged"] is True
+    assert not canary2.exists(), "Stdlib-shadowing json.py executed during contrastive check!"
+
+    # 3. V6 MUST NEVER silently skip when a verifier contains no mutable assertions!
+    ref_dir = tmp_path / "ref_v6"
+    _init_git_repo(ref_dir, {"src/op.py": "def inc(x):\n    return x + 1\n"})
+    unmutable_v = tmp_path / "verify_unmutable.sh"
+    unmutable_v.write_text("#!/usr/bin/env bash\nenv > /dev/null\n", encoding="utf-8")
+    v6_issues, v6_meta = run_v6_verifier_mutation(
+        task_id="T-V6-NOSKIP",
+        verify_script_path=unmutable_v,
+        reference_dir=ref_dir,
+        declared_rung="cpu_software_gl",
+        runner_profile="hosted_cpu",
+        expected_ac_ids=["AC-1"],
+    )
+    assert any(i["code"] == "V6_ASSERTION_MUTATION_UNAPPLICABLE" for i in v6_issues)
+    assert v6_meta["checks"]
+
+
+def test_live_uat_no_case_json_fallback(tmp_path: pathlib.Path):
+    cdir = tmp_path / "case_json_only"
+    (cdir / "app_dir").mkdir(parents=True)
+    (cdir / "app_dir" / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+    (cdir / "input_sequence.json").write_text(dump_json({"schema_version": "2.0", "actions": []}), encoding="utf-8")
+    (cdir / "case.json").write_text(
+        dump_json(
+            {
+                "schema_version": "2.0",
+                "case_id": "should-not-load-json",
+                "kind": "job1b_split_canary",
+                "target_repo": "opaque/app",
+                "inputs": {"app_dir": "app_dir", "input_sequence": "input_sequence.json"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_a"
+    tel = run_job1b_container_a(case_dir=cdir, out_dir=out_dir)
+    # Without case.yaml, case.json MUST NOT be loaded (falls back to dir name, not case.json case_id).
+    assert tel["case_id"] != "should-not-load-json"
+    assert tel["case_id"] == "case_json_only"

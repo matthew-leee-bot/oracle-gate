@@ -527,7 +527,16 @@ def _run_live_uat_case(
     if spec.get("ac_evidences"):
         raise CaseError("live_uat uat_spec must not supply raw ac_evidences; declare executable modes")
 
+    pinned_owner_pub: str | None = None
+    if "owner_public_key" in inputs and inputs["owner_public_key"]:
+        pinned_owner_pub = _resolve_input(case_dir, inputs, "owner_public_key").read_text(encoding="utf-8").strip()
+
     try:
+        if "owner_public_key" in spec or "now_utc" in spec:
+            raise LiveUATError(
+                "UNTRUSTED_MANIFEST_SECURITY_FIELD",
+                "uat_spec MUST NOT supply owner_public_key or now_utc",
+            )
         for mode_cfg in spec.get("modes") or []:
             if not isinstance(mode_cfg, dict):
                 raise LiveUATError("INVALID_MODE_CONFIG", "mode entry must be a mapping")
@@ -537,8 +546,8 @@ def _run_live_uat_case(
                     run_scripted_live_cli_uat(
                         steps=mode_cfg.get("steps") or [],
                         cwd=case_dir,
-                        declared_rung=str(mode_cfg.get("declared_rung") or "live_sandbox"),
-                        achieved_rung=str(mode_cfg.get("achieved_rung") or "live_sandbox"),
+                        declared_rung=str(mode_cfg.get("declared_rung") or "mocked_local"),
+                        claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
                         env=env,
                     )
                 )
@@ -555,8 +564,8 @@ def _run_live_uat_case(
             skip_requested=bool(spec.get("skip_requested", False)),
             required_modes=spec.get("required_modes") or (),
             owner_waiver=spec.get("owner_waiver"),
-            owner_public_key=spec.get("owner_public_key"),
-            now_utc=spec.get("now_utc"),
+            owner_public_key=pinned_owner_pub,
+            now_utc=None,
             host_evidence_key=spec.get("host_evidence_key"),
         )
     except LiveUATError as exc:

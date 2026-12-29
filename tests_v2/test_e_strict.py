@@ -57,8 +57,7 @@ out = {{
         }}
     ]
 }}
-with open(os.environ["ORACLE_VERIFY_OUT"], "w", encoding="utf-8") as fh:
-    json.dump(out, fh)
+print(json.dumps(out))
 PY
 """,
         encoding="utf-8",
@@ -217,7 +216,7 @@ def test_e_strict_enforces_honest_verified_at_rung_no_silent_promotion(tmp_path:
     lying_verify = tmp_path / "verify_lie.sh"
     lying_verify.write_text(
         """#!/usr/bin/env bash
-cat <<'EOF' > "$ORACLE_VERIFY_OUT"
+cat <<'EOF'
 {"ac_results":[{"ac_id":"AC-1","status":"PASS","declared_rung":"cpu_software_gl","verified_at":"real_gpu","assertions_passed":1,"assertions_failed":0,"failure_class":null}]}
 EOF
 """,

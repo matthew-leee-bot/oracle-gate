@@ -215,6 +215,106 @@ def resolve_runner_profile(profile_name: str = "hosted_cpu") -> RunnerProfile:
     return RUNNER_PROFILES[profile_name]
 
 
+def probe_host_capabilities() -> dict[str, Any]:
+    """Probe real runtime host hardware and sandbox capabilities (never trust flags alone)."""
+
+    # 1. Probe for real GPU hardware (software GL override explicitly disqualifies real_gpu).
+    has_real_gpu = False
+    gpu_detail = "none"
+    if os.environ.get("LIBGL_ALWAYS_SOFTWARE") != "1":
+        nvidia_dev = pathlib.Path("/dev/nvidia0").exists() or pathlib.Path("/dev/nvidiactl").exists()
+        kfd_dev = pathlib.Path("/dev/kfd").exists()
+        nvidia_smi = shutil.which("nvidia-smi")
+        if nvidia_smi:
+            try:
+                proc = subprocess.run(
+                    [nvidia_smi, "-L"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0 and "GPU " in proc.stdout:
+                    has_real_gpu = True
+                    gpu_detail = "nvidia-smi"
+            except (OSError, subprocess.SubprocessError):
+                gpu_detail = "nvidia-smi-unavailable"
+        if not has_real_gpu and (nvidia_dev or kfd_dev):
+            has_real_gpu = True
+            gpu_detail = "/dev/nvidia0" if nvidia_dev else "/dev/kfd"
+
+    # 2. Probe for gVisor / runsc kernel sandbox.
+    has_gvisor = False
+    try:
+        proc_ver = pathlib.Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
+        if "gvisor" in proc_ver or "runsc" in proc_ver:
+            has_gvisor = True
+    except OSError:
+        has_gvisor = False
+    if not has_gvisor:
+        try:
+            rel = os.uname().release.lower()
+            if "gvisor" in rel or "runsc" in rel:
+                has_gvisor = True
+        except AttributeError:
+            has_gvisor = False
+
+    # 3. Probe for container isolation & CPU / software GL capability.
+    is_containerized = (
+        pathlib.Path("/.dockerenv").exists()
+        or pathlib.Path("/run/.containerenv").exists()
+    )
+    if not is_containerized:
+        try:
+            cgroup = pathlib.Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="replace").lower()
+            if any(tok in cgroup for tok in ("docker", "containerd", "kubepods", "podman", "lxc")):
+                is_containerized = True
+        except OSError:
+            is_containerized = False
+
+    has_xvfb = shutil.which("Xvfb") is not None
+    cpu_count = os.cpu_count() or 1
+    return {
+        "has_real_gpu": has_real_gpu,
+        "gpu_detail": gpu_detail,
+        "has_gvisor": has_gvisor,
+        "is_containerized": is_containerized,
+        "has_xvfb": has_xvfb,
+        "cpu_count": cpu_count,
+    }
+
+
+def measure_runtime_rung(
+    runner_profile: str = "hosted_cpu",
+    *,
+    capabilities: Mapping[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Measure the actual achievable ``verified_at`` rung on this host.
+
+    Never promotes above what the host hardware/sandbox actually provides:
+    - ``private_gpu`` achieves ``real_gpu`` ONLY when real GPU hardware is detected.
+    - ``gvisor_sandbox`` achieves ``live_sandbox`` ONLY when gVisor/runsc is detected.
+    - Otherwise caps honestly at ``cpu_software_gl`` on CPU hosts.
+    """
+
+    profile = resolve_runner_profile(runner_profile)
+    caps = dict(capabilities) if capabilities is not None else probe_host_capabilities()
+
+    if profile.name == "private_gpu":
+        measured = "real_gpu" if caps.get("has_real_gpu") is True else "cpu_software_gl"
+    elif profile.name == "gvisor_sandbox":
+        measured = "live_sandbox" if caps.get("has_gvisor") is True else "cpu_software_gl"
+    else:
+        measured = "cpu_software_gl"
+
+    return measured, {
+        "requested_profile": profile.name,
+        "profile_target_rung": profile.achieved_rung,
+        "measured_rung": measured,
+        **caps,
+    }
+
+
 class EStrictError(RuntimeError):
     """Typed failure raised when E_strict isolation or contract invariants fail."""
 
@@ -1134,15 +1234,36 @@ def run_e_strict(
 
     started = time.monotonic()
     profile = resolve_runner_profile(runner_profile)
-    achieved_env_rung = achieved_rung_override or profile.achieved_rung
+    measured_rung, _host_probe = measure_runtime_rung(runner_profile)
     if declared_rung not in RUNG_RANK:
         raise EStrictError("INVALID_RUNG", f"invalid declared_rung {declared_rung!r}")
-    if achieved_env_rung not in RUNG_RANK:
-        raise EStrictError("INVALID_RUNG", f"invalid achieved_rung {achieved_env_rung!r}")
+
+    # Never allow achieved_rung_override or an unbacked profile to silently promote
+    # above the host's actually measured runtime capability.
+    rung_promotion_attempted = False
+    if achieved_rung_override is not None:
+        if achieved_rung_override not in RUNG_RANK:
+            raise EStrictError("INVALID_RUNG", f"invalid achieved_rung {achieved_rung_override!r}")
+        if RUNG_RANK[achieved_rung_override] > RUNG_RANK[measured_rung]:
+            rung_promotion_attempted = True
+            achieved_env_rung = measured_rung
+        else:
+            achieved_env_rung = achieved_rung_override
+    else:
+        achieved_env_rung = measured_rung
 
     cand_path = pathlib.Path(candidate_dir)
     if not cand_path.is_dir():
         raise EStrictError("CANDIDATE_MISSING", f"candidate directory {candidate_dir} not found")
+
+    cand_real_check = cand_path.resolve()
+    if out_path is not None:
+        out_real = pathlib.Path(out_path).resolve()
+        if out_real == cand_real_check or cand_real_check in out_real.parents:
+            raise EStrictError(
+                "RESULTS_PATH_INSIDE_CANDIDATE",
+                f"results out_path {out_path} MUST reside strictly outside candidate directory",
+            )
 
     resolved_head = head_sha or _git_rev_parse(cand_path, "HEAD") or ("0" * 40)
 
@@ -1247,11 +1368,12 @@ def run_e_strict(
     script_sha_before = sha256_bytes(script_real.read_bytes())
 
     # 3. Execute verify.sh strictly outside candidate repo in an ephemeral /tmp workdir.
+    # NEVER expose any writable results file path (no ORACLE_VERIFY_OUT) in the child
+    # environment; structured AC output is read solely from parent-captured stdout in
+    # memory, and verify-result.json is written exclusively by the parent harness after exit.
     temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-estrict-", dir="/tmp"))
     try:
         staged_candidate = temp_root / "candidate"
-        result_dir = temp_root / "oracle-result"
-        result_dir.mkdir(parents=True, exist_ok=True)
         shutil.copytree(
             cand_real,
             staged_candidate,
@@ -1266,7 +1388,6 @@ def run_e_strict(
                 f"declared tree_hash {tree_hash} does not match actual staged tree {staged_tree_hash}",
             )
         resolved_tree = staged_tree_hash
-        result_file = result_dir / "verify-ac-results.json"
 
         run_env = dict(scrubbed_env)
         # Preflight has verified zero startup hooks, zero symlinks, and zero
@@ -1291,7 +1412,6 @@ def run_e_strict(
         run_env["REPO_ROOT"] = str(staged_candidate)
         run_env["CANDIDATE_DIR"] = str(staged_candidate)
         run_env["WORKSPACE"] = str(staged_candidate)
-        run_env["ORACLE_VERIFY_OUT"] = str(result_file)
         run_env["ORACLE_TASK_ID"] = task_id
         run_env["ORACLE_DECLARED_RUNG"] = declared_rung
         run_env["ORACLE_ACHIEVED_RUNG"] = achieved_env_rung
@@ -1397,16 +1517,10 @@ def run_e_strict(
         default_evidence_sha = canonical_sha256(raw_evidence)
 
         parsed_payload: Any = None
-        malformed_result_file = False
-        if result_file.is_file():
+        stdout_stripped = proc.stdout.strip()
+        if stdout_stripped.startswith("{"):
             try:
-                parsed_payload = load_json_text(result_file.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, StrictLoadError):
-                malformed_result_file = True
-                parsed_payload = None
-        elif proc.stdout.strip().startswith("{"):
-            try:
-                parsed_payload = load_json_text(proc.stdout)
+                parsed_payload = load_json_text(stdout_stripped)
             except StrictLoadError:
                 parsed_payload = None
 
@@ -1431,18 +1545,18 @@ def run_e_strict(
                         "evidence_sha256": default_evidence_sha,
                     }
                 )
-        elif malformed_result_file:
+        elif rung_promotion_attempted:
             ids = list(expected_ac_ids) or ["AC-1"]
             for ac_id in ids:
                 ac_results.append(
                     {
                         "ac_id": ac_id,
-                        "status": "ERROR",
+                        "status": "FAIL",
                         "declared_rung": declared_rung,
-                        "verified_at": achieved_env_rung,
+                        "verified_at": measured_rung,
                         "assertions_passed": 0,
                         "assertions_failed": 1,
-                        "failure_class": "MALFORMED_VERIFY_OUTPUT",
+                        "failure_class": "SILENT_RUNG_PROMOTION",
                         "evidence_sha256": default_evidence_sha,
                     }
                 )

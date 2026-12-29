@@ -37,12 +37,13 @@ import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.parse
 from html.parser import HTMLParser
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
-from .e_strict import SAFE_PATH_DIRS, build_scrubbed_env, enforce_verified_at_rung
+from .e_strict import SAFE_PATH_DIRS, build_scrubbed_env, enforce_verified_at_rung, probe_host_capabilities
 from .ed25519_verify import ed25519_verify
 from .v2_schemas import (
     FORBIDDEN_JUDGE_VAULT_ENV_PREFIXES,
@@ -395,6 +396,105 @@ def _is_blocked_ip(host: str, *, allow_loopback: bool) -> bool:
     return False
 
 
+def is_loopback_or_private_host(host: str) -> bool:
+    """Return True if ``host`` refers to loopback, localhost, or a private/non-public IP."""
+
+    norm = host.strip().lower().strip("[]").rstrip(".")
+    if not norm or norm in {"localhost", "localhost.localdomain"} or norm.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(norm)
+    except ValueError:
+        return False
+    return bool(ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified or ip.is_reserved)
+
+
+def measure_network_endpoint_rung(
+    urls: Sequence[str],
+    *,
+    allow_loopback: bool = False,
+    custom_transport: bool = False,
+) -> str:
+    """Measure the honest ``verified_at`` rung for network/API/LLM calls.
+
+    Any loopback/private endpoint, loopback allowance, or injected mock transport
+    is downgraded unconditionally to ``mocked_local``.
+    """
+
+    if custom_transport or allow_loopback or not urls:
+        return "mocked_local"
+    for url in urls:
+        parsed = urllib.parse.urlsplit(str(url))
+        host = parsed.hostname or ""
+        if is_loopback_or_private_host(host):
+            return "mocked_local"
+    return "live_sandbox"
+
+
+def measure_interactive_rung(
+    *,
+    container_a_has_harness_capture: bool,
+    use_gpu: bool = False,
+    qllm_is_loopback_or_scripted: bool = False,
+    capabilities: Mapping[str, Any] | None = None,
+) -> str:
+    """Measure the honest ``verified_at`` rung for interactive Q-LLM runs."""
+
+    if not container_a_has_harness_capture or qllm_is_loopback_or_scripted:
+        return "mocked_local"
+    caps = dict(capabilities) if capabilities is not None else probe_host_capabilities()
+    if use_gpu and caps.get("has_real_gpu") is True:
+        return "real_gpu"
+    return "cpu_software_gl"
+
+
+def measure_hardware_bench_rung(
+    *,
+    has_independent_camera_capture: bool,
+    hardware_device_paths: Sequence[str] = (),
+) -> str:
+    """Measure honest rung for Stage 4 hardware bench runs (never trust mock scripts as live)."""
+
+    if not has_independent_camera_capture:
+        return "mocked_local"
+    # Verify real physical device node(s) exist on host (character/block device, not regular file).
+    candidate_devs: list[pathlib.Path] = [pathlib.Path(p) for p in hardware_device_paths if str(p).strip()]
+    if not candidate_devs:
+        dev_root = pathlib.Path("/dev")
+        if dev_root.is_dir():
+            for pattern in ("video*", "ttyUSB*", "ttyACM*", "spidev*", "i2c-*"):
+                candidate_devs.extend(sorted(dev_root.glob(pattern)))
+    for dev in candidate_devs:
+        try:
+            if dev.is_char_device() or dev.is_block_device():
+                return "live_sandbox"
+        except OSError:
+            continue
+    return "mocked_local"
+
+
+def measure_cli_uat_rung(
+    steps: Sequence[Mapping[str, Any]],
+    *,
+    capabilities: Mapping[str, Any] | None = None,
+) -> str:
+    """Measure honest rung for ``scripted_live_cli`` (downgrade local/loopback mocks)."""
+
+    if not steps:
+        return "mocked_local"
+    caps = dict(capabilities) if capabilities is not None else probe_host_capabilities()
+    if not (caps.get("is_containerized") or caps.get("has_gvisor")):
+        return "mocked_local"
+    for step in steps:
+        argv = [str(a) for a in (step.get("argv") or ())]
+        joined = " ".join(argv).lower()
+        if any(tok in joined for tok in ("127.0.0.1", "localhost", "::1")):
+            return "mocked_local"
+        if len(argv) >= 2 and pathlib.Path(argv[0]).name.startswith("python") and "-c" in argv:
+            return "mocked_local"
+    return "live_sandbox"
+
+
 def _host_allowed(host: str, allowed_hosts: Sequence[str]) -> bool:
     norm = host.lower().rstrip(".")
     for pattern in allowed_hosts:
@@ -554,31 +654,27 @@ class ScopedEgressBroker:
             "body_text": "[QUARANTINED_UNTRUSTED_OUTPUT]" if inj["quarantined"] else resp_text,
         }
 
-    def causal_wire_delta(self) -> dict[str, Any]:
-        """Prove distinct requests yielded causally responsive wire/state changes."""
+    def measured_rung(self) -> str:
+        """Measure actual rung based on endpoints contacted and transport used."""
 
-        if len(self.wire_log) < 2:
-            # Single request must at least have non-empty body or non-zero status response.
-            has_delta = bool(self.wire_log and self.wire_log[0]["response_bytes"] > 0)
-            return {
-                "causal_delta_observed": has_delta,
-                "request_count": len(self.wire_log),
-                "distinct_request_hashes": len(
-                    {(e["method"], e["url"], e["request_body_sha256"]) for e in self.wire_log}
-                ),
-                "distinct_response_hashes": len(
-                    {(e["status_code"], e["response_body_sha256"]) for e in self.wire_log}
-                ),
-                "wire_transcript_sha256": canonical_sha256(self.wire_log),
-            }
+        urls = [str(e.get("url", "")) for e in self.wire_log]
+        return measure_network_endpoint_rung(
+            urls,
+            allow_loopback=self.policy.allow_loopback_for_sandbox,
+            custom_transport=self._transport is not _default_http_transport,
+        )
+
+    def causal_wire_delta(self) -> dict[str, Any]:
+        """Prove >=2 distinct requests yielded >=2 distinct wire/state responses."""
+
         distinct_reqs = {
             (e["method"], e["url"], e["request_body_sha256"]) for e in self.wire_log
         }
         distinct_resps = {
             (e["status_code"], e["response_body_sha256"]) for e in self.wire_log
         }
-        # If varied inputs produced completely identical canned responses, fail causal audit!
-        causal_ok = len(distinct_resps) >= 2 if len(distinct_reqs) >= 2 else len(distinct_resps) >= 1
+        # One sample (or repeated identical requests) can NEVER prove cause and effect!
+        causal_ok = len(distinct_reqs) >= 2 and len(distinct_resps) >= 2
         return {
             "causal_delta_observed": causal_ok,
             "request_count": len(self.wire_log),
@@ -794,11 +890,8 @@ class CappedLLMRunner:
     def causal_output_delta(self) -> dict[str, Any]:
         distinct_prompts = {c["prompt_sha256"] for c in self.calls}
         distinct_responses = {c["response_sha256"] for c in self.calls}
-        causal_ok = (
-            len(distinct_responses) >= 2
-            if len(distinct_prompts) >= 2
-            else len(distinct_responses) >= 1
-        )
+        # Require >=2 distinct prompts yielding >=2 distinct responses.
+        causal_ok = len(distinct_prompts) >= 2 and len(distinct_responses) >= 2
         return {
             "causal_delta_observed": causal_ok,
             "call_count": len(self.calls),
@@ -816,8 +909,113 @@ class CappedLLMRunner:
 
 
 @dataclasses.dataclass(frozen=True)
+class FrameCaptureResult:
+    """Raw frame bytes captured and hashed strictly by the Job 1B harness."""
+
+    frame_bytes: bytes
+    frame_sha256: str
+    artifact_path: str
+    capture_method: str
+    captured_by_harness: bool
+
+
+FrameCaptureFn = Callable[[int, pathlib.Path], FrameCaptureResult]
+
+
+class CommandFrameCapturer:
+    """Harness-side external frame capturer (e.g., Xvfb screenshot / ffmpeg grabber)."""
+
+    def __init__(
+        self,
+        command: Sequence[str],
+        *,
+        timeout_seconds: float = 10.0,
+    ) -> None:
+        if not command:
+            raise LiveUATError("INVALID_FRAME_CAPTURE_COMMAND", "frame_capture_command must be non-empty")
+        self._command = [str(a) for a in command]
+        self._timeout = timeout_seconds
+
+    def __call__(self, step: int, capture_dir: pathlib.Path) -> FrameCaptureResult:
+        capture_dir.mkdir(parents=True, exist_ok=True)
+        out_file = capture_dir / f"harness_frame_{step:04d}.bin"
+        scrubbed, findings = build_scrubbed_env(source_env=None)
+        if findings:
+            raise LiveUATError("FRAME_CAPTURE_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
+        assert_zero_judge_or_vault_keys(scrubbed)
+        scrubbed["ORACLE_CAPTURE_STEP"] = str(step)
+        scrubbed["ORACLE_CAPTURE_OUT"] = str(out_file)
+        try:
+            proc = subprocess.run(
+                self._command,
+                cwd=str(capture_dir),
+                env=scrubbed,
+                capture_output=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise LiveUATError("HARNESS_FRAME_CAPTURE_FAILED", f"frame capture command failed: {exc}") from exc
+        if proc.returncode != 0:
+            raise LiveUATError(
+                "HARNESS_FRAME_CAPTURE_FAILED",
+                f"frame capture command exited {proc.returncode}: "
+                f"{proc.stderr.decode('utf-8', 'replace').strip()[:200]}",
+            )
+        if out_file.is_file() and not out_file.is_symlink() and out_file.stat().st_size > 0:
+            raw_bytes = out_file.read_bytes()
+        else:
+            raw_bytes = proc.stdout or b""
+            if raw_bytes:
+                out_file.write_bytes(raw_bytes)
+        if len(raw_bytes) < 16:
+            raise LiveUATError(
+                "HARNESS_FRAME_CAPTURE_EMPTY",
+                f"harness frame capture at step {step} yielded fewer than 16 raw bytes ({len(raw_bytes)})",
+            )
+        digest = sha256_bytes(raw_bytes)
+        return FrameCaptureResult(
+            frame_bytes=raw_bytes,
+            frame_sha256=digest,
+            artifact_path=str(out_file),
+            capture_method="harness_command_capture",
+            captured_by_harness=True,
+        )
+
+
+class XvfbFrameCapturer:
+    """Harness-side Xvfb/X11 framebuffer capturer using ``import`` or ``xwd``."""
+
+    def __init__(self, display: str = ":99", *, timeout_seconds: float = 10.0) -> None:
+        self._display = display
+        self._timeout = timeout_seconds
+
+    def __call__(self, step: int, capture_dir: pathlib.Path) -> FrameCaptureResult:
+        import_bin = shutil.which("import")
+        xwd_bin = shutil.which("xwd")
+        if import_bin:
+            cmd = [import_bin, "-window", "root", "-display", self._display, "png:-"]
+        elif xwd_bin:
+            cmd = [xwd_bin, "-root", "-silent", "-display", self._display]
+        else:
+            raise LiveUATError(
+                "XVFB_CAPTURE_TOOL_MISSING",
+                "neither ImageMagick 'import' nor 'xwd' is available for Xvfb frame capture",
+            )
+        capturer = CommandFrameCapturer(cmd, timeout_seconds=self._timeout)
+        res = capturer(step, capture_dir)
+        return FrameCaptureResult(
+            frame_bytes=res.frame_bytes,
+            frame_sha256=res.frame_sha256,
+            artifact_path=res.artifact_path,
+            capture_method="xvfb_framebuffer_capture",
+            captured_by_harness=True,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class ContainerObservation:
-    """One deterministic observation emitted by Container A after an action."""
+    """One deterministic observation emitted by Container A + harness frame capture."""
 
     step: int
     sim_time_ms: int
@@ -828,6 +1026,9 @@ class ContainerObservation:
     failure_detected: bool = False
     failure_reason: str | None = None
     frame_artifact_ref: str | None = None
+    frame_bytes_len: int = 0
+    frame_captured_by_harness: bool = False
+    harness_verified_frame: bool = False
 
     def state_vector_hash(self) -> str:
         return canonical_sha256(self.physics_or_state)
@@ -957,26 +1158,40 @@ def build_split_container_specs(
 
 
 class SubprocessContainerAAdapter:
-    """Concrete JSON-lines subprocess adapter for Container A SUT execution."""
+    """Concrete JSON-lines subprocess adapter for Container A with harness frame hashing.
+
+    NEVER trusts bare SUT-reported ``render_hash`` strings:
+    - With an independent ``frame_capturer`` (e.g. ``CommandFrameCapturer`` or
+      ``XvfbFrameCapturer``), the harness captures raw framebuffer bytes outside
+      the SUT and hashes them directly.
+    - Without an independent ``frame_capturer``, the harness requires actual raw
+      frame bytes (``frame_bytes_b64`` or a real non-symlink ``frame_path`` file
+      >= 16 bytes), hashes those bytes inside the harness, rejects any hash
+      mismatch, and caps the measured rung at ``mocked_local``.
+    """
 
     def __init__(
         self,
         command: Sequence[str],
         *,
         cwd: str | pathlib.Path,
-        rung: str = "cpu_software_gl",
+        use_gpu: bool = False,
+        frame_capturer: FrameCaptureFn | None = None,
         extra_env: Mapping[str, str] | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
         self._command = list(command)
         self._cwd = pathlib.Path(cwd)
-        self._rung = rung
+        self._use_gpu = bool(use_gpu)
+        self._frame_capturer = frame_capturer
         self._extra_env = dict(extra_env or {})
         self._timeout = timeout_seconds
         self._proc: subprocess.Popen[str] | None = None
+        self._capture_dir: pathlib.Path | None = None
 
     def _start(self) -> None:
         self.close()
+        self._capture_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-a-frames-", dir="/tmp"))
         scrubbed, findings = build_scrubbed_env(extra_allowlist=self._extra_env)
         if findings:
             raise LiveUATError(
@@ -994,6 +1209,54 @@ class SubprocessContainerAAdapter:
             text=True,
         )
 
+    def _capture_and_verify_frame(
+        self, step: int, raw: Mapping[str, Any]
+    ) -> tuple[str, str, int, bool]:
+        assert self._capture_dir is not None
+        if self._frame_capturer is not None:
+            cap = self._frame_capturer(step, self._capture_dir)
+            return cap.frame_sha256, cap.artifact_path, len(cap.frame_bytes), True
+
+        # Fallback: require real raw frame bytes (never accept bare self-reported render_hash!).
+        frame_bytes: bytes | None = None
+        if isinstance(raw.get("frame_bytes_b64"), str) and raw["frame_bytes_b64"].strip():
+            try:
+                frame_bytes = base64.b64decode(raw["frame_bytes_b64"].strip(), validate=True)
+            except Exception as exc:
+                raise LiveUATError(
+                    "INVALID_SUT_FRAME_BYTES",
+                    f"step {step} emitted invalid base64 frame_bytes_b64: {exc}",
+                ) from exc
+        elif isinstance(raw.get("frame_path"), str) and raw["frame_path"].strip():
+            fpath = pathlib.Path(raw["frame_path"].strip())
+            if not fpath.is_absolute():
+                fpath = (self._cwd / fpath).resolve()
+            else:
+                fpath = fpath.resolve()
+            if fpath.is_symlink() or not fpath.is_file():
+                raise LiveUATError(
+                    "INVALID_SUT_FRAME_PATH",
+                    f"step {step} frame_path is missing or symlink: {raw['frame_path']!r}",
+                )
+            frame_bytes = fpath.read_bytes()
+
+        if frame_bytes is None or len(frame_bytes) < 16:
+            raise LiveUATError(
+                "MISSING_HARNESS_FRAME_CAPTURE",
+                f"step {step} provided no captured frame bytes; self-reported render_hash strings are untrusted",
+            )
+
+        computed_hash = sha256_bytes(frame_bytes)
+        sut_claimed = raw.get("render_hash")
+        if isinstance(sut_claimed, str) and sut_claimed.strip() and sut_claimed.strip() != computed_hash:
+            raise LiveUATError(
+                "SUT_RENDER_HASH_MISMATCH",
+                f"step {step} SUT-reported render_hash disagrees with harness SHA-256 of raw frame bytes",
+            )
+        out_frame = self._capture_dir / f"verified_frame_{step:04d}.bin"
+        out_frame.write_bytes(frame_bytes)
+        return computed_hash, str(out_frame), len(frame_bytes), False
+
     def _rpc(self, message: Mapping[str, Any]) -> ContainerObservation:
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise LiveUATError("CONTAINER_A_NOT_STARTED", "Container A process is not running")
@@ -1003,16 +1266,21 @@ class SubprocessContainerAAdapter:
         if not line:
             raise LiveUATError("CONTAINER_A_EXITED", "Container A closed stdout unexpectedly")
         raw = json.loads(line)
+        step = int(raw["step"])
+        render_hash, artifact_path, frame_len, by_harness = self._capture_and_verify_frame(step, raw)
         return ContainerObservation(
-            step=int(raw["step"]),
+            step=step,
             sim_time_ms=int(raw["sim_time_ms"]),
-            render_hash=str(raw["render_hash"]),
+            render_hash=render_hash,
             physics_or_state=dict(raw.get("physics_or_state", {})),
             dom_or_ui_tree=dict(raw.get("dom_or_ui_tree", {})),
             visible_text=str(raw.get("visible_text", "")),
             failure_detected=bool(raw.get("failure_detected", False)),
             failure_reason=raw.get("failure_reason"),
-            frame_artifact_ref=raw.get("frame_artifact_ref"),
+            frame_artifact_ref=artifact_path,
+            frame_bytes_len=frame_len,
+            frame_captured_by_harness=by_harness,
+            harness_verified_frame=True,
         )
 
     def reset(self, *, seed: int, fixed_timestep_ms: int) -> ContainerObservation:
@@ -1026,13 +1294,21 @@ class SubprocessContainerAAdapter:
         return SubprocessContainerAAdapter(
             self._command,
             cwd=self._cwd,
-            rung=self._rung,
+            use_gpu=self._use_gpu,
+            frame_capturer=self._frame_capturer,
             extra_env=self._extra_env,
             timeout_seconds=self._timeout,
         )
 
+    def has_independent_frame_capture(self) -> bool:
+        return self._frame_capturer is not None
+
     def runtime_rung(self) -> str:
-        return self._rung
+        return measure_interactive_rung(
+            container_a_has_harness_capture=self._frame_capturer is not None,
+            use_gpu=self._use_gpu,
+            qllm_is_loopback_or_scripted=False,
+        )
 
     def close(self) -> None:
         if self._proc is not None:
@@ -1045,6 +1321,9 @@ class SubprocessContainerAAdapter:
                 except Exception:
                     pass
             self._proc = None
+        if self._capture_dir is not None:
+            shutil.rmtree(self._capture_dir, ignore_errors=True)
+            self._capture_dir = None
 
 
 class HttpContainerBQLLMAdapter:
@@ -1071,6 +1350,10 @@ class HttpContainerBQLLMAdapter:
         self._model = model
         self._timeout = timeout_seconds
         self._allow_loopback = allow_loopback_for_sandbox
+
+    @property
+    def is_loopback_endpoint(self) -> bool:
+        return self._allow_loopback or is_loopback_or_private_host(self._host)
 
     def plan_next_action(
         self,
@@ -1117,30 +1400,63 @@ class HttpContainerBQLLMAdapter:
 
 
 class SubprocessContainerBQLLMAdapter:
-    """Isolated JSON-lines subprocess adapter for Container B Q-LLM action planning."""
+    """Isolated JSON-lines subprocess adapter for Container B Q-LLM action planning.
+
+    Always runs in a freshly created empty ephemeral working directory outside
+    the SUT filesystem and rejects any command path resolving inside the SUT root.
+    """
 
     def __init__(
         self,
         command: Sequence[str],
         *,
-        cwd: str | pathlib.Path,
+        forbidden_sut_root: str | pathlib.Path | None = None,
         timeout_seconds: float = 15.0,
     ) -> None:
-        self._command = list(command)
-        self._cwd = pathlib.Path(cwd)
+        if not command:
+            raise LiveUATError("CONTAINER_B_COMMAND_MISSING", "qllm_command must be non-empty")
+        self._command = [str(a) for a in command]
+        self._forbidden_sut_root = (
+            pathlib.Path(forbidden_sut_root).resolve() if forbidden_sut_root is not None else None
+        )
         self._timeout = timeout_seconds
         self._proc: subprocess.Popen[str] | None = None
+        self._isolated_cwd: pathlib.Path | None = None
+
+        if self._forbidden_sut_root is not None:
+            for token in self._command:
+                if not token:
+                    continue
+                check_val = token
+                if token.startswith("-"):
+                    if "=" not in token:
+                        continue
+                    check_val = token.split("=", 1)[1]
+                    if not check_val:
+                        continue
+                cand = pathlib.Path(check_val)
+                if cand.is_absolute() or "/" in check_val or "\\" in check_val:
+                    resolved = cand.resolve() if cand.is_absolute() else (self._forbidden_sut_root / cand).resolve()
+                    if resolved == self._forbidden_sut_root or self._forbidden_sut_root in resolved.parents:
+                        raise LiveUATError(
+                            "CONTAINER_B_SUT_FS_VIOLATION",
+                            f"Container B Q-LLM command argument {token!r} resides inside forbidden SUT directory",
+                        )
 
     def _ensure_started(self) -> None:
         if self._proc is not None:
             return
+        self._isolated_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-container-b-", dir="/tmp"))
         scrubbed, findings = build_scrubbed_env(source_env=None)
         if findings:
             raise LiveUATError("CONTAINER_B_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
         assert_zero_judge_or_vault_keys(scrubbed)
+        scrubbed["HOME"] = str(self._isolated_cwd)
+        scrubbed["TMPDIR"] = str(self._isolated_cwd)
+        scrubbed["ORACLE_CAMEL_QUARANTINE"] = "1"
         self._proc = subprocess.Popen(
             self._command,
-            cwd=str(self._cwd),
+            cwd=str(self._isolated_cwd),
             env=scrubbed,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1185,6 +1501,9 @@ class SubprocessContainerBQLLMAdapter:
                 except Exception:
                     pass
             self._proc = None
+        if self._isolated_cwd is not None:
+            shutil.rmtree(self._isolated_cwd, ignore_errors=True)
+            self._isolated_cwd = None
 
 
 DEFAULT_ALLOWED_QLLM_ACTIONS: tuple[str, ...] = (
@@ -1219,6 +1538,55 @@ def _detect_state_cycle(state_hashes: Sequence[str], repeat_threshold: int = 3) 
     return False, None
 
 
+HarnessInvariantFn = Callable[
+    [ContainerObservation, Sequence[ContainerObservation]],
+    tuple[bool, str | None],
+]
+
+
+def _evaluate_harness_invariants(
+    obs: ContainerObservation,
+    history: Sequence[ContainerObservation],
+    *,
+    harness_invariant_checker: HarnessInvariantFn | None = None,
+    harness_invariants: Mapping[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Evaluate harness-side invariants independently of SUT-reported failure flags."""
+
+    if harness_invariant_checker is not None:
+        failed, reason = harness_invariant_checker(obs, history)
+        if failed:
+            return True, reason or "harness_invariant_violation"
+
+    if isinstance(harness_invariants, Mapping):
+        raw_bounds = harness_invariants.get("state_bounds") or ()
+        bound_rules: list[Mapping[str, Any]] = []
+        if isinstance(raw_bounds, Mapping):
+            for k, bcfg in raw_bounds.items():
+                if isinstance(bcfg, Mapping):
+                    merged = dict(bcfg)
+                    merged["key"] = str(k)
+                    bound_rules.append(merged)
+        elif isinstance(raw_bounds, Sequence) and not isinstance(raw_bounds, (str, bytes)):
+            bound_rules = [r for r in raw_bounds if isinstance(r, Mapping)]
+        for rule in bound_rules:
+            key = str(rule.get("key") or "")
+            if not key or key not in obs.physics_or_state:
+                continue
+            try:
+                val = float(obs.physics_or_state[key])
+            except (TypeError, ValueError):
+                continue
+            if "min" in rule and val < float(rule["min"]):
+                return True, f"harness_bound_violation:{key}<{rule['min']}"
+            if "max" in rule and val > float(rule["max"]):
+                return True, f"harness_bound_violation:{key}>{rule['max']}"
+        for pat in harness_invariants.get("forbidden_text_patterns") or ():
+            if pat and re.search(str(pat), obs.visible_text, flags=re.I):
+                return True, f"harness_forbidden_text:{pat}"
+    return False, None
+
+
 def replay_bug_in_clean_container(
     container_a: ContainerAAdapter,
     *,
@@ -1227,6 +1595,8 @@ def replay_bug_in_clean_container(
     action_intents: Sequence[Mapping[str, Any]],
     original_failure_reason: str | None = None,
     original_failure_state_hash: str | None = None,
+    harness_invariant_checker: HarnessInvariantFn | None = None,
+    harness_invariants: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Replay a discovered failure from a fresh Container A state deterministically.
 
@@ -1238,9 +1608,16 @@ def replay_bug_in_clean_container(
     fresh = container_a.spawn_clean()
     try:
         obs = fresh.reset(seed=seed, fixed_timestep_ms=fixed_timestep_ms)
+        obs_history: list[ContainerObservation] = [obs]
         replay_hashes = [obs.composite_state_hash()]
-        raw_reproduced = obs.failure_detected
-        failure_reason = obs.failure_reason
+        h_fail, h_reason = _evaluate_harness_invariants(
+            obs,
+            obs_history,
+            harness_invariant_checker=harness_invariant_checker,
+            harness_invariants=harness_invariants,
+        )
+        raw_reproduced = bool(h_fail or obs.failure_detected)
+        failure_reason = h_reason if h_fail else obs.failure_reason
         executed_turns = 0
 
         for intent in action_intents:
@@ -1248,10 +1625,17 @@ def replay_bug_in_clean_container(
                 break
             obs = fresh.apply_action(intent)
             executed_turns += 1
+            obs_history.append(obs)
             replay_hashes.append(obs.composite_state_hash())
-            if obs.failure_detected:
+            h_fail, h_reason = _evaluate_harness_invariants(
+                obs,
+                obs_history,
+                harness_invariant_checker=harness_invariant_checker,
+                harness_invariants=harness_invariants,
+            )
+            if h_fail or obs.failure_detected:
                 raw_reproduced = True
-                failure_reason = obs.failure_reason
+                failure_reason = h_reason if h_fail else obs.failure_reason
                 break
 
         replayed_state_hash = obs.composite_state_hash()
@@ -1300,6 +1684,10 @@ def run_interactive_qllm_uat(
     container_a: ContainerAAdapter,
     container_b: ContainerBQLLMAdapter,
     declared_rung: str = "cpu_software_gl",
+    claimed_rung: str | None = None,
+    qllm_is_loopback_or_scripted: bool = False,
+    harness_invariant_checker: HarnessInvariantFn | None = None,
+    harness_invariants: Mapping[str, Any] | None = None,
     seed: int = 1337,
     fixed_timestep_ms: int = 16,
     max_turns: int = MAX_QLLM_TURNS,
@@ -1318,14 +1706,20 @@ def run_interactive_qllm_uat(
             f"max_turns={max_turns} violates SPEC-V2 hard cap 1..{MAX_QLLM_TURNS}",
         )
 
-    achieved_rung = container_a.runtime_rung()
+    qllm_loopback = bool(
+        qllm_is_loopback_or_scripted
+        or getattr(container_b, "is_loopback_endpoint", False)
+    )
+    adapter_rung = container_a.runtime_rung()
+    measured_rung = "mocked_local" if qllm_loopback else adapter_rung
     honest_rung, rung_failure, _ = enforce_verified_at_rung(
         declared_rung=declared_rung,
-        claimed_verified_at=achieved_rung,
-        achieved_environment_rung=achieved_rung,
+        claimed_verified_at=claimed_rung or measured_rung,
+        achieved_environment_rung=measured_rung,
     )
 
     obs = container_a.reset(seed=seed, fixed_timestep_ms=fixed_timestep_ms)
+    obs_history: list[ContainerObservation] = [obs]
     state_hashes: list[str] = [obs.composite_state_hash()]
     turn_records: list[dict[str, Any]] = []
     executed_intents: list[dict[str, Any]] = []
@@ -1334,12 +1728,24 @@ def run_interactive_qllm_uat(
     render_deltas = 0
     physics_deltas = 0
     dom_deltas = 0
+    harness_captured_frames = 1 if obs.frame_captured_by_harness else 0
+    harness_verified_frames = 1 if obs.harness_verified_frame else 0
     cycle_killed = False
     cycle_reason: str | None = None
-    failure_discovered = obs.failure_detected
-    failure_reason = obs.failure_reason
+
+    h_fail0, h_reason0 = _evaluate_harness_invariants(
+        obs,
+        obs_history,
+        harness_invariant_checker=harness_invariant_checker,
+        harness_invariants=harness_invariants,
+    )
+    failure_discovered = bool(h_fail0 or obs.failure_detected)
+    failure_source: str | None = (
+        "harness_invariant" if h_fail0 else ("sut_reported" if obs.failure_detected else None)
+    )
+    failure_reason = h_reason0 if h_fail0 else obs.failure_reason
     original_failure_state_hash: str | None = (
-        obs.composite_state_hash() if obs.failure_detected else None
+        obs.composite_state_hash() if failure_discovered else None
     )
     termination_reason = "completed"
 
@@ -1400,6 +1806,11 @@ def run_interactive_qllm_uat(
 
         next_obs = container_a.apply_action(intent)
         executed_intents.append(dict(intent))
+        obs_history.append(next_obs)
+        if next_obs.frame_captured_by_harness:
+            harness_captured_frames += 1
+        if next_obs.harness_verified_frame:
+            harness_verified_frames += 1
 
         r_delta = next_obs.render_hash != prev_render
         p_delta = next_obs.state_vector_hash() != prev_state
@@ -1414,6 +1825,13 @@ def run_interactive_qllm_uat(
         comp_hash = next_obs.composite_state_hash()
         state_hashes.append(comp_hash)
 
+        h_fail, h_reason = _evaluate_harness_invariants(
+            next_obs,
+            obs_history,
+            harness_invariant_checker=harness_invariant_checker,
+            harness_invariants=harness_invariants,
+        )
+        turn_failed = bool(h_fail or next_obs.failure_detected)
         turn_records.append(
             {
                 "turn": turn,
@@ -1421,20 +1839,26 @@ def run_interactive_qllm_uat(
                 "target": intent["target"],
                 "sim_time_ms": next_obs.sim_time_ms,
                 "composite_state_hash": comp_hash,
+                "frame_captured_by_harness": next_obs.frame_captured_by_harness,
+                "frame_bytes_len": next_obs.frame_bytes_len,
                 "causal_deltas": {
                     "render": r_delta,
                     "physics_or_state": p_delta,
                     "dom_or_ui": d_delta,
                 },
                 "quarantined_input": turn_quarantined,
-                "failure_detected": next_obs.failure_detected,
+                "failure_detected": turn_failed,
+                "failure_source": (
+                    "harness_invariant" if h_fail else ("sut_reported" if next_obs.failure_detected else None)
+                ),
             }
         )
         obs = next_obs
 
-        if obs.failure_detected:
+        if turn_failed:
             failure_discovered = True
-            failure_reason = obs.failure_reason or "sut_invariant_violation"
+            failure_source = "harness_invariant" if h_fail else "sut_reported"
+            failure_reason = h_reason if h_fail else (obs.failure_reason or "sut_invariant_violation")
             original_failure_state_hash = obs.composite_state_hash()
             termination_reason = "failure_discovered"
             break
@@ -1459,18 +1883,33 @@ def run_interactive_qllm_uat(
             action_intents=executed_intents,
             original_failure_reason=failure_reason,
             original_failure_state_hash=original_failure_state_hash,
+            harness_invariant_checker=harness_invariant_checker,
+            harness_invariants=harness_invariants,
         )
+
+    distinct_action_sigs = {
+        canonical_sha256(
+            {
+                "action_type": a.get("action_type"),
+                "target": a.get("target"),
+                "parameters": a.get("parameters"),
+            }
+        )
+        for a in executed_intents
+    }
+    has_channel_delta = render_deltas > 0 or physics_deltas > 0 or dom_deltas > 0
+    # Require >=2 distinct action inputs for clean non-failure causal claims (or reproduced failure).
+    sufficient_inputs = len(distinct_action_sigs) >= 2 or failure_discovered
 
     causal_3way = {
         "render_delta_count": render_deltas,
         "physics_or_state_delta_count": physics_deltas,
         "dom_or_ui_delta_count": dom_deltas,
+        "distinct_action_inputs": len(distinct_action_sigs),
         "all_three_channels_observed": (
             render_deltas > 0 and physics_deltas > 0 and dom_deltas > 0
         ),
-        "any_causal_delta_observed": (
-            render_deltas > 0 or physics_deltas > 0 or dom_deltas > 0
-        ),
+        "any_causal_delta_observed": bool(has_channel_delta and sufficient_inputs),
     }
 
     evidence = {
@@ -1489,9 +1928,13 @@ def run_interactive_qllm_uat(
         "termination_reason": termination_reason,
         "cycle_killed": cycle_killed,
         "cycle_reason": cycle_reason,
+        "frame_captured_by_harness": harness_captured_frames == len(obs_history) and len(obs_history) > 0,
+        "harness_captured_frames": harness_captured_frames,
+        "harness_verified_frames": harness_verified_frames,
         "causal_3way_deltas": causal_3way,
         "prompt_injection_alerts": injection_alerts,
         "failure_discovered": failure_discovered,
+        "failure_source": failure_source,
         "failure_reason": failure_reason,
         "clean_container_replay": replay_report,
         "turns": turn_records,
@@ -1529,7 +1972,15 @@ class HardwareBenchAdapter(Protocol):
 
 
 class SubprocessHardwareBenchAdapter:
-    """Executes an external Stage 4 bench runner command and validates proof artifacts."""
+    """Executes an external Stage 4 bench runner command and captures/hashes camera frames in harness.
+
+    NEVER trusts bare self-reported ``frame_sha256`` strings printed by the bench script:
+    - When ``camera_capture_command`` is provided, the harness captures raw pre/post
+      camera bytes independently, timestamps them with the host clock, and hashes them itself.
+    - Otherwise, the bench must emit raw image bytes (``frame_bytes_b64`` or non-symlink
+      ``frame_path`` >= 16 bytes) that the harness hashes itself, and measured rung is
+      downgraded to ``mocked_local``.
+    """
 
     def __init__(
         self,
@@ -1537,6 +1988,8 @@ class SubprocessHardwareBenchAdapter:
         command: Sequence[str],
         *,
         cwd: str | pathlib.Path,
+        camera_capture_command: Sequence[str] | None = None,
+        hardware_device_paths: Sequence[str] = (),
         timeout_seconds: float = 60.0,
     ) -> None:
         if not bench_id or not str(bench_id).strip():
@@ -1546,10 +1999,70 @@ class SubprocessHardwareBenchAdapter:
         self._bench_id = str(bench_id).strip()
         self._command = [str(a) for a in command]
         self._cwd = pathlib.Path(cwd)
+        self._camera_capture_command = (
+            [str(a) for a in camera_capture_command] if camera_capture_command else None
+        )
+        self._hardware_device_paths = tuple(str(p) for p in hardware_device_paths if str(p).strip())
         self._timeout = timeout_seconds
 
     def bench_id(self) -> str:
         return self._bench_id
+
+    @property
+    def has_independent_camera_capture(self) -> bool:
+        return self._camera_capture_command is not None
+
+    def measured_rung(self) -> str:
+        return measure_hardware_bench_rung(
+            has_independent_camera_capture=self._camera_capture_command is not None,
+            hardware_device_paths=self._hardware_device_paths,
+        )
+
+    def _capture_camera_frame(self, phase: str, cycle_index: int, capture_dir: pathlib.Path) -> dict[str, Any]:
+        assert self._camera_capture_command is not None
+        scrubbed, findings = build_scrubbed_env(source_env=None)
+        if findings:
+            raise LiveUATError("BENCH_CAMERA_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
+        assert_zero_judge_or_vault_keys(scrubbed)
+        out_file = capture_dir / f"bench_c{cycle_index}_{phase}.bin"
+        scrubbed["ORACLE_CAMERA_PHASE"] = phase
+        scrubbed["ORACLE_CAMERA_CYCLE"] = str(cycle_index)
+        scrubbed["ORACLE_CAPTURE_OUT"] = str(out_file)
+        try:
+            proc = subprocess.run(
+                self._camera_capture_command,
+                cwd=str(capture_dir),
+                env=scrubbed,
+                capture_output=True,
+                timeout=min(15.0, self._timeout),
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise LiveUATError("BENCH_CAMERA_CAPTURE_FAILED", f"camera capture failed ({phase}): {exc}") from exc
+        if proc.returncode != 0:
+            raise LiveUATError(
+                "BENCH_CAMERA_CAPTURE_FAILED",
+                f"camera capture ({phase}) exited {proc.returncode}",
+            )
+        if out_file.is_file() and not out_file.is_symlink() and out_file.stat().st_size > 0:
+            raw_bytes = out_file.read_bytes()
+        else:
+            raw_bytes = proc.stdout or b""
+            if raw_bytes:
+                out_file.write_bytes(raw_bytes)
+        if len(raw_bytes) < 16:
+            raise LiveUATError(
+                "BENCH_CAMERA_CAPTURE_EMPTY",
+                f"camera capture ({phase}) returned fewer than 16 bytes",
+            )
+        return {
+            "ts_utc": _utc_now(),
+            "phase": phase,
+            "frame_sha256": sha256_bytes(raw_bytes),
+            "frame_bytes_len": len(raw_bytes),
+            "harness_verified_bytes": True,
+            "captured_by_harness": True,
+        }
 
     def execute_cycle(self, cycle_index: int, recipe_or_command: Mapping[str, Any]) -> HardwareCycleProof:
         scrubbed, findings = build_scrubbed_env(source_env=None)
@@ -1557,100 +2070,153 @@ class SubprocessHardwareBenchAdapter:
             raise LiveUATError("BENCH_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
         assert_zero_judge_or_vault_keys(scrubbed)
 
-        req_payload = json.dumps(
-            {
-                "bench_id": self._bench_id,
-                "cycle_index": cycle_index,
-                "command": dict(recipe_or_command),
-            }
-        )
+        capture_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-bench-frames-", dir="/tmp"))
         try:
-            proc = subprocess.run(
-                self._command,
-                input=req_payload,
-                cwd=str(self._cwd),
-                env=scrubbed,
-                capture_output=True,
-                text=True,
-                timeout=self._timeout,
-                check=False,
+            harness_frames: list[dict[str, Any]] = []
+            if self._camera_capture_command is not None:
+                harness_frames.append(self._capture_camera_frame("pre", cycle_index, capture_dir))
+
+            started_harness_utc = _utc_now()
+            req_payload = json.dumps(
+                {
+                    "bench_id": self._bench_id,
+                    "cycle_index": cycle_index,
+                    "command": dict(recipe_or_command),
+                }
             )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise LiveUATError("BENCH_EXECUTION_FAILED", f"bench command failed: {exc}") from exc
-
-        if proc.returncode != 0:
-            raise LiveUATError(
-                "BENCH_EXECUTION_FAILED",
-                f"bench command exited with code {proc.returncode}: {proc.stderr.strip()[:300]}",
-            )
-        try:
-            raw = json.loads(proc.stdout)
-        except json.JSONDecodeError as exc:
-            raise LiveUATError(
-                "BENCH_ARTIFACT_INVALID",
-                f"bench stdout is not valid JSON proof artifact: {exc}",
-            ) from exc
-        if not isinstance(raw, Mapping):
-            raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof artifact must be a JSON object")
-
-        started = raw.get("started_at_utc")
-        completed = raw.get("completed_at_utc")
-        if _parse_iso_utc(started) is None or _parse_iso_utc(completed) is None:
-            raise LiveUATError(
-                "BENCH_ARTIFACT_INVALID",
-                "bench proof requires valid ISO-8601 UTC started_at_utc and completed_at_utc",
-            )
-
-        raw_frames = raw.get("camera_frames")
-        raw_sensors = raw.get("sensor_readings")
-        if not isinstance(raw_frames, list) or not raw_frames:
-            raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof requires non-empty camera_frames")
-        if not isinstance(raw_sensors, list) or not raw_sensors:
-            raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof requires non-empty sensor_readings")
-
-        validated_frames: list[dict[str, Any]] = []
-        for idx, frame in enumerate(raw_frames):
-            if not isinstance(frame, Mapping) or _parse_iso_utc(frame.get("ts_utc")) is None:
-                raise LiveUATError(
-                    "BENCH_ARTIFACT_INVALID",
-                    f"camera_frames[{idx}] missing valid ISO-8601 UTC ts_utc",
-                )
-            fhash = frame.get("frame_sha256")
-            if not isinstance(fhash, str) or not _HEX64_RE.fullmatch(fhash):
-                raise LiveUATError(
-                    "BENCH_ARTIFACT_INVALID",
-                    f"camera_frames[{idx}] missing valid 64-hex frame_sha256",
-                )
-            validated_frames.append(dict(frame))
-
-        validated_sensors: list[dict[str, Any]] = []
-        for idx, reading in enumerate(raw_sensors):
-            if not isinstance(reading, Mapping) or _parse_iso_utc(reading.get("ts_utc")) is None:
-                raise LiveUATError(
-                    "BENCH_ARTIFACT_INVALID",
-                    f"sensor_readings[{idx}] missing valid ISO-8601 UTC ts_utc",
-                )
-            if not str(reading.get("channel") or "").strip():
-                raise LiveUATError("BENCH_ARTIFACT_INVALID", f"sensor_readings[{idx}] missing channel")
             try:
-                float(reading["value"])
-            except (KeyError, TypeError, ValueError) as exc:
+                proc = subprocess.run(
+                    self._command,
+                    input=req_payload,
+                    cwd=str(self._cwd),
+                    env=scrubbed,
+                    capture_output=True,
+                    text=True,
+                    timeout=self._timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise LiveUATError("BENCH_EXECUTION_FAILED", f"bench command failed: {exc}") from exc
+
+            completed_harness_utc = _utc_now()
+            if self._camera_capture_command is not None:
+                harness_frames.append(self._capture_camera_frame("post", cycle_index, capture_dir))
+
+            if proc.returncode != 0:
+                raise LiveUATError(
+                    "BENCH_EXECUTION_FAILED",
+                    f"bench command exited with code {proc.returncode}: {proc.stderr.strip()[:300]}",
+                )
+            try:
+                raw = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
                 raise LiveUATError(
                     "BENCH_ARTIFACT_INVALID",
-                    f"sensor_readings[{idx}] missing numeric value",
+                    f"bench stdout is not valid JSON proof artifact: {exc}",
                 ) from exc
-            validated_sensors.append(dict(reading))
+            if not isinstance(raw, Mapping):
+                raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof artifact must be a JSON object")
 
-        return HardwareCycleProof(
-            cycle_index=int(raw.get("cycle_index", cycle_index)),
-            started_at_utc=str(started),
-            completed_at_utc=str(completed),
-            camera_frames=tuple(validated_frames),
-            sensor_readings=tuple(validated_sensors),
-            actuation_ok=bool(raw.get("actuation_ok", False)),
-            safety_abort_triggered=bool(raw.get("safety_abort_triggered", False)),
-            notes=str(raw.get("notes", "")),
-        )
+            started = raw.get("started_at_utc") or started_harness_utc
+            completed = raw.get("completed_at_utc") or completed_harness_utc
+            if _parse_iso_utc(started) is None or _parse_iso_utc(completed) is None:
+                raise LiveUATError(
+                    "BENCH_ARTIFACT_INVALID",
+                    "bench proof requires valid ISO-8601 UTC started_at_utc and completed_at_utc",
+                )
+
+            raw_sensors = raw.get("sensor_readings")
+            if not isinstance(raw_sensors, list) or not raw_sensors:
+                raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof requires non-empty sensor_readings")
+
+            validated_frames: list[dict[str, Any]] = []
+            if harness_frames:
+                validated_frames = harness_frames
+            else:
+                raw_frames = raw.get("camera_frames")
+                if not isinstance(raw_frames, list) or not raw_frames:
+                    raise LiveUATError("BENCH_ARTIFACT_INVALID", "bench proof requires non-empty camera_frames")
+                for idx, frame in enumerate(raw_frames):
+                    if not isinstance(frame, Mapping) or _parse_iso_utc(frame.get("ts_utc")) is None:
+                        raise LiveUATError(
+                            "BENCH_ARTIFACT_INVALID",
+                            f"camera_frames[{idx}] missing valid ISO-8601 UTC ts_utc",
+                        )
+                    frame_bytes: bytes | None = None
+                    if isinstance(frame.get("frame_bytes_b64"), str) and frame["frame_bytes_b64"].strip():
+                        try:
+                            frame_bytes = base64.b64decode(frame["frame_bytes_b64"].strip(), validate=True)
+                        except Exception as exc:
+                            raise LiveUATError(
+                                "BENCH_ARTIFACT_INVALID",
+                                f"camera_frames[{idx}] invalid base64 frame_bytes_b64: {exc}",
+                            ) from exc
+                    elif isinstance(frame.get("frame_path"), str) and frame["frame_path"].strip():
+                        fp = pathlib.Path(frame["frame_path"].strip())
+                        if not fp.is_absolute():
+                            fp = (self._cwd / fp).resolve()
+                        else:
+                            fp = fp.resolve()
+                        if fp.is_symlink() or not fp.is_file():
+                            raise LiveUATError(
+                                "BENCH_ARTIFACT_INVALID",
+                                f"camera_frames[{idx}] frame_path missing or symlink",
+                            )
+                        frame_bytes = fp.read_bytes()
+                    if frame_bytes is None or len(frame_bytes) < 16:
+                        raise LiveUATError(
+                            "UNVERIFIED_CAMERA_FRAME_HASH",
+                            f"camera_frames[{idx}] MUST provide raw frame bytes or harness camera_capture_command; "
+                            "bare bench-printed frame_sha256 strings are untrusted",
+                        )
+                    computed_hash = sha256_bytes(frame_bytes)
+                    printed_hash = frame.get("frame_sha256")
+                    if isinstance(printed_hash, str) and printed_hash.strip() and printed_hash.strip() != computed_hash:
+                        raise LiveUATError(
+                            "BENCH_FRAME_HASH_MISMATCH",
+                            f"camera_frames[{idx}] bench-printed frame_sha256 disagrees with harness byte SHA-256",
+                        )
+                    validated_frames.append(
+                        {
+                            "ts_utc": str(frame["ts_utc"]),
+                            "phase": str(frame.get("phase") or f"frame_{idx}"),
+                            "frame_sha256": computed_hash,
+                            "frame_bytes_len": len(frame_bytes),
+                            "harness_verified_bytes": True,
+                            "captured_by_harness": False,
+                        }
+                    )
+
+            validated_sensors: list[dict[str, Any]] = []
+            for idx, reading in enumerate(raw_sensors):
+                if not isinstance(reading, Mapping) or _parse_iso_utc(reading.get("ts_utc")) is None:
+                    raise LiveUATError(
+                        "BENCH_ARTIFACT_INVALID",
+                        f"sensor_readings[{idx}] missing valid ISO-8601 UTC ts_utc",
+                    )
+                if not str(reading.get("channel") or "").strip():
+                    raise LiveUATError("BENCH_ARTIFACT_INVALID", f"sensor_readings[{idx}] missing channel")
+                try:
+                    float(reading["value"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise LiveUATError(
+                        "BENCH_ARTIFACT_INVALID",
+                        f"sensor_readings[{idx}] missing numeric value",
+                    ) from exc
+                validated_sensors.append(dict(reading))
+
+            return HardwareCycleProof(
+                cycle_index=int(raw.get("cycle_index", cycle_index)),
+                started_at_utc=str(started),
+                completed_at_utc=str(completed),
+                camera_frames=tuple(validated_frames),
+                sensor_readings=tuple(validated_sensors),
+                actuation_ok=bool(raw.get("actuation_ok", False)),
+                safety_abort_triggered=bool(raw.get("safety_abort_triggered", False)),
+                notes=str(raw.get("notes", "")),
+            )
+        finally:
+            shutil.rmtree(capture_dir, ignore_errors=True)
 
 
 def run_hardware_bench_uat(
@@ -1659,9 +2225,10 @@ def run_hardware_bench_uat(
     cycle_commands: Sequence[Mapping[str, Any]],
     min_cycles: int = 1,
     declared_rung: str = "live_sandbox",
+    claimed_rung: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute >=1 real physical bench actuation/work cycle and verify camera+sensor deltas."""
+    """Execute >=1 real physical bench actuation/work cycle and verify harness-hashed camera+sensor deltas."""
 
     if env is not None:
         assert_zero_judge_or_vault_keys(env)
@@ -1673,10 +2240,14 @@ def run_hardware_bench_uat(
             f"supplied {len(cycle_commands)} cycle(s), required >= {min_cycles}",
         )
 
+    measured_fn = getattr(bench, "measured_rung", None)
+    measured_rung = str(measured_fn()) if callable(measured_fn) else measure_hardware_bench_rung(
+        has_independent_camera_capture=bool(getattr(bench, "has_independent_camera_capture", False)),
+    )
     honest_rung, rung_failure, _ = enforce_verified_at_rung(
         declared_rung=declared_rung,
-        claimed_verified_at="live_sandbox",
-        achieved_environment_rung="live_sandbox",
+        claimed_verified_at=claimed_rung or measured_rung,
+        achieved_environment_rung=measured_rung,
     )
 
     cycles: list[dict[str, Any]] = []
@@ -1692,20 +2263,61 @@ def run_hardware_bench_uat(
                 "BENCH_TIMESTAMP_INVALID",
                 f"cycle {idx} missing valid ISO-8601 UTC started_at_utc/completed_at_utc",
             )
+        verified_frame_hashes: list[str] = []
+        sanitized_frames: list[dict[str, Any]] = []
         for f_idx, frame in enumerate(proof.camera_frames):
             if _parse_iso_utc(frame.get("ts_utc")) is None:
                 raise LiveUATError(
                     "BENCH_TIMESTAMP_INVALID",
                     f"cycle {idx} camera_frames[{f_idx}] missing valid ISO-8601 UTC ts_utc",
                 )
+            # Harness MUST hash actual image bytes unless already verified by SubprocessHardwareBenchAdapter.
+            if frame.get("harness_verified_bytes") is True and isinstance(frame.get("frame_sha256"), str) and _HEX64_RE.fullmatch(frame["frame_sha256"]):
+                computed = frame["frame_sha256"]
+                byte_len = int(frame.get("frame_bytes_len", 0))
+            else:
+                raw_b: bytes | None = None
+                if isinstance(frame.get("frame_bytes"), (bytes, bytearray)):
+                    raw_b = bytes(frame["frame_bytes"])
+                elif isinstance(frame.get("frame_bytes_b64"), str) and frame["frame_bytes_b64"].strip():
+                    try:
+                        raw_b = base64.b64decode(frame["frame_bytes_b64"].strip(), validate=True)
+                    except Exception as exc:
+                        raise LiveUATError("UNVERIFIED_CAMERA_FRAME_HASH", f"invalid frame_bytes_b64: {exc}") from exc
+                elif isinstance(frame.get("frame_path"), str) and frame["frame_path"].strip():
+                    fp = pathlib.Path(frame["frame_path"].strip()).resolve()
+                    if fp.is_file() and not fp.is_symlink():
+                        raw_b = fp.read_bytes()
+                if raw_b is None or len(raw_b) < 16:
+                    raise LiveUATError(
+                        "UNVERIFIED_CAMERA_FRAME_HASH",
+                        f"cycle {idx} camera_frames[{f_idx}] lacks harness-verifiable frame bytes; "
+                        "bare bench-printed frame_sha256 strings are untrusted",
+                    )
+                computed = sha256_bytes(raw_b)
+                byte_len = len(raw_b)
+                if isinstance(frame.get("frame_sha256"), str) and frame["frame_sha256"] != computed:
+                    raise LiveUATError(
+                        "BENCH_FRAME_HASH_MISMATCH",
+                        f"cycle {idx} camera_frames[{f_idx}] frame_sha256 mismatches actual frame bytes",
+                    )
+            verified_frame_hashes.append(computed)
+            sanitized_frames.append(
+                {
+                    "ts_utc": str(frame["ts_utc"]),
+                    "phase": str(frame.get("phase") or f"frame_{f_idx}"),
+                    "frame_sha256": computed,
+                    "frame_bytes_len": byte_len,
+                    "harness_verified_bytes": True,
+                }
+            )
         for s_idx, reading in enumerate(proof.sensor_readings):
             if _parse_iso_utc(reading.get("ts_utc")) is None:
                 raise LiveUATError(
                     "BENCH_TIMESTAMP_INVALID",
                     f"cycle {idx} sensor_readings[{s_idx}] missing valid ISO-8601 UTC ts_utc",
                 )
-        frame_hashes = [str(f.get("frame_sha256", "")) for f in proof.camera_frames if f.get("frame_sha256")]
-        camera_delta = len(set(frame_hashes)) >= 2
+        camera_delta = len(set(verified_frame_hashes)) >= 2
 
         # Group numeric sensor values by channel and require causal measurement change.
         by_channel: dict[str, list[float]] = {}
@@ -1738,15 +2350,15 @@ def run_hardware_bench_uat(
                 "cycle_index": proof.cycle_index,
                 "started_at_utc": proof.started_at_utc,
                 "completed_at_utc": proof.completed_at_utc,
-                "camera_frame_count": len(proof.camera_frames),
-                "distinct_camera_hashes": len(set(frame_hashes)),
+                "camera_frame_count": len(sanitized_frames),
+                "distinct_camera_hashes": len(set(verified_frame_hashes)),
                 "camera_delta_observed": camera_delta,
                 "sensor_reading_count": len(proof.sensor_readings),
                 "sensor_channel_deltas": channel_deltas,
                 "sensor_delta_observed": sensor_delta,
                 "actuation_ok": proof.actuation_ok,
                 "safety_abort_triggered": proof.safety_abort_triggered,
-                "camera_frames_sha256": canonical_sha256(list(proof.camera_frames)),
+                "camera_frames_sha256": canonical_sha256(sanitized_frames),
                 "sensor_telemetry_sha256": canonical_sha256(list(proof.sensor_readings)),
             }
         )
@@ -1782,13 +2394,13 @@ def run_scripted_live_cli_uat(
     *,
     steps: Sequence[Mapping[str, Any]],
     cwd: str | pathlib.Path,
-    declared_rung: str = "live_sandbox",
-    achieved_rung: str = "live_sandbox",
+    declared_rung: str = "mocked_local",
+    claimed_rung: str | None = None,
     env: Mapping[str, str] | None = None,
     timeout_seconds: float = 15.0,
     model_classifier: ModelClassifierFn | None = None,
 ) -> dict[str, Any]:
-    """Run live stateful CLI steps with scrubbed env and causal output/state deltas."""
+    """Run live stateful CLI steps with scrubbed env, measured rung, and >=2-input causal delta."""
 
     if env is not None:
         assert_zero_judge_or_vault_keys(env)
@@ -1797,10 +2409,11 @@ def run_scripted_live_cli_uat(
         raise LiveUATError("LIVE_CLI_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
     assert_zero_judge_or_vault_keys(scrubbed)
 
+    measured_rung = measure_cli_uat_rung(steps)
     honest_rung, rung_failure, _ = enforce_verified_at_rung(
         declared_rung=declared_rung,
-        claimed_verified_at=achieved_rung,
-        achieved_environment_rung=achieved_rung,
+        claimed_verified_at=claimed_rung or measured_rung,
+        achieved_environment_rung=measured_rung,
     )
 
     transcripts: list[dict[str, Any]] = []
@@ -1840,11 +2453,8 @@ def run_scripted_live_cli_uat(
 
     distinct_inputs = {(t["argv_sha256"], t["stdin_sha256"]) for t in transcripts}
     distinct_outputs = {(t["exit_code"], t["stdout_sha256"], t["stderr_sha256"]) for t in transcripts}
-    causal_ok = (
-        len(distinct_outputs) >= 2
-        if len(distinct_inputs) >= 2
-        else len(distinct_outputs) >= 1
-    )
+    # Require >=2 distinct inputs yielding >=2 distinct outputs to prove cause and effect.
+    causal_ok = len(distinct_inputs) >= 2 and len(distinct_outputs) >= 2
 
     evidence = {
         "mode": "scripted_live_cli",
@@ -1856,6 +2466,8 @@ def run_scripted_live_cli_uat(
         "verified_at": honest_rung,
         "rung_failure_class": rung_failure,
         "steps_executed": len(transcripts),
+        "distinct_inputs": len(distinct_inputs),
+        "distinct_outputs": len(distinct_outputs),
         "causal_delta_observed": causal_ok,
         "prompt_injection_alerts": injection_alerts,
         "transcripts": transcripts,
@@ -2131,16 +2743,15 @@ def count_visible_env_secrets(env: Mapping[str, str] | None = None) -> int:
 
 
 def _resolve_case_layout(case_dir: pathlib.Path) -> tuple[str, dict[str, Any]]:
-    """Load case_id and logical inputs from ``case.yaml`` / ``case.json`` or direct directory."""
+    """Load case_id and logical inputs strictly from ``case.yaml`` (no case.json fallback)."""
 
-    for name in ("case.yaml", "case.yml", "case.json"):
-        manifest_path = case_dir / name
-        if manifest_path.is_file():
-            loaded = load_structured_file(manifest_path)
-            if isinstance(loaded, dict):
-                cid = str(loaded.get("case_id") or case_dir.name)
-                inputs = loaded.get("inputs") if isinstance(loaded.get("inputs"), dict) else {}
-                return cid, inputs
+    manifest_path = case_dir / "case.yaml"
+    if manifest_path.is_file():
+        loaded = load_structured_file(manifest_path)
+        if isinstance(loaded, dict):
+            cid = str(loaded.get("case_id") or case_dir.name)
+            inputs = loaded.get("inputs") if isinstance(loaded.get("inputs"), dict) else {}
+            return cid, inputs
     return case_dir.name, {}
 
 
