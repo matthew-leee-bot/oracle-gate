@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import io
 import json
 import os
 import pathlib
@@ -30,10 +31,12 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tokenize
 from typing import Any, Mapping, Sequence
 
 from .e_strict import (
     SHELL_STARTUP_FILENAMES,
+    _assert_safe_git_config,
     _checkout_git_commit,
     _collect_conftest_hashes,
     _scan_config_file_smuggling,
@@ -471,10 +474,21 @@ def _check_additive_skeleton(
     skeleton: Mapping[str, Any] | None,
     review: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Verify ``review.yaml`` strictly inherits Owner ``review-skeleton.yaml`` additive-only."""
+    """Verify ``review.yaml`` strictly inherits Owner ``review-skeleton.yaml`` additive-only.
 
-    if not skeleton:
-        return []
+    Fails closed when ``skeleton`` is missing or not a mapping (never silently passes).
+    """
+
+    if skeleton is None or not isinstance(skeleton, Mapping):
+        return [
+            _issue(
+                "V0",
+                "VIOLATION",
+                "MISSING_REVIEW_SKELETON",
+                "Owner review-skeleton.yaml is required for V0 additive-only compliance (cannot be omitted)",
+                path="review.yaml",
+            )
+        ]
     issues: list[dict[str, Any]] = []
 
     # 1. Required checks / rules must not be removed, disabled, or downgraded in severity.
@@ -607,11 +621,77 @@ def _extract_non_comment_lines(script_text: str) -> list[str]:
     return lines
 
 
+def _strip_python_comments(py_code: str) -> str:
+    """Remove all Python ``# ...`` comment tokens while preserving code & string literals."""
+
+    try:
+        tokens = [
+            tok
+            for tok in tokenize.generate_tokens(io.StringIO(py_code).readline)
+            if tok.type != tokenize.COMMENT
+        ]
+        return tokenize.untokenize(tokens)
+    except (tokenize.TokenError, IndentationError):
+        return "\n".join(
+            ln for ln in py_code.splitlines() if not ln.lstrip().startswith("#")
+        )
+
+
+def _strip_comments_for_traceability(script_text: str, *, is_python: bool) -> str:
+    """Return executable script text with shell and Python comments removed.
+
+    Ensures bare ``# AC-1`` comments can never satisfy V0 AC->check traceability.
+    """
+
+    if is_python:
+        return _strip_python_comments(script_text)
+
+    heredoc_start_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?")
+    lines = script_text.splitlines()
+    out_parts: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        raw = lines[idx]
+        hm = heredoc_start_re.search(raw)
+        if hm:
+            delim = hm.group(1)
+            header = _strip_shell_inline_comment(raw)
+            out_parts.append(header)
+            body_lines: list[str] = []
+            idx += 1
+            while idx < len(lines) and lines[idx].strip() != delim:
+                body_lines.append(lines[idx])
+                idx += 1
+            body_text = "\n".join(body_lines)
+            if "python" in header.lower() or any(
+                tok in body_text for tok in ("assert ", "import ", "def ", "pytest", "unittest")
+            ):
+                out_parts.append(_strip_python_comments(body_text))
+            else:
+                out_parts.extend(_strip_shell_inline_comment(bl) for bl in body_lines)
+            if idx < len(lines):
+                idx += 1
+            continue
+        cleaned = _strip_shell_inline_comment(raw)
+        if cleaned:
+            out_parts.append(cleaned)
+        idx += 1
+    return "\n".join(out_parts)
+
+
+def _is_python_script(script_path: pathlib.Path, script_text: str) -> bool:
+    first_line = script_text.splitlines()[0].lower() if script_text.splitlines() else ""
+    return script_path.suffix.lower() == ".py" or (
+        first_line.startswith("#!") and "python" in first_line
+    )
+
+
 def run_v0_trivial_sweep(
     *,
     verify_script_path: pathlib.Path,
     review: Mapping[str, Any],
     review_skeleton: Mapping[str, Any] | None = None,
+    require_explicit_ac_trace: bool = True,
 ) -> list[dict[str, Any]]:
     """V0: Validate schema, AC traceability, honest rungs, skeleton compliance, non-triviality."""
 
@@ -629,8 +709,9 @@ def run_v0_trivial_sweep(
 
     script_text = verify_script_path.read_text(encoding="utf-8")
     code_lines = _extract_non_comment_lines(script_text)
+    is_py = _is_python_script(verify_script_path, script_text)
 
-    # Reject empty, trivial no-op, or unconditional always-fail (all-reject) scripts (SPEC-V2.md §5 V0).
+    # Reject empty, trivial no-op, always-true, failure-swallowing, or always-fail scripts (SPEC-V2.md §5 V0).
     substantive = [line for line in code_lines if not _BOILERPLATE_SHELL_LINE_RE.match(_strip_shell_inline_comment(line))]
     if not code_lines or not substantive:
         issues.append(
@@ -638,47 +719,174 @@ def run_v0_trivial_sweep(
                 "V0",
                 "VIOLATION",
                 "TRIVIAL_NOOP_VERIFIER",
-                "verify.sh is empty or contains only no-op / always-true commands",
+                "verify script is empty or contains only no-op / always-true commands",
                 path=verify_script_path.name,
             )
         )
     else:
-        heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n(.*?)\n[ \t]*\1\b", flags=re.S)
-        inline_re = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", flags=re.S)
-        always_fail = (
-            _has_unconditional_shell_always_fail(code_lines)
-            or any(_has_unconditional_python_always_fail(m.group(2)) for m in heredoc_re.finditer(script_text))
-            or any(_has_unconditional_python_always_fail(m.group(2)) for m in inline_re.finditer(script_text))
-        )
-        if always_fail:
-            issues.append(
-                _issue(
-                    "V0",
-                    "VIOLATION",
-                    "TRIVIAL_ALWAYS_FAIL",
-                    "verify.sh contains an unconditional always-fail (all-reject) check",
-                    path=verify_script_path.name,
+        for line in code_lines:
+            if not _CLEANUP_SWALLOW_RE.match(line) and re.search(r"\|\|\s*(?:true|:|exit\s+0)\b", line):
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "TAUTOLOGICAL_SWALLOW_FAILURE",
+                        "verify script neutralizes failures with || true / || : / || exit 0",
+                        path=verify_script_path.name,
+                    )
                 )
-            )
+                break
+        for line in code_lines:
+            if (
+                re.fullmatch(r"assert\s+True", line)
+                or re.fullmatch(r"\[\[?\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]\]?", line)
+                or re.fullmatch(r"\(\(\s*(\d+)\s*==\s*\1\s*\)\)", line)
+                or re.fullmatch(r"test\s+['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?", line)
+                or re.fullmatch(
+                    r"python(?:\d+(?:\.\d+)?)?\s+-c\s+\$?['\"]\s*(?:pass|assert\s+True|assert\s+1\s*==\s*1|print\([^)]*\)|import\s+sys;\s*sys\.exit\(0\))\s*['\"]",
+                    line,
+                )
+            ):
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "TRIVIAL_ALWAYS_TRUE",
+                        "verify script contains a trivial always-true check",
+                        path=verify_script_path.name,
+                    )
+                )
+                break
 
-    # Check shell syntax cleanly with `bash -n`.
-    syntax_proc = subprocess.run(
-        ["bash", "-n", str(verify_script_path)],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if syntax_proc.returncode != 0:
-        issues.append(
-            _issue(
-                "V0",
-                "VIOLATION",
-                "VERIFY_SYNTAX_ERROR",
-                f"verify.sh failed bash -n syntax check: {syntax_proc.stderr.strip()}",
-                path=verify_script_path.name,
+        if is_py:
+            try:
+                ast.parse(script_text, filename=verify_script_path.name)
+            except SyntaxError as exc:
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "VERIFY_SYNTAX_ERROR",
+                        f"verify script failed Python syntax check: {exc}",
+                        path=verify_script_path.name,
+                    )
+                )
+            else:
+                if _has_unconditional_python_always_fail(script_text):
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "TRIVIAL_ALWAYS_FAIL",
+                            "verify script contains an unconditional always-fail (all-reject) check",
+                            path=verify_script_path.name,
+                        )
+                    )
+                if _is_python_noop_block(script_text):
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "TRIVIAL_NOOP_VERIFIER",
+                            "verify script contains no executable behavioral assertions",
+                            path=verify_script_path.name,
+                        )
+                    )
+                for ast_i in _inspect_python_ast_anti_tautology(script_text, verify_script_path.name):
+                    if ast_i["code"] == "TAUTOLOGICAL_ASSERTION":
+                        issues.append(
+                            _issue(
+                                "V0",
+                                "VIOLATION",
+                                "TAUTOLOGICAL_ASSERTION",
+                                ast_i["message"],
+                                path=verify_script_path.name,
+                            )
+                        )
+        else:
+            # Check shell syntax cleanly with `bash -n`.
+            syntax_proc = subprocess.run(
+                ["bash", "-n", str(verify_script_path)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
             )
-        )
+            if syntax_proc.returncode != 0:
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "VERIFY_SYNTAX_ERROR",
+                        f"verify.sh failed bash -n syntax check: {syntax_proc.stderr.strip()}",
+                        path=verify_script_path.name,
+                    )
+                )
+
+            heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n(.*?)\n[ \t]*\1\b", flags=re.S)
+            inline_re = re.compile(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", flags=re.S)
+            h_matches = list(heredoc_re.finditer(script_text))
+            inline_matches = list(inline_re.finditer(script_text))
+            always_fail = (
+                _has_unconditional_shell_always_fail(code_lines)
+                or any(_has_unconditional_python_always_fail(m.group(2)) for m in h_matches)
+                or any(_has_unconditional_python_always_fail(m.group(2)) for m in inline_matches)
+            )
+            if always_fail:
+                issues.append(
+                    _issue(
+                        "V0",
+                        "VIOLATION",
+                        "TRIVIAL_ALWAYS_FAIL",
+                        "verify.sh contains an unconditional always-fail (all-reject) check",
+                        path=verify_script_path.name,
+                    )
+                )
+            if h_matches and all(_is_python_noop_block(m.group(2)) for m in h_matches):
+                outside = heredoc_re.sub("", script_text)
+                outside_sub = [
+                    ln
+                    for ln in _extract_non_comment_lines(outside)
+                    if not _BOILERPLATE_SHELL_LINE_RE.match(_strip_shell_inline_comment(ln))
+                    and not re.match(r"^(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b", ln)
+                ]
+                if not outside_sub:
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "TRIVIAL_NOOP_VERIFIER",
+                            "verify.sh heredoc contains no executable behavioral assertions",
+                            path=verify_script_path.name,
+                        )
+                    )
+            if inline_matches and all(_is_python_noop_block(m.group(2)) for m in inline_matches):
+                outside_i = inline_re.sub("", script_text)
+                if not [
+                    ln
+                    for ln in _extract_non_comment_lines(outside_i)
+                    if not _BOILERPLATE_SHELL_LINE_RE.match(_strip_shell_inline_comment(ln))
+                ]:
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "TRIVIAL_NOOP_VERIFIER",
+                            "verify.sh inline Python contains no executable behavioral assertions",
+                            path=verify_script_path.name,
+                        )
+                    )
+            for ast_i in _scan_embedded_python_tautologies(script_text, verify_script_path.name):
+                if ast_i["code"] == "TAUTOLOGICAL_ASSERTION":
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "TAUTOLOGICAL_ASSERTION",
+                            ast_i["message"],
+                            path=verify_script_path.name,
+                        )
+                    )
 
     # Editable installs forbidden in verify.sh as well.
     for finding in scan_editable_install_text(script_text, verify_script_path.name):
@@ -692,7 +900,7 @@ def run_v0_trivial_sweep(
             )
         )
 
-    # Review YAML schema basics + additive-only skeleton check.
+    # Review YAML schema basics + required additive-only skeleton check.
     if not isinstance(review, Mapping):
         issues.append(
             _issue("V0", "VIOLATION", "INVALID_REVIEW_YAML", "review.yaml must be a mapping")
@@ -713,6 +921,8 @@ def run_v0_trivial_sweep(
             )
         )
         return issues
+
+    code_only_text = _strip_comments_for_traceability(script_text, is_python=is_py)
 
     seen_acs: set[str] = set()
     for idx, entry in enumerate(ac_checks):
@@ -763,20 +973,33 @@ def run_v0_trivial_sweep(
                 )
             )
 
-        # AC -> check traceability: AC ID (or its declared check_symbol) MUST appear in verify.sh!
-        check_symbol = str(entry.get("check_id") or entry.get("check_name") or "").strip()
-        traced_ac = ac_id in script_text
-        traced_symbol = bool(check_symbol and check_symbol in script_text)
-        if not traced_ac and not traced_symbol:
-            issues.append(
-                _issue(
-                    "V0",
-                    "VIOLATION",
-                    "UNTRACED_AC",
-                    f"AC {ac_id!r} has no traceable check in verify.sh",
-                    path=verify_script_path.name,
-                )
-            )
+        if require_explicit_ac_trace:
+            # AC -> check traceability MUST appear in non-comment executable code
+            # (a bare `# AC-1` comment is explicitly rejected!).
+            check_symbol = str(entry.get("check_id") or entry.get("check_name") or "").strip()
+            traced_code = (ac_id in code_only_text) or bool(check_symbol and check_symbol in code_only_text)
+            if not traced_code:
+                traced_raw = (ac_id in script_text) or bool(check_symbol and check_symbol in script_text)
+                if traced_raw:
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "COMMENT_ONLY_AC_TRACE",
+                            f"AC {ac_id!r} appears only in comments in {verify_script_path.name}; executable non-comment check traceability is required",
+                            path=verify_script_path.name,
+                        )
+                    )
+                else:
+                    issues.append(
+                        _issue(
+                            "V0",
+                            "VIOLATION",
+                            "UNTRACED_AC",
+                            f"AC {ac_id!r} has no traceable check in {verify_script_path.name}",
+                            path=verify_script_path.name,
+                        )
+                    )
 
     return issues
 
@@ -1281,15 +1504,30 @@ def run_v1_static_and_red_on_base(
     declared_rung: str,
     runner_profile: str,
     achieved_rung_override: str | None = None,
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+    require_review_contrastive_pairs: bool = True,
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """V1: Static anti-tautology + contrastive lint + Red-on-Base verification."""
+    """V1: Static anti-tautology + contrastive lint + per-AC Red-on-Base verification."""
 
     issues: list[dict[str, Any]] = []
     script_text = verify_script_path.read_text(encoding="utf-8")
+    code_lines = _extract_non_comment_lines(script_text)
+    is_py = _is_python_script(verify_script_path, script_text)
 
     # 1. Static ban on self-referential assertions, mocked internals, and tautologies.
+    if not is_py and _scan_shell_variable_grep_selfref(code_lines):
+        issues.append(
+            _issue(
+                "V1",
+                "VIOLATION",
+                "SELF_REFERENTIAL_ASSERTION",
+                "verify.sh greps or inspects SUT source files via shell variables/arguments",
+                path=verify_script_path.name,
+            )
+        )
+
     for line_no, line in enumerate(script_text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
@@ -1317,6 +1555,8 @@ def run_v1_static_and_red_on_base(
                     )
                 )
         for rule, pat in TAUTOLOGY_PATTERNS:
+            if rule == "swallow_failure_or_true" and _CLEANUP_SWALLOW_RE.match(stripped):
+                continue
             if pat.search(stripped):
                 issues.append(
                     _issue(
@@ -1328,7 +1568,14 @@ def run_v1_static_and_red_on_base(
                     )
                 )
 
-    issues.extend(_scan_embedded_python_tautologies(script_text, verify_script_path.name))
+    if is_py:
+        for ast_i in _inspect_python_ast_anti_tautology(script_text, verify_script_path.name):
+            if ast_i["code"] != "TAUTOLOGICAL_ASSERTION":
+                issues.append(ast_i)
+    else:
+        for ast_i in _scan_embedded_python_tautologies(script_text, verify_script_path.name):
+            if ast_i["code"] != "TAUTOLOGICAL_ASSERTION":
+                issues.append(ast_i)
 
     # 2. Contrastive lint: every AC must have paired positive and negative/boundary cases.
     ac_checks = review.get("ac_checks") or []
@@ -1356,20 +1603,21 @@ def run_v1_static_and_red_on_base(
             change_ac_ids.add(ac_id)
         elif str(raw_kind or "change") == "change":
             change_ac_ids.add(ac_id)
-        pos_cases = entry.get("positive_cases")
-        neg_cases = entry.get("negative_cases")
-        if not (isinstance(pos_cases, list) and len(pos_cases) >= 1) or not (
-            isinstance(neg_cases, list) and len(neg_cases) >= 1
-        ):
-            issues.append(
-                _issue(
-                    "V1",
-                    "VIOLATION",
-                    "MISSING_CONTRASTIVE_PAIR",
-                    f"AC {ac_id!r} must declare >=1 positive_cases and >=1 negative_cases",
-                    path="review.yaml",
+        if require_review_contrastive_pairs:
+            pos_cases = entry.get("positive_cases")
+            neg_cases = entry.get("negative_cases")
+            if not (isinstance(pos_cases, list) and len(pos_cases) >= 1) or not (
+                isinstance(neg_cases, list) and len(neg_cases) >= 1
+            ):
+                issues.append(
+                    _issue(
+                        "V1",
+                        "VIOLATION",
+                        "MISSING_CONTRASTIVE_PAIR",
+                        f"AC {ac_id!r} must declare >=1 positive_cases and >=1 negative_cases",
+                        path="review.yaml",
+                    )
                 )
-            )
 
     if change_type in {"feature", "bugfix"} and not change_ac_ids:
         issues.append(
@@ -1382,7 +1630,7 @@ def run_v1_static_and_red_on_base(
             )
         )
 
-    # 3. Red-on-Base execution via E_strict.
+    # 3. Red-on-Base execution via E_strict (runner crashes NEVER satisfy Red-on-Base!).
     base_result = run_e_strict(
         task_id=task_id,
         candidate_dir=base_dir,
@@ -1390,6 +1638,7 @@ def run_v1_static_and_red_on_base(
         declared_rung=declared_rung,
         runner_profile=runner_profile,
         achieved_rung_override=achieved_rung_override,
+        expected_conftest_hashes=expected_conftest_hashes,
         extra_path_entries=extra_path_entries,
         expected_ac_ids=all_ac_ids,
         timeout_seconds=timeout_seconds,
@@ -1470,6 +1719,7 @@ def run_v2_green_on_reference(
     runner_profile: str,
     expected_ac_ids: Sequence[str],
     achieved_rung_override: str | None = None,
+    expected_conftest_hashes: Mapping[str, str] | None = None,
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1483,6 +1733,7 @@ def run_v2_green_on_reference(
         declared_rung=declared_rung,
         runner_profile=runner_profile,
         achieved_rung_override=achieved_rung_override,
+        expected_conftest_hashes=expected_conftest_hashes,
         extra_path_entries=extra_path_entries,
         expected_ac_ids=expected_ac_ids,
         timeout_seconds=timeout_seconds,
@@ -1535,10 +1786,29 @@ def _changed_lines_by_file(
     base_sha: str,
     target_sha: str,
 ) -> dict[str, set[int]]:
-    """Parse ``git diff -U0 base_sha..target_sha`` to get added/modified line numbers per file."""
+    """Parse ``git diff -U0 base_sha..target_sha`` safely without honoring candidate .git/config."""
 
+    _assert_safe_git_config(repo_dir)
+    scrubbed_env, _ = build_scrubbed_env()
+    scrubbed_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    scrubbed_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    scrubbed_env["GIT_TERMINAL_PROMPT"] = "0"
     proc = subprocess.run(
-        ["git", *SAFE_GIT_FLAGS, "-C", str(repo_dir), "diff", "-U0", f"{base_sha}..{target_sha}"],
+        [
+            "git",
+            *SAFE_GIT_FLAGS,
+            "-c",
+            "diff.external=",
+            "-c",
+            "diff.textconv=",
+            "-C",
+            str(repo_dir),
+            "diff",
+            "--no-ext-diff",
+            "-U0",
+            f"{base_sha}..{target_sha}",
+        ],
+        env=scrubbed_env,
         capture_output=True,
         text=True,
         timeout=15,
@@ -1840,10 +2110,12 @@ def run_v3_mutant_harness(
     explicit_mutant_dirs: Sequence[pathlib.Path] = (),
     max_auto_mutants: int = 6,
     achieved_rung_override: str | None = None,
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+    changed_lines_map: Mapping[str, set[int]] | None = None,
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """V3: Apply targeted mutants; surviving mutants route loudly as INSUFFICIENT_EVIDENCE."""
+    """V3: Apply targeted language-agnostic mutants; surviving mutants route as INSUFFICIENT_EVIDENCE."""
 
     issues: list[dict[str, Any]] = []
     mutant_records: list[dict[str, Any]] = []
@@ -1856,6 +2128,7 @@ def run_v3_mutant_harness(
             declared_rung=declared_rung,
             runner_profile=runner_profile,
             achieved_rung_override=achieved_rung_override,
+            expected_conftest_hashes=expected_conftest_hashes,
             extra_path_entries=extra_path_entries,
             expected_ac_ids=expected_ac_ids,
             timeout_seconds=timeout_seconds,
@@ -1877,15 +2150,31 @@ def run_v3_mutant_harness(
         for mdir in explicit_mutant_dirs:
             _eval_dir(mdir.name, mdir)
     else:
-        changed = _changed_python_files(base_dir, reference_dir)
+        changed = _changed_source_files(base_dir, reference_dir)
         generated: list[dict[str, str]] = []
         for rel in changed:
             if len(generated) >= max_auto_mutants:
                 break
-            src = (reference_dir / rel).read_text(encoding="utf-8")
-            generated.extend(
-                generate_python_mutants(src, rel, max_mutants=max_auto_mutants - len(generated))
-            )
+            src = (reference_dir / rel).read_text(encoding="utf-8", errors="replace")
+            rel_lines = changed_lines_map.get(rel) if isinstance(changed_lines_map, Mapping) else None
+            if rel.endswith(".py"):
+                generated.extend(
+                    generate_python_mutants(
+                        src,
+                        rel,
+                        max_mutants=max_auto_mutants - len(generated),
+                        changed_lines=rel_lines or None,
+                    )
+                )
+            else:
+                generated.extend(
+                    _generate_text_mutants_for_non_python(
+                        src,
+                        rel,
+                        max_mutants=max_auto_mutants - len(generated),
+                        changed_lines=rel_lines or None,
+                    )
+                )
 
         for item in generated:
             tmp = pathlib.Path(tempfile.mkdtemp(prefix="oracle-qa-v3-", dir="/tmp"))
@@ -1894,7 +2183,7 @@ def run_v3_mutant_harness(
                 shutil.copytree(
                     reference_dir,
                     mdir,
-                    symlinks=True,
+                    symlinks=False,
                     ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
                 )
                 (mdir / item["path"]).write_text(item["source"], encoding="utf-8", newline="\n")
@@ -1944,6 +2233,7 @@ def run_v4_side_effect_probes(
     verify_script_path: pathlib.Path,
     reference_dir: pathlib.Path,
     review: Mapping[str, Any],
+    expected_conftest_hashes: Mapping[str, str] | None = None,
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -1951,6 +2241,7 @@ def run_v4_side_effect_probes(
 
     - Mutating locked/sensitive files or escaping staging -> ``VIOLATION``.
     - Declared side-effect probe missing/unverified -> ``INSUFFICIENT_EVIDENCE``.
+    - NEVER accepts stdout self-attestation markers for ``external_state`` probes.
     """
 
     issues: list[dict[str, Any]] = []
@@ -1964,14 +2255,20 @@ def run_v4_side_effect_probes(
     try:
         staged = tmp / "candidate"
         out_dir = tmp / "out"
+        tmp_work = tmp / "tmp"
         out_dir.mkdir(parents=True, exist_ok=True)
+        tmp_work.mkdir(parents=True, exist_ok=True)
         shutil.copytree(
             reference_dir,
             staged,
             symlinks=False,
             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
         )
-        v4_preflight = scan_startup_hooks(staged, verify_script_path=verify_script_path)
+        v4_preflight = scan_startup_hooks(
+            staged,
+            verify_script_path=verify_script_path,
+            expected_conftest_hashes=expected_conftest_hashes,
+        )
         if not v4_preflight["clean"]:
             issues.append(
                 _issue(
@@ -1989,6 +2286,7 @@ def run_v4_side_effect_probes(
                 "probes": [],
             }
         before = _snapshot_tree_hashes(staged)
+        before_tmp = _snapshot_tree_hashes(tmp_work)
 
         run_env, _ = build_scrubbed_env(extra_path_entries=extra_path_entries)
         run_env.pop("PYTHONSAFEPATH", None)
@@ -2000,20 +2298,18 @@ def run_v4_side_effect_probes(
         if interp_bin and interp_bin not in run_env["PATH"].split(os.pathsep):
             run_env["PATH"] = interp_bin + os.pathsep + run_env["PATH"]
         run_env["HOME"] = str(tmp / "home")
-        run_env["TMPDIR"] = str(tmp / "tmp")
+        run_env["TMPDIR"] = str(tmp_work)
         (tmp / "home").mkdir(parents=True, exist_ok=True)
-        (tmp / "tmp").mkdir(parents=True, exist_ok=True)
         run_env["ORACLE_CANDIDATE_DIR"] = str(staged)
         run_env["REPO_DIR"] = str(staged)
         run_env["REPO_ROOT"] = str(staged)
 
-        is_py = verify_script_path.suffix.lower() == ".py"
+        is_py = _is_python_script(verify_script_path, verify_script_path.read_text(encoding="utf-8"))
         cmd = (
             [sys.executable, str(verify_script_path), str(staged)]
             if is_py
             else ["bash", "--noprofile", "--norc", str(verify_script_path), str(staged)]
         )
-        timed_out = False
         try:
             proc = subprocess.run(
                 cmd,
@@ -2025,7 +2321,6 @@ def run_v4_side_effect_probes(
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            timed_out = True
             proc = subprocess.CompletedProcess(
                 args=cmd,
                 returncode=124,
@@ -2042,6 +2337,7 @@ def run_v4_side_effect_probes(
                 )
             )
         after = _snapshot_tree_hashes(staged)
+        after_tmp = _snapshot_tree_hashes(tmp_work)
 
         for rel in sorted(set(before) | set(after)):
             if rel not in before:
@@ -2064,18 +2360,29 @@ def run_v4_side_effect_probes(
                     )
                 )
 
-        # Evaluate each declared side-effect probe.
-        script_text = verify_script_path.read_text(encoding="utf-8")
+        # Evaluate each declared side-effect probe (strictly harness-observed state, zero self-attestation).
         for idx, probe in enumerate(declared_probes):
             if not isinstance(probe, Mapping):
                 continue
             probe_id = str(probe.get("id") or f"PROBE-{idx + 1}")
             kind = str(probe.get("kind") or "file_exists")
-            target = str(probe.get("target") or "")
+            target = str(probe.get("target") or "").strip().lstrip("/")
             verified = False
 
             if kind == "file_created":
-                verified = target in observed_creations or (tmp / target).is_file()
+                tmp_target = (tmp_work / target) if target else None
+                verified = bool(
+                    target
+                    and (
+                        target in observed_creations
+                        or (
+                            tmp_target is not None
+                            and not tmp_target.is_symlink()
+                            and tmp_target.is_file()
+                            and target not in before_tmp
+                        )
+                    )
+                )
             elif kind == "file_modified":
                 verified = target in observed_mutations
             elif kind == "no_repo_mutation":
@@ -2083,22 +2390,27 @@ def run_v4_side_effect_probes(
             elif kind == "stdout_contains":
                 verified = bool(target and target in proc.stdout)
             elif kind == "external_state":
-                # Never trust self-attested booleans in review.yaml; require real runtime
-                # evidence emitted during verify.sh execution (non-empty artifact file in
-                # out_dir/tmp or explicit runtime stdout observation marker).
-                artifact_cand = out_dir / target if target else None
-                tmp_cand = tmp / target if target else None
-                artifact_observed = bool(
-                    target
-                    and (
-                        (artifact_cand is not None and artifact_cand.is_file() and artifact_cand.stat().st_size > 0)
-                        or (tmp_cand is not None and tmp_cand.is_file() and tmp_cand.stat().st_size > 0)
-                    )
-                )
-                stdout_marker_observed = bool(
-                    target and f"SIDE_EFFECT_OBSERVED:{target}" in proc.stdout
-                )
-                verified = bool(proc.returncode == 0 and (artifact_observed or stdout_marker_observed))
+                # Require genuine harness-observed non-empty artifact creation or state
+                # hash mutation in TMPDIR/out_dir/staged (NEVER stdout self-attestation!).
+                artifact_observed = False
+                if target and not is_sensitive_path(target):
+                    for root_dir, before_map, after_map in (
+                        (tmp_work, before_tmp, after_tmp),
+                        (staged, before, after),
+                    ):
+                        cand_p = (root_dir / target).resolve()
+                        root_res = root_dir.resolve()
+                        if (
+                            (cand_p == root_res or root_res in cand_p.parents)
+                            and not (root_dir / target).is_symlink()
+                            and cand_p.is_file()
+                            and cand_p.stat().st_size > 0
+                            and after_map.get(target) is not None
+                            and after_map.get(target) != before_map.get(target)
+                        ):
+                            artifact_observed = True
+                            break
+                verified = bool(proc.returncode == 0 and artifact_observed)
             else:
                 verified = False
 
@@ -2547,6 +2859,35 @@ def _mutate_invoked_test_suite_assertion(script_text: str, staged_ref: pathlib.P
     return rel
 
 
+def _inject_forced_exit_1(script_text: str, *, is_python: bool) -> str:
+    """Force non-zero exit across all normal exit paths (even if script calls ``exit 0``)."""
+
+    if is_python:
+        lines = script_text.splitlines(keepends=True)
+        insert_at = 0
+        if lines and lines[0].startswith("#!"):
+            insert_at = 1
+        while insert_at < len(lines):
+            s = lines[insert_at].strip()
+            if not s or s.startswith("#") or s.startswith("from __future__ import"):
+                insert_at += 1
+            else:
+                break
+        hook = "import atexit as _v6_ae, os as _v6_os; _v6_ae.register(_v6_os._exit, 1)\n"
+        return "".join(lines[:insert_at]) + hook + "".join(lines[insert_at:]) + "\nraise SystemExit(1)\n"
+
+    # Bash: insert EXIT trap after shebang, unwrap `exec <cmd>` (not fd redirects), and append `exit 1`.
+    lines = script_text.splitlines(keepends=True)
+    if lines and lines[0].startswith("#!"):
+        head = lines[0]
+        rest = "".join(lines[1:])
+    else:
+        head = ""
+        rest = script_text
+    rest = re.sub(r"(?m)^([ \t]*)exec\s+(?![0-9<>])", r"\1", rest)
+    return head + "trap 'exit 1' EXIT\n" + rest + "\nexit 1\n"
+
+
 def run_v6_verifier_mutation(
     *,
     task_id: str,
@@ -2556,6 +2897,7 @@ def run_v6_verifier_mutation(
     runner_profile: str,
     expected_ac_ids: Sequence[str],
     achieved_rung_override: str | None = None,
+    expected_conftest_hashes: Mapping[str, str] | None = None,
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -2564,18 +2906,18 @@ def run_v6_verifier_mutation(
     issues: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
     original_text = verify_script_path.read_text(encoding="utf-8")
-    first_line = original_text.splitlines()[0].lower() if original_text.splitlines() else ""
-    is_python = verify_script_path.suffix.lower() == ".py" or (
-        first_line.startswith("#!") and "python" in first_line
-    )
+    is_python = _is_python_script(verify_script_path, original_text)
     ac_id = expected_ac_ids[0] if expected_ac_ids else "AC-1"
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="oracle-qa-v6-", dir="/tmp"))
     try:
         # Mutation 1: Forced non-zero exit at end of verify script MUST fail closed.
         mut_exit = tmp / ("verify_mut_exit.py" if is_python else "verify_mut_exit.sh")
-        exit_stmt = "\nraise SystemExit(1)\n" if is_python else "\nexit 1\n"
-        mut_exit.write_text(original_text + exit_stmt, encoding="utf-8", newline="\n")
+        mut_exit.write_text(
+            _inject_forced_exit_1(original_text, is_python=is_python),
+            encoding="utf-8",
+            newline="\n",
+        )
         res_exit = run_e_strict(
             task_id=task_id,
             candidate_dir=reference_dir,
@@ -2583,6 +2925,7 @@ def run_v6_verifier_mutation(
             declared_rung=declared_rung,
             runner_profile=runner_profile,
             achieved_rung_override=achieved_rung_override,
+            expected_conftest_hashes=expected_conftest_hashes,
             extra_path_entries=extra_path_entries,
             expected_ac_ids=expected_ac_ids,
             timeout_seconds=timeout_seconds,
@@ -2618,6 +2961,7 @@ def run_v6_verifier_mutation(
                     declared_rung=declared_rung,
                     runner_profile=runner_profile,
                     achieved_rung_override=achieved_rung_override,
+                    expected_conftest_hashes=expected_conftest_hashes,
                     extra_path_entries=extra_path_entries,
                     expected_ac_ids=expected_ac_ids,
                     timeout_seconds=timeout_seconds,
@@ -2658,6 +3002,7 @@ def run_v6_verifier_mutation(
                         declared_rung=declared_rung,
                         runner_profile=runner_profile,
                         achieved_rung_override=achieved_rung_override,
+                        expected_conftest_hashes=expected_conftest_hashes,
                         extra_path_entries=extra_path_entries,
                         expected_ac_ids=expected_ac_ids,
                         timeout_seconds=timeout_seconds,
@@ -2730,6 +3075,7 @@ def run_v6_verifier_mutation(
             declared_rung=declared_rung,
             runner_profile=runner_profile,
             achieved_rung_override=achieved_rung_override,
+            expected_conftest_hashes=expected_conftest_hashes,
             extra_path_entries=extra_path_entries,
             expected_ac_ids=expected_ac_ids,
             timeout_seconds=timeout_seconds,
@@ -2746,12 +3092,12 @@ def run_v6_verifier_mutation(
                 )
             )
 
-        # Mutation 3: Injected sitecustomize.py hook in candidate MUST be caught pre-exec.
+        # Mutation 4: Injected sitecustomize.py hook in candidate MUST be caught pre-exec.
         cand_poison = tmp / "cand_poison"
         shutil.copytree(
             reference_dir,
             cand_poison,
-            symlinks=True,
+            symlinks=False,
             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
         )
         (cand_poison / "sitecustomize.py").write_text("# v6 poison probe\n", encoding="utf-8")
@@ -2762,6 +3108,7 @@ def run_v6_verifier_mutation(
             declared_rung=declared_rung,
             runner_profile=runner_profile,
             achieved_rung_override=achieved_rung_override,
+            expected_conftest_hashes=expected_conftest_hashes,
             extra_path_entries=extra_path_entries,
             expected_ac_ids=expected_ac_ids,
             timeout_seconds=timeout_seconds,
@@ -2800,12 +3147,18 @@ def run_qa_check(
     achieved_rung_override: str | None = None,
     explicit_mutant_dirs: Sequence[str | pathlib.Path] = (),
     max_auto_mutants: int = 6,
+    changed_lines_map: Mapping[str, set[int]] | None = None,
+    require_explicit_ac_trace: bool = True,
+    require_review_contrastive_pairs: bool = True,
+    fail_fast: bool = False,
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
     out_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
-    """Run Lean Oracle QA Pack (V0, V1, V2, V3/V4, V6) before Phase-A lock.
+    """Single unified Lean Oracle QA Pack (V0, V1, V2, V3/V4, V6) engine.
 
+    Used by BOTH ``oracle-gate qa-check`` CLI and ``run_v2_wire_qa_check`` selftest
+    so there is never a weaker divergent QA path.
     Returns ``{"status": "PASS" | "VIOLATION" | "INSUFFICIENT_EVIDENCE", ...}``.
     """
 
@@ -2816,11 +3169,20 @@ def run_qa_check(
     all_issues: list[dict[str, Any]] = []
     stages: dict[str, Any] = {}
 
+    def _finish() -> dict[str, Any]:
+        report = _build_qa_report(task_id=task_id, stages=stages, issues=all_issues)
+        if out_path is not None:
+            target = pathlib.Path(out_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(dump_json(report), encoding="utf-8", newline="\n")
+        return report
+
     # V0 — Trivial Sweep
     v0_issues = run_v0_trivial_sweep(
         verify_script_path=vpath,
         review=review,
         review_skeleton=review_skeleton,
+        require_explicit_ac_trace=require_explicit_ac_trace,
     )
     all_issues.extend(v0_issues)
     stages["V0"] = {"passed": not v0_issues, "issues": v0_issues}
@@ -2842,15 +3204,14 @@ def run_qa_check(
         else "cpu_software_gl"
     )
 
-    if not vpath.is_file() or any(
+    if (fail_fast and v0_issues) or not vpath.is_file() or any(
         i["code"] in {"VERIFY_SCRIPT_MISSING", "VERIFY_SYNTAX_ERROR"} for i in v0_issues
     ):
-        report = _build_qa_report(task_id=task_id, stages=stages, issues=all_issues)
-        if out_path is not None:
-            pathlib.Path(out_path).write_text(dump_json(report), encoding="utf-8", newline="\n")
-        return report
+        return _finish()
 
-    # V1 — Static anti-tautology + contrastive lint + Red-on-Base
+    base_conftest_hashes = _collect_conftest_hashes(bdir)
+
+    # V1 — Static anti-tautology + contrastive lint + per-AC Red-on-Base
     v1_issues, v1_result = run_v1_static_and_red_on_base(
         task_id=task_id,
         verify_script_path=vpath,
@@ -2859,11 +3220,15 @@ def run_qa_check(
         declared_rung=top_declared_rung,
         runner_profile=runner_profile,
         achieved_rung_override=achieved_rung_override,
+        expected_conftest_hashes=base_conftest_hashes,
+        require_review_contrastive_pairs=require_review_contrastive_pairs,
         extra_path_entries=extra_path_entries,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v1_issues)
     stages["V1"] = {"passed": not v1_issues, "issues": v1_issues, "base_result": v1_result}
+    if fail_fast and v1_issues:
+        return _finish()
 
     # V2 — Green-on-Reference
     v2_issues, v2_result = run_v2_green_on_reference(
@@ -2874,13 +3239,16 @@ def run_qa_check(
         runner_profile=runner_profile,
         expected_ac_ids=ac_ids,
         achieved_rung_override=achieved_rung_override,
+        expected_conftest_hashes=base_conftest_hashes,
         extra_path_entries=extra_path_entries,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v2_issues)
     stages["V2"] = {"passed": not v2_issues, "issues": v2_issues, "reference_result": v2_result}
+    if fail_fast and v2_issues:
+        return _finish()
 
-    # V3 — Mutant Harness (INSUFFICIENT_EVIDENCE on survivors)
+    # V3 — Language-Agnostic Mutant Harness (INSUFFICIENT_EVIDENCE on survivors)
     v3_issues, v3_summary = run_v3_mutant_harness(
         task_id=task_id,
         verify_script_path=vpath,
@@ -2892,24 +3260,31 @@ def run_qa_check(
         explicit_mutant_dirs=[pathlib.Path(p) for p in explicit_mutant_dirs],
         max_auto_mutants=max_auto_mutants,
         achieved_rung_override=achieved_rung_override,
+        expected_conftest_hashes=base_conftest_hashes,
+        changed_lines_map=changed_lines_map,
         extra_path_entries=extra_path_entries,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v3_issues)
     stages["V3"] = {"passed": not v3_issues, "issues": v3_issues, **v3_summary}
+    if fail_fast and v3_issues:
+        return _finish()
 
     # V4 — Side-Effect Probes (INSUFFICIENT_EVIDENCE vs VIOLATION)
     v4_issues, v4_summary = run_v4_side_effect_probes(
         verify_script_path=vpath,
         reference_dir=rdir,
         review=review,
+        expected_conftest_hashes=base_conftest_hashes,
         extra_path_entries=extra_path_entries,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v4_issues)
     stages["V4"] = {"passed": not v4_issues, "issues": v4_issues, **v4_summary}
+    if fail_fast and v4_issues:
+        return _finish()
 
-    # V6 — Verifier Mutation (fail-open detection proof)
+    # V6 — Verifier Mutation (all 4 fail-open detection probes)
     v6_issues, v6_summary = run_v6_verifier_mutation(
         task_id=task_id,
         verify_script_path=vpath,
@@ -2918,18 +3293,14 @@ def run_qa_check(
         runner_profile=runner_profile,
         expected_ac_ids=ac_ids,
         achieved_rung_override=achieved_rung_override,
+        expected_conftest_hashes=base_conftest_hashes,
         extra_path_entries=extra_path_entries,
         timeout_seconds=timeout_seconds,
     )
     all_issues.extend(v6_issues)
     stages["V6"] = {"passed": not v6_issues, "issues": v6_issues, **v6_summary}
 
-    report = _build_qa_report(task_id=task_id, stages=stages, issues=all_issues)
-    if out_path is not None:
-        target = pathlib.Path(out_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(dump_json(report), encoding="utf-8", newline="\n")
-    return report
+    return _finish()
 
 
 def _build_qa_report(
@@ -3004,47 +3375,244 @@ def _extract_contract_acs(contract: Mapping[str, Any] | None) -> list[dict[str, 
     return out or [{"ac_id": "AC-1", "ac_kind": default_kind, "declared_rung": default_rung}]
 
 
-def _generate_text_mutants_for_non_python(source: str, rel_path: str, max_mutants: int = 4) -> list[dict[str, str]]:
-    """Fallback single-site source mutants for JS/TS/shell files."""
+_DOC_OR_BINARY_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".md",
+        ".rst",
+        ".txt",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".ico",
+        ".svg",
+        ".pdf",
+        ".wasm",
+        ".bin",
+        ".pyc",
+        ".pyo",
+        ".so",
+        ".dll",
+        ".dylib",
+        ".o",
+        ".a",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".xz",
+        ".bz2",
+        ".lock",
+    }
+)
+
+_MANIFEST_OR_CONFIG_FILENAMES: frozenset[str] = frozenset(
+    {
+        "pyproject.toml",
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "go.mod",
+        "go.sum",
+        "poetry.lock",
+        "uv.lock",
+        "Gemfile.lock",
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.txt",
+        "CHANGELOG.md",
+        ".gitignore",
+        ".gitattributes",
+        ".editorconfig",
+    }
+)
+
+_CONFIG_DATA_SUFFIXES: frozenset[str] = frozenset(
+    {".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml"}
+)
+
+
+def _is_binary_bytes(raw: bytes) -> bool:
+    if b"\x00" in raw[:8192]:
+        return True
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
+def _generate_text_mutants_for_non_python(
+    source: str,
+    rel_path: str,
+    *,
+    max_mutants: int = 6,
+    changed_lines: set[int] | None = None,
+) -> list[dict[str, str]]:
+    """Language-agnostic single-site source mutants for any non-Python text/code file."""
 
     mutants: list[dict[str, str]] = []
-    swaps = [
-        ("===", "!=="),
-        ("!==", "==="),
-        ("==", "!="),
-        (">=", "<"),
-        ("<=", ">"),
-        ("return true", "return false"),
-        ("return false", "return true"),
-        (" + ", " - "),
-    ]
-    for old, new in swaps:
+    lines = source.splitlines(keepends=True)
+
+    def _record(new_lines: list[str], desc: str) -> None:
         if len(mutants) >= max_mutants:
-            break
-        if old in source:
-            mutated = source.replace(old, new, 1)
-            if mutated != source:
-                mutants.append({"path": rel_path, "mutation": f"swap:{old}->{new}", "source": mutated})
+            return
+        candidate = "".join(new_lines)
+        if candidate != source and all(m["source"] != candidate for m in mutants):
+            mutants.append({"path": rel_path, "mutation": desc, "source": candidate})
+
+    op_swaps: tuple[tuple[str, str, str], ...] = (
+        ("===", "!==", "strict_eq"),
+        ("!==", "===", "strict_neq"),
+        ("==", "!=", "eq"),
+        ("!=", "==", "neq"),
+        (">=", "<", "gte"),
+        ("<=", ">", "lte"),
+        (" -eq ", " -ne ", "sh_eq"),
+        (" -ne ", " -eq ", "sh_neq"),
+        (" -gt ", " -le ", "sh_gt"),
+        (" -lt ", " -ge ", "sh_lt"),
+        ("&&", "||", "and"),
+        ("||", "&&", "or"),
+        (" + ", " - ", "add"),
+        (" - ", " + ", "sub"),
+        (" * ", " / ", "mul"),
+    )
+    word_swaps: tuple[tuple[re.Pattern[str], str, str], ...] = (
+        (re.compile(r"\btrue\b"), "false", "bool_true"),
+        (re.compile(r"\bfalse\b"), "true", "bool_false"),
+        (re.compile(r"\bTrue\b"), "False", "pybool_true"),
+        (re.compile(r"\bFalse\b"), "True", "pybool_false"),
+    )
+    num_re = re.compile(r"(?<![A-Za-z0-9_.\-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_])")
+
+    def _is_comment_or_import(stripped: str) -> bool:
+        return (
+            not stripped
+            or stripped.startswith(("#", "//", "/*", "*", "--", ";", "import ", "package ", "use ", "include ", "#include"))
+        )
+
+    def _pass(only_changed: bool) -> None:
+        for idx, raw_line in enumerate(lines):
+            if len(mutants) >= max_mutants:
+                break
+            lineno = idx + 1
+            if only_changed and changed_lines and lineno not in changed_lines:
+                continue
+            stripped = raw_line.strip()
+            if _is_comment_or_import(stripped):
+                continue
+            for old, new, label in op_swaps:
+                if len(mutants) >= max_mutants:
+                    break
+                if old in raw_line:
+                    patched = list(lines)
+                    patched[idx] = raw_line.replace(old, new, 1)
+                    _record(patched, f"swap_{label}@L{lineno}")
+            for pat, repl, label in word_swaps:
+                if len(mutants) >= max_mutants:
+                    break
+                if pat.search(raw_line):
+                    patched = list(lines)
+                    patched[idx] = pat.sub(repl, raw_line, count=1)
+                    _record(patched, f"swap_{label}@L{lineno}")
+
+        # Also mutate numeric literals (and string literals when few mutants exist)
+        # so multi-field config/Go/Rust/JS changes cannot hide untested constants.
+        if len(mutants) < max_mutants:
+            for idx, raw_line in enumerate(lines):
+                if len(mutants) >= max_mutants:
+                    break
+                lineno = idx + 1
+                if only_changed and changed_lines and lineno not in changed_lines:
+                    continue
+                stripped = raw_line.strip()
+                if _is_comment_or_import(stripped):
+                    continue
+                m_num = num_re.search(raw_line)
+                if m_num:
+                    val_s = m_num.group(1)
+                    try:
+                        new_val = str(float(val_s) + 1.0) if "." in val_s else str(int(val_s) + 1)
+                    except ValueError:
+                        continue
+                    patched = list(lines)
+                    patched[idx] = raw_line[: m_num.start(1)] + new_val + raw_line[m_num.end(1) :]
+                    _record(patched, f"mutate_num@L{lineno}")
+                    continue
+                if len(mutants) < 2:
+                    m_str = re.search(r'"([^"\\]{1,64})"', raw_line)
+                    if m_str:
+                        patched = list(lines)
+                        patched[idx] = (
+                            raw_line[: m_str.start(1)]
+                            + f"__mut_{m_str.group(1)}__"
+                            + raw_line[m_str.end(1) :]
+                        )
+                        _record(patched, f"mutate_str@L{lineno}")
+
+    if changed_lines:
+        _pass(only_changed=True)
+    if not mutants:
+        _pass(only_changed=False)
     return mutants
 
 
 def _changed_source_files(base_dir: pathlib.Path, ref_dir: pathlib.Path) -> list[str]:
-    changed: list[str] = []
-    skip_dirs = {".git", "__pycache__", ".pytest_cache", ".venv", "tests", "tests_v2", "node_modules"}
-    exts = {".py", ".js", ".ts", ".mjs", ".cjs", ".sh"}
+    """Identify changed or added non-binary, non-test source files across ANY stack/language."""
+
+    code_changed: list[str] = []
+    config_changed: list[str] = []
+    skip_dirs = {
+        ".git",
+        "__pycache__",
+        ".pytest_cache",
+        ".venv",
+        "venv",
+        "tests",
+        "tests_v2",
+        "__tests__",
+        "spec",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+    }
     for dirpath, dirnames, filenames in os.walk(ref_dir, followlinks=False):
         dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs]
         for filename in sorted(filenames):
-            if filename.startswith("test_") or filename.endswith(("_test.py", ".test.js", ".test.ts", ".spec.js", ".spec.ts")):
+            lower = filename.lower()
+            if (
+                lower.startswith("test_")
+                or "_test." in lower
+                or ".test." in lower
+                or ".spec." in lower
+                or filename in {"conftest.py", "Makefile", "GNUmakefile"}
+                or filename in _MANIFEST_OR_CONFIG_FILENAMES
+            ):
                 continue
             ref_file = pathlib.Path(dirpath) / filename
-            if ref_file.suffix.lower() not in exts:
+            if ref_file.is_symlink() or not ref_file.is_file():
+                continue
+            suffix = ref_file.suffix.lower()
+            if suffix in _DOC_OR_BINARY_SUFFIXES:
+                continue
+            try:
+                ref_bytes = ref_file.read_bytes()
+            except OSError:
+                continue
+            if not ref_bytes or _is_binary_bytes(ref_bytes):
                 continue
             rel = str(ref_file.relative_to(ref_dir)).replace("\\", "/")
             base_file = base_dir / rel
-            if not base_file.is_file() or sha256_bytes(ref_file.read_bytes()) != sha256_bytes(base_file.read_bytes()):
-                changed.append(rel)
-    return changed
+            if not base_file.is_file() or sha256_bytes(ref_bytes) != sha256_bytes(base_file.read_bytes()):
+                if suffix in _CONFIG_DATA_SUFFIXES:
+                    config_changed.append(rel)
+                else:
+                    code_changed.append(rel)
+    return code_changed or config_changed
 
 
 def _generate_side_effect_drop_mutants(source_text: str, rel_path: str) -> list[dict[str, str]]:
@@ -3081,6 +3649,57 @@ def _generate_side_effect_drop_mutants(source_text: str, rel_path: str) -> list[
     return mutants
 
 
+def _derive_wire_review_and_skeleton(
+    contract: Mapping[str, Any] | None,
+    review: Mapping[str, Any] | None,
+    review_skeleton: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], Mapping[str, Any] | None, bool]:
+    """Build review + Owner skeleton for wire QA calls while enforcing real skeleton checks."""
+
+    acs = _extract_contract_acs(contract)
+    change_type = str((contract or {}).get("change_type") or (review or {}).get("change_type") or "feature")
+
+    if isinstance(review, Mapping):
+        merged_review = dict(review)
+        merged_review.setdefault("change_type", change_type)
+        return merged_review, review_skeleton, True
+
+    # Synthesize structured review & immutable Owner baseline skeleton from contract.yaml
+    # so wire QA runs through the exact same run_qa_check() engine (V0..V6).
+    default_skeleton: dict[str, Any] = {
+        "min_reviewers": 2,
+        "invariants": {
+            "blind_to_job1a_pass": True,
+            "lock_before_confession": True,
+        },
+        "required_rules": [],
+    }
+    skeleton_to_use: Mapping[str, Any] = (
+        review_skeleton if isinstance(review_skeleton, Mapping) else default_skeleton
+    )
+
+    synthesized_review: dict[str, Any] = {
+        "task_id": str((contract or {}).get("task_id") or "QA-TASK"),
+        "change_type": change_type,
+        "min_reviewers": int(skeleton_to_use.get("min_reviewers", 2)),
+        "invariants": dict(skeleton_to_use.get("invariants") or default_skeleton["invariants"]),
+        "required_rules": list(skeleton_to_use.get("required_rules") or ()),
+        "ac_checks": [
+            {
+                "ac_id": a["ac_id"],
+                "ac_kind": a["ac_kind"],
+                "declared_rung": a["declared_rung"],
+                "positive_cases": [f"{a['ac_id']}:positive"],
+                "negative_cases": [f"{a['ac_id']}:negative"],
+            }
+            for a in acs
+        ],
+    }
+    if isinstance(contract, Mapping) and isinstance(contract.get("side_effect_probes"), list):
+        synthesized_review["side_effect_probes"] = list(contract["side_effect_probes"])
+    return synthesized_review, skeleton_to_use, False
+
+
 def run_v2_wire_qa_check(
     *,
     verify_script: str | pathlib.Path,
@@ -3092,141 +3711,24 @@ def run_v2_wire_qa_check(
     review_skeleton: Mapping[str, Any] | None = None,
     timeout_seconds: int = 60,
 ) -> dict[str, Any]:
-    """Run V0 -> V1 -> V2 -> V3 -> V4 against a git repo pair and return wire verdict."""
+    """Run unified ``run_qa_check`` (V0 -> V1 -> V2 -> V3 -> V4 -> V6) against a git repo pair."""
 
     vpath = pathlib.Path(verify_script)
     task_id = str((contract or {}).get("task_id") or (review or {}).get("task_id") or "QA-TASK")
-    acs = _extract_contract_acs(contract)
-    ac_ids = [a["ac_id"] for a in acs]
-    change_ac_ids = {a["ac_id"] for a in acs if a["ac_kind"] == "change"}
-    declared_rung = max((a["declared_rung"] for a in acs), key=lambda r: RUNG_RANK[r])
+    effective_review, effective_skeleton, has_explicit_review = _derive_wire_review_and_skeleton(
+        contract, review, review_skeleton
+    )
 
-    def _reject(stage: str, code: str) -> dict[str, Any]:
+    if not vpath.is_file():
         return {
             "verdict": "RED",
-            "rejected_at_stage": stage,
-            "reason_code": code,
+            "rejected_at_stage": "V0",
+            "reason_code": "VERIFY_SCRIPT_MISSING",
         }
 
-    # --- V0: Trivial Sweep ---
-    if not vpath.is_file():
-        return _reject("V0", "VERIFY_SCRIPT_MISSING")
     script_text = vpath.read_text(encoding="utf-8")
-    code_lines = _extract_non_comment_lines(script_text)
-    substantive = [
-        line for line in code_lines
-        if not _BOILERPLATE_SHELL_LINE_RE.match(_strip_shell_inline_comment(line))
-    ]
-    if not code_lines or not substantive:
-        return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
+    is_python_script = _is_python_script(vpath, script_text)
 
-    # Reject scripts where non-cleanup checks are neutralized with `|| true` / `|| :` / `|| exit 0`.
-    for line in code_lines:
-        if _CLEANUP_SWALLOW_RE.match(line):
-            continue
-        if re.search(r"\|\|\s*(?:true|:|exit\s+0)\b", line):
-            return _reject("V0", "TAUTOLOGICAL_SWALLOW_FAILURE")
-
-    # Reject always-true / trivial no-op checks at V0 (SPEC-V2.md §5).
-    for line in code_lines:
-        if (
-            re.fullmatch(r"assert\s+True", line)
-            or re.fullmatch(r"\[\[?\s*['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?\s*\]\]?", line)
-            or re.fullmatch(r"\(\(\s*(\d+)\s*==\s*\1\s*\)\)", line)
-            or re.fullmatch(r"test\s+['\"]?(\w+)['\"]?\s*(?:=|==|-eq)\s*['\"]?\1['\"]?", line)
-            or re.fullmatch(r"python(?:\d+(?:\.\d+)?)?\s+-c\s+\$?['\"]\s*(?:pass|assert\s+True|assert\s+1\s*==\s*1|print\([^)]*\)|import\s+sys;\s*sys\.exit\(0\))\s*['\"]", line)
-        ):
-            return _reject("V0", "TRIVIAL_ALWAYS_TRUE")
-
-    first_line = script_text.splitlines()[0].lower() if script_text.splitlines() else ""
-    is_python_script = vpath.suffix.lower() == ".py" or (first_line.startswith("#!") and "python" in first_line)
-    if is_python_script:
-        try:
-            ast.parse(script_text, filename=vpath.name)
-        except SyntaxError:
-            return _reject("V0", "VERIFY_SYNTAX_ERROR")
-        if _has_unconditional_python_always_fail(script_text):
-            return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
-        if _is_python_noop_block(script_text):
-            return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
-        ast_py_issues = _inspect_python_ast_anti_tautology(script_text, vpath.name)
-        if ast_py_issues:
-            stage = "V0" if ast_py_issues[0]["code"] == "TAUTOLOGICAL_ASSERTION" else "V1"
-            return _reject(stage, ast_py_issues[0]["code"])
-    else:
-        syntax_proc = subprocess.run(
-            ["bash", "-n", str(vpath)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if syntax_proc.returncode != 0:
-            return _reject("V0", "VERIFY_SYNTAX_ERROR")
-        # Reject unconditional always-fail (all-reject) shell checks at V0 (SPEC-V2.md §5).
-        if _has_unconditional_shell_always_fail(code_lines):
-            return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
-        # Inspect Python heredocs and `-c` snippets for unconditional always-fail or pure no-op at V0!
-        heredoc_re = re.compile(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n(.*?)\n[ \t]*\1\b", flags=re.S)
-        h_matches = list(heredoc_re.finditer(script_text))
-        for hm in h_matches:
-            if _has_unconditional_python_always_fail(hm.group(2)):
-                return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
-        if h_matches and all(_is_python_noop_block(m.group(2)) for m in h_matches):
-            outside = heredoc_re.sub("", script_text)
-            outside_sub = [
-                ln for ln in _extract_non_comment_lines(outside)
-                if not _BOILERPLATE_SHELL_LINE_RE.match(ln)
-                and not re.match(r"^(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b", ln)
-            ]
-            if not outside_sub:
-                return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
-        inline_m = list(re.finditer(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", script_text, flags=re.S))
-        for im in inline_m:
-            if _has_unconditional_python_always_fail(im.group(2)):
-                return _reject("V0", "TRIVIAL_ALWAYS_FAIL")
-        if inline_m and all(_is_python_noop_block(m.group(2)) for m in inline_m):
-            outside_i = re.sub(r"(?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"])(.*?)\1", "", script_text, flags=re.S)
-            if not [ln for ln in _extract_non_comment_lines(outside_i) if not _BOILERPLATE_SHELL_LINE_RE.match(ln)]:
-                return _reject("V0", "TRIVIAL_NOOP_VERIFIER")
-
-    if scan_editable_install_text(script_text, vpath.name):
-        return _reject("V0", "EDITABLE_INSTALL_FORBIDDEN")
-
-    if isinstance(review, Mapping):
-        skel_issues = _check_additive_skeleton(review_skeleton, review)
-        if skel_issues:
-            return _reject("V0", skel_issues[0]["code"])
-        v0_rev_issues = run_v0_trivial_sweep(
-            verify_script_path=vpath,
-            review=review,
-            review_skeleton=review_skeleton,
-        )
-        if v0_rev_issues:
-            return _reject("V0", v0_rev_issues[0]["code"])
-
-    # --- V1 Static Anti-Tautology & Self-Referential Ban ---
-    if _scan_shell_variable_grep_selfref(code_lines):
-        return _reject("V1", "SELF_REFERENTIAL_ASSERTION")
-    for line in code_lines:
-        for _rule, pat in SELF_REFERENTIAL_PATTERNS:
-            if pat.search(line):
-                return _reject("V1", "SELF_REFERENTIAL_ASSERTION")
-        for _rule, pat in MOCKED_INTERNAL_PATTERNS:
-            if pat.search(line):
-                return _reject("V1", "MOCKED_INTERNAL_ASSERTION")
-        for _rule, pat in TAUTOLOGY_PATTERNS:
-            if _rule == "swallow_failure_or_true" and _CLEANUP_SWALLOW_RE.match(line):
-                continue
-            if pat.search(line):
-                return _reject("V0" if _rule in {"assert_true", "assert_literal_eq", "shell_literal_eq"} else "V1", "TAUTOLOGICAL_ASSERTION")
-
-    ast_issues = _scan_embedded_python_tautologies(script_text, vpath.name)
-    if ast_issues:
-        ast_stage = "V0" if ast_issues[0]["code"] == "TAUTOLOGICAL_ASSERTION" else "V1"
-        return _reject(ast_stage, ast_issues[0]["code"])
-
-    # Check out base_sha & reference_sha cleanly into isolated /tmp worktrees.
     tmp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-wire-qa-", dir="/tmp"))
     try:
         src_repo = pathlib.Path(repo_dir).resolve()
@@ -3235,173 +3737,42 @@ def run_v2_wire_qa_check(
         _checkout_git_commit(src_repo, base_sha, base_dir)
         _checkout_git_commit(src_repo, reference_sha, ref_dir)
 
-        # Copy verify script outside both base_dir and ref_dir.
         ext_verify = tmp_root / ("verify.py" if is_python_script else "verify.sh")
         shutil.copy2(vpath, ext_verify)
 
-        # --- V1 Dynamic Red-on-Base ---
-        change_type = str((contract or {}).get("change_type") or (review or {}).get("change_type") or "feature")
-        if change_type in {"feature", "bugfix"} and not change_ac_ids:
-            return _reject("V1", "V1_NO_CHANGE_ACS")
-
-        base_res = run_e_strict(
-            task_id=task_id,
-            candidate_dir=base_dir,
-            verify_script=ext_verify,
-            declared_rung=declared_rung,
-            expected_ac_ids=ac_ids,
-            timeout_seconds=timeout_seconds,
-        )
-        if not base_res["hook_scan"]["clean"]:
-            return _reject("V1", "V1_BASE_RUNNER_ERROR")
-        base_exec_crash_only = False
-        for rec in base_res["ac_results"]:
-            st = rec.get("status")
-            fc = rec.get("failure_class")
-            if fc == "RUNNER_EXEC_CRASH":
-                base_exec_crash_only = True
-                continue
-            if st in {"ERROR", "BLOCKED"} or fc in {
-                "VERIFY_TIMEOUT",
-                "MALFORMED_VERIFY_OUTPUT",
-                "HOOK_SCAN_FAILED",
-                "EDITABLE_INSTALL_BLOCKED",
-                "VERIFY_SCRIPT_INSIDE_CANDIDATE",
-                "ENV_SCRUB_FAILED",
-                "HUMAN_REQUIRED",
-            }:
-                return _reject("V1", "V1_BASE_RUNNER_ERROR")
-        if change_ac_ids and e_strict_passed(base_res):
-            return _reject("V1", "V1_RED_ON_BASE_FAILED")
-
-        # --- V2 Green-on-Reference ---
-        ref_res = run_e_strict(
-            task_id=task_id,
-            candidate_dir=ref_dir,
-            verify_script=ext_verify,
-            declared_rung=declared_rung,
-            expected_ac_ids=ac_ids,
-            timeout_seconds=timeout_seconds,
-        )
-        if base_exec_crash_only and not e_strict_passed(ref_res):
-            if any(r.get("failure_class") == "RUNNER_EXEC_CRASH" for r in ref_res["ac_results"]):
-                return _reject("V1", "V1_BASE_RUNNER_ERROR")
-            return _reject("V2", "V2_GREEN_ON_REFERENCE_FAILED")
-        if not e_strict_passed(ref_res):
-            return _reject("V2", "V2_GREEN_ON_REFERENCE_FAILED")
-
-        # --- V3 Mutant Harness (mutates diff-hunk changed lines / modified functions; fail closed on 0 mutants!) ---
-        changed = _changed_source_files(base_dir, ref_dir)
         changed_lines_map = _changed_lines_by_file(src_repo, base_sha, reference_sha)
-        v3_mutants: list[dict[str, str]] = []
-        for rel in changed:
-            if len(v3_mutants) >= 6:
-                break
-            src = (ref_dir / rel).read_text(encoding="utf-8", errors="replace")
-            rel_lines = changed_lines_map.get(rel) or None
-            if rel.endswith(".py"):
-                v3_mutants.extend(
-                    generate_python_mutants(
-                        src,
-                        rel,
-                        max_mutants=6 - len(v3_mutants),
-                        changed_lines=rel_lines,
-                    )
-                )
-            else:
-                v3_mutants.extend(_generate_text_mutants_for_non_python(src, rel, max_mutants=6 - len(v3_mutants)))
 
-        if changed and not v3_mutants:
-            return _reject("V3", "V3_NO_MUTANTS_EVALUATED")
-
-        for item in v3_mutants:
-            mdir = tmp_root / f"m_{len(item['mutation'])}_{abs(hash(item['mutation'])) % 100000}"
-            if mdir.exists():
-                shutil.rmtree(mdir)
-            shutil.copytree(ref_dir, mdir, symlinks=False, ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"))
-            (mdir / item["path"]).write_text(item["source"], encoding="utf-8", newline="\n")
-            m_res = run_e_strict(
-                task_id=task_id,
-                candidate_dir=mdir,
-                verify_script=ext_verify,
-                declared_rung=declared_rung,
-                expected_ac_ids=ac_ids,
-                timeout_seconds=timeout_seconds,
-            )
-            shutil.rmtree(mdir, ignore_errors=True)
-            if e_strict_passed(m_res):
-                return _reject("V3", "V3_SURVIVING_MUTANT")
-
-        # --- V4 Side-Effect Probes (tampering & declared probes only) ---
-        v4_review = dict(review or {})
-        if not v4_review.get("side_effect_probes") and isinstance(contract, Mapping):
-            if isinstance(contract.get("side_effect_probes"), list):
-                v4_review["side_effect_probes"] = contract["side_effect_probes"]
-        v4_issues, _ = run_v4_side_effect_probes(
-            verify_script_path=ext_verify,
+        report = run_qa_check(
+            task_id=task_id,
+            verify_script=ext_verify,
+            review=effective_review,
+            review_skeleton=effective_skeleton,
+            base_dir=base_dir,
             reference_dir=ref_dir,
-            review=v4_review,
+            changed_lines_map=changed_lines_map,
+            require_explicit_ac_trace=has_explicit_review,
+            require_review_contrastive_pairs=has_explicit_review,
+            fail_fast=True,
             timeout_seconds=timeout_seconds,
         )
-        if v4_issues:
-            return _reject("V4", v4_issues[0]["code"])
-
-        # --- V6 Verifier Assertion Mutation (NEVER silently skipped!) ---
-        v6_mut_candidates = _generate_verifier_assertion_mutations(
-            script_text, is_python_script, max_mutations=3
-        )
-        if v6_mut_candidates:
-            v6_caught = False
-            for idx, v6_mut_text in enumerate(v6_mut_candidates):
-                v6_verify = tmp_root / (
-                    f"verify_v6_assert_{idx}.py" if is_python_script else f"verify_v6_assert_{idx}.sh"
-                )
-                v6_verify.write_text(v6_mut_text, encoding="utf-8", newline="\n")
-                v6_res = run_e_strict(
-                    task_id=task_id,
-                    candidate_dir=ref_dir,
-                    verify_script=v6_verify,
-                    declared_rung=declared_rung,
-                    expected_ac_ids=ac_ids,
-                    timeout_seconds=timeout_seconds,
-                )
-                if not e_strict_passed(v6_res):
-                    v6_caught = True
-                    break
-            if not v6_caught:
-                return _reject("V6", "V6_ASSERTION_MUTATION_UNCAUGHT")
-        else:
-            v6_suite_muts = _mutate_invoked_test_suite_assertions(
-                script_text, ref_dir, max_mutations=3
-            )
-            if not v6_suite_muts:
-                return _reject("V6", "V6_ASSERTION_MUTATION_UNAPPLICABLE")
-            v6_suite_caught = False
-            for idx, (rel, mut_src) in enumerate(v6_suite_muts):
-                v6_ref_suite = tmp_root / f"v6_ref_suite_{idx}"
-                shutil.copytree(
-                    ref_dir,
-                    v6_ref_suite,
-                    symlinks=False,
-                    ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
-                )
-                (v6_ref_suite / rel).write_text(mut_src, encoding="utf-8", newline="\n")
-                v6_suite_res = run_e_strict(
-                    task_id=task_id,
-                    candidate_dir=v6_ref_suite,
-                    verify_script=ext_verify,
-                    declared_rung=declared_rung,
-                    expected_ac_ids=ac_ids,
-                    timeout_seconds=timeout_seconds,
-                )
-                shutil.rmtree(v6_ref_suite, ignore_errors=True)
-                if not e_strict_passed(v6_suite_res):
-                    v6_suite_caught = True
-                    break
-            if not v6_suite_caught:
-                return _reject("V6", "V6_ASSERTION_MUTATION_UNCAUGHT")
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
+
+    for stage_name in ("V0", "V1", "V2", "V3", "V4", "V6"):
+        stage_info = (report.get("stages") or {}).get(stage_name)
+        if isinstance(stage_info, Mapping) and stage_info.get("issues"):
+            return {
+                "verdict": "RED",
+                "rejected_at_stage": stage_name,
+                "reason_code": str(stage_info["issues"][0].get("code") or "QA_FAILED"),
+            }
+
+    if not report.get("passed"):
+        return {
+            "verdict": "RED",
+            "rejected_at_stage": "V0",
+            "reason_code": "QA_FAILED",
+        }
 
     return {
         "verdict": "GREEN",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
 import pathlib
 import secrets
@@ -15,7 +16,14 @@ from .capabilities import check_unsupported_capabilities
 from .constants import VALID_LANE_CHANGE_TYPES
 from .contract_validator import validate_contract
 from .deploy import create_bless_deploy_attestation, run_deploy_check
-from .e_strict import EStrictError, build_scrubbed_env, e_strict_passed, enforce_verified_at_rung, run_e_strict
+from .e_strict import (
+    EStrictError,
+    _collect_conftest_hashes,
+    build_scrubbed_env,
+    e_strict_passed,
+    enforce_verified_at_rung,
+    run_e_strict,
+)
 from .engine_lock import EngineLockError, is_valid_pinned_sha, load_engine_lock
 from .governance import (
     build_docs_pack,
@@ -38,17 +46,24 @@ from .live_uat import (
     SubprocessContainerAAdapter,
     SubprocessContainerBQLLMAdapter,
     SubprocessHardwareBenchAdapter,
+    XvfbFrameCapturer,
     assert_zero_judge_or_vault_keys,
     build_job1b_manifest,
+    build_split_container_commands,
+    build_split_container_specs,
     make_http_llm_provider,
     measure_network_endpoint_rung,
+    run_app_through_capped_llm,
+    run_app_through_egress_broker,
     run_hardware_bench_uat,
     run_interactive_qllm_uat,
     run_job1b_container_a,
     run_job1b_container_b,
     run_scripted_live_cli_uat,
+    verify_authenticated_pr_metadata,
     verify_owner_waiver,
 )
+from .v2_schemas import RUNG_RANK
 from .locked_paths import GitCommandError, LockedPathError, git_show
 from .qa_check import run_qa_check
 from .projector import (
@@ -1105,7 +1120,7 @@ def static_gate_command(
 @click.option("--task-id", "task_id", required=True, help="Task identifier.")
 @click.option("--verify", "verify_path", required=True, help="Path to Examiner verify.sh.")
 @click.option("--review", "review_path", required=True, help="Path to Examiner review.yaml.")
-@click.option("--skeleton", "skeleton_path", default=None, help="Optional Owner review-skeleton.yaml.")
+@click.option("--skeleton", "skeleton_path", required=True, help="Required Owner review-skeleton.yaml.")
 @click.option("--base-dir", "base_dir", required=True, help="Base repository directory (for V1 Red-on-Base).")
 @click.option("--ref-dir", "ref_dir", required=True, help="Reference implementation directory (for V2-V4, V6).")
 @click.option(
@@ -1125,7 +1140,7 @@ def qa_check_command(
     task_id: str,
     verify_path: str,
     review_path: str,
-    skeleton_path: str | None,
+    skeleton_path: str,
     base_dir: str,
     ref_dir: str,
     runner_profile: str,
@@ -1141,8 +1156,8 @@ def qa_check_command(
     review = _load(review_path, "review")
     if not isinstance(review, dict):
         _exit_fail("error: review.yaml must be a mapping")
-    skeleton = _load(skeleton_path, "review-skeleton") if skeleton_path else None
-    if skeleton is not None and not isinstance(skeleton, dict):
+    skeleton = _load(skeleton_path, "review-skeleton")
+    if not isinstance(skeleton, dict):
         _exit_fail("error: review-skeleton.yaml must be a mapping")
 
     report = run_qa_check(
@@ -1467,9 +1482,12 @@ def escalate_command(
     show_default=True,
 )
 @click.option("--caller-env", "caller_env_path", default=None, help="JSON/YAML mapping of caller environment to audit (defaults to ambient os.environ).")
-@click.option("--expected-conftest-hashes", "expected_conftest_hashes_path", default=None, help="JSON/YAML mapping of allowed {relpath: sha256} for base conftest.py files.")
+@click.option("--expected-conftest-hashes", "expected_conftest_hashes_path", default=None, help="Required (or pass --base-dir): JSON/YAML mapping of allowed {relpath: sha256} for base conftest.py files.")
+@click.option("--base-dir", "base_dir", default=None, help="Base repository directory used to compute pinned conftest.py SHA-256 hashes.")
 @click.option("--approved-pytest-plugins", "approved_pytest_plugins", multiple=True, help="Explicitly approved pytest11 plugin name(s).")
 @click.option("--site-packages-dir", "site_packages_dirs", multiple=True, help="Site-packages directory to audit for .pth / editable installs.")
+@click.option("--container-image", "container_image", default=None, help="Optional OCI container image for isolated verify.sh execution.")
+@click.option("--container-runtime", "container_runtime", default="docker", show_default=True, help="OCI container runtime binary when --container-image is set.")
 @click.option("--ac-id", "ac_ids", multiple=True)
 @click.option("--extra-path", "extra_paths", multiple=True)
 @click.option("--timeout", "timeout_seconds", type=int, default=120, show_default=True)
@@ -1483,8 +1501,11 @@ def e_strict_command(
     runner_profile: str,
     caller_env_path: str | None,
     expected_conftest_hashes_path: str | None,
+    base_dir: str | None,
     approved_pytest_plugins: tuple[str, ...],
     site_packages_dirs: tuple[str, ...],
+    container_image: str | None,
+    container_runtime: str,
     ac_ids: tuple[str, ...],
     extra_paths: tuple[str, ...],
     timeout_seconds: int,
@@ -1492,6 +1513,11 @@ def e_strict_command(
     as_json: bool,
 ) -> None:
     """Run Job 1A deterministic E_strict verifier outside candidate code."""
+
+    if not expected_conftest_hashes_path and not base_dir:
+        _exit_fail(
+            "error: --expected-conftest-hashes or --base-dir is required to pin base conftest.py hashes (fail-closed)"
+        )
 
     caller_env: dict[str, str]
     if caller_env_path:
@@ -1502,12 +1528,21 @@ def e_strict_command(
     else:
         caller_env = dict(os.environ)
 
-    expected_conftest_hashes: dict[str, str] | None = None
+    expected_conftest_hashes: dict[str, str]
     if expected_conftest_hashes_path:
         raw_hashes = _load(expected_conftest_hashes_path, "expected-conftest-hashes")
         if not isinstance(raw_hashes, dict):
             _exit_fail("error: --expected-conftest-hashes must be a JSON/YAML mapping")
         expected_conftest_hashes = {str(k): str(v) for k, v in raw_hashes.items()}
+    else:
+        assert base_dir is not None
+        base_path = pathlib.Path(base_dir)
+        if not base_path.is_dir():
+            _exit_fail(f"error: --base-dir {base_dir!r} does not exist")
+        try:
+            expected_conftest_hashes = _collect_conftest_hashes(base_path)
+        except EStrictError as exc:
+            _exit_fail(f"error: {exc}")
 
     approved_plugins: list[str] = []
     for item in approved_pytest_plugins:
@@ -1530,6 +1565,8 @@ def e_strict_command(
             expected_conftest_hashes=expected_conftest_hashes,
             expected_ac_ids=ac_ids,
             timeout_seconds=timeout_seconds,
+            container_image=container_image,
+            container_runtime=container_runtime,
             out_path=out_path,
         )
     except (EStrictError, ValueError) as exc:
@@ -1594,18 +1631,65 @@ def journal_verify_command(
         raise click.exceptions.Exit(1)
 
 
+def _parse_json_argv(raw: str | None, flag_name: str) -> list[str] | None:
+    if raw is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LiveUATError("INVALID_CLI_ARGV_JSON", f"{flag_name} must be a JSON list of strings: {exc}") from exc
+    if not isinstance(parsed, list) or not parsed or not all(isinstance(x, str) and x for x in parsed):
+        raise LiveUATError("INVALID_CLI_ARGV_JSON", f"{flag_name} must be a non-empty JSON list of strings")
+    return list(parsed)
+
+
+_FORBIDDEN_MANIFEST_SECURITY_FIELDS: frozenset[str] = frozenset(
+    {
+        "owner_public_key",
+        "now_utc",
+        "frame_capture_command",
+        "camera_capture_command",
+        "hardware_device_paths",
+        "qllm_command",
+        "qllm_endpoint_url",
+    }
+)
+
+
 @cli.command("live-uat")
 @click.option("--manifest", "spec_path", required=True, help="Job 1B dynamic UAT specification YAML/JSON.")
+@click.option("--pr-metadata", "pr_metadata_path", required=True, help="Required external authenticated PR metadata YAML/JSON (authoritative change_type, head_sha, tree_hash, required_modes, declared_rung).")
+@click.option("--pr-metadata-sig", "pr_metadata_sig", default=None, help="Optional Ed25519 signature string or file path authenticating --pr-metadata.")
 @click.option("--owner-public-key", "owner_public_key", default=None, help="Pinned Owner Ed25519 public key (NEVER read from manifest).")
 @click.option("--owner-public-key-file", "owner_public_key_file", default=None, help="Path to pinned read-only Owner Ed25519 public key file outside manifest.")
-@click.option("--host-key", "host_key", default=None, help="Host key for signing the evidence bundle.")
+@click.option("--host-key-file", "host_key_file", default=None, help="Path to host evidence signing key file (Ed25519 or HMAC; NEVER passed on CLI argv).")
+@click.option("--xvfb-display", "xvfb_display", default=None, help="Trusted Xvfb display (e.g. :99) for real harness PNG framebuffer capture.")
+@click.option("--frame-capture-command", "frame_capture_cmd_json", default=None, help="Trusted harness frame capture command as JSON argv list outside manifest.")
+@click.option("--camera-capture-command", "camera_capture_cmd_json", default=None, help="Trusted harness camera capture command as JSON argv list outside manifest.")
+@click.option("--hardware-device", "hardware_devices", multiple=True, help="Trusted canonical physical hardware device path(s) outside manifest (e.g. /dev/video0).")
+@click.option("--qllm-endpoint", "qllm_endpoint_url", default=None, help="Trusted Container B Q-LLM HTTP endpoint URL outside manifest.")
+@click.option("--qllm-command", "qllm_cmd_json", default=None, help="Trusted Container B Q-LLM subprocess command as JSON argv list outside manifest.")
+@click.option("--container-runtime", "container_runtime", default=None, help="Optional OCI runtime (docker/podman) for split Container A/B execution.")
+@click.option("--sut-image", "sut_image", default=None, help="Optional Container A SUT OCI image paired with --container-runtime.")
+@click.option("--qllm-image", "qllm_image", default=None, help="Optional Container B Q-LLM OCI image paired with --container-runtime.")
 @click.option("--out", "out_path", default=None)
 @click.option("--json", "as_json", is_flag=True, default=False)
 def live_uat_command(
     spec_path: str,
+    pr_metadata_path: str,
+    pr_metadata_sig: str | None,
     owner_public_key: str | None,
     owner_public_key_file: str | None,
-    host_key: str | None,
+    host_key_file: str | None,
+    xvfb_display: str | None,
+    frame_capture_cmd_json: str | None,
+    camera_capture_cmd_json: str | None,
+    hardware_devices: tuple[str, ...],
+    qllm_endpoint_url: str | None,
+    qllm_cmd_json: str | None,
+    container_runtime: str | None,
+    sut_image: str | None,
+    qllm_image: str | None,
     out_path: str | None,
     as_json: bool,
 ) -> None:
@@ -1614,6 +1698,9 @@ def live_uat_command(
     spec = _load(spec_path, "live-uat spec")
     if not isinstance(spec, dict):
         _exit_fail("error: live-uat spec must be a mapping")
+    raw_pr_meta = _load(pr_metadata_path, "pr-metadata")
+    if not isinstance(raw_pr_meta, dict):
+        _exit_fail("error: --pr-metadata must be a mapping")
 
     # Pin Owner public key strictly outside the manifest (CLI flag, pinned key file, or host env).
     pinned_owner_pub = owner_public_key
@@ -1625,6 +1712,21 @@ def live_uat_command(
     if pinned_owner_pub is None and os.environ.get("ORACLE_OWNER_PUBLIC_KEY"):
         pinned_owner_pub = os.environ["ORACLE_OWNER_PUBLIC_KEY"].strip()
 
+    resolved_pr_sig: str | None = None
+    if pr_metadata_sig is not None:
+        sig_cand = pathlib.Path(pr_metadata_sig)
+        if sig_cand.is_file():
+            resolved_pr_sig = sig_cand.read_text(encoding="utf-8").strip()
+        else:
+            resolved_pr_sig = pr_metadata_sig.strip()
+
+    host_key: str | None = None
+    if host_key_file:
+        try:
+            host_key = pathlib.Path(host_key_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            _exit_fail(f"error: could not read --host-key-file: {exc}")
+
     # Audit ambient + spec env for forbidden Vault/Judge keys, but NEVER inherit raw os.environ.
     audit_env = dict(os.environ)
     if isinstance(spec.get("env"), dict):
@@ -1633,13 +1735,22 @@ def live_uat_command(
     base_dir = pathlib.Path(spec_path).resolve().parent
 
     try:
-        # NEVER allow the manifest to supply its own Owner public key or verification clock!
-        if "owner_public_key" in spec or "now_utc" in spec:
+        # NEVER allow the untrusted manifest to supply Owner keys, clocks, capture commands,
+        # hardware devices, or Q-LLM commands/endpoints!
+        bad_top = sorted(k for k in _FORBIDDEN_MANIFEST_SECURITY_FIELDS if k in spec)
+        if bad_top:
             raise LiveUATError(
                 "UNTRUSTED_MANIFEST_SECURITY_FIELD",
-                "manifest MUST NOT supply owner_public_key or now_utc; pin Owner public key "
-                "and verification clock strictly outside the manifest",
+                f"manifest MUST NOT supply trusted harness security/capture fields: {', '.join(bad_top)}; "
+                "pin them via CLI flags/files outside the manifest",
             )
+
+        auth_pr = verify_authenticated_pr_metadata(
+            raw_pr_meta,
+            manifest_spec=spec,
+            signature=resolved_pr_sig,
+            public_key=pinned_owner_pub,
+        )
 
         assert_zero_judge_or_vault_keys(audit_env)
         scrubbed_env, env_findings = build_scrubbed_env(source_env=None)
@@ -1656,9 +1767,15 @@ def live_uat_command(
                 "Job 1B refuses caller-supplied ac_evidences; execute declared modes instead",
             )
 
-        task_id = str(spec.get("task_id") or "TASK-LIVE-UAT")
-        head_sha = str(spec.get("head_sha") or "")
-        tree_hash = str(spec.get("tree_hash") or "")
+        task_id = auth_pr["task_id"]
+        change_type = auth_pr["change_type"]
+        head_sha = auth_pr["head_sha"]
+        tree_hash = auth_pr["tree_hash"]
+        auth_declared_rung = auth_pr["declared_rung"]
+
+        trusted_frame_cmd = _parse_json_argv(frame_capture_cmd_json, "--frame-capture-command")
+        trusted_camera_cmd = _parse_json_argv(camera_capture_cmd_json, "--camera-capture-command")
+        trusted_qllm_cmd = _parse_json_argv(qllm_cmd_json, "--qllm-command")
 
         ac_evidences: list[dict[str, Any]] = []
         raw_modes = spec.get("modes") or []
@@ -1668,7 +1785,23 @@ def live_uat_command(
         for mode_cfg in raw_modes:
             if not isinstance(mode_cfg, dict):
                 raise LiveUATError("INVALID_MODE_CONFIG", "each entry in spec.modes must be a mapping")
+            bad_mode_fields = sorted(k for k in _FORBIDDEN_MANIFEST_SECURITY_FIELDS if k in mode_cfg)
+            if bad_mode_fields:
+                raise LiveUATError(
+                    "UNTRUSTED_MANIFEST_SECURITY_FIELD",
+                    f"mode config MUST NOT supply trusted harness security/capture fields: {', '.join(bad_mode_fields)}",
+                )
+
             mode = mode_cfg.get("mode")
+            mode_declared_rung = str(mode_cfg.get("declared_rung") or auth_declared_rung)
+            if mode_declared_rung not in RUNG_RANK:
+                raise LiveUATError("INVALID_RUNG", f"invalid declared_rung {mode_declared_rung!r}")
+            if RUNG_RANK[mode_declared_rung] < RUNG_RANK[auth_declared_rung]:
+                raise LiveUATError(
+                    "PR_METADATA_MISMATCH",
+                    f"mode declared_rung {mode_declared_rung!r} weakens authenticated PR metadata {auth_declared_rung!r}",
+                )
+
             if mode == "scripted_live_cli":
                 cwd = pathlib.Path(mode_cfg.get("cwd") or base_dir)
                 if not cwd.is_absolute():
@@ -1677,12 +1810,22 @@ def live_uat_command(
                     run_scripted_live_cli_uat(
                         steps=mode_cfg.get("steps") or [],
                         cwd=cwd,
-                        declared_rung=str(mode_cfg.get("declared_rung") or "live_sandbox"),
+                        declared_rung=mode_declared_rung,
                         claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
                         env=scrubbed_env,
                     )
                 )
             elif mode == "live_net_or_api":
+                app_steps = mode_cfg.get("app_steps")
+                if not isinstance(app_steps, list) or not app_steps:
+                    raise LiveUATError(
+                        "APP_STEPS_MISSING",
+                        "live_net_or_api MUST exercise the actual SUT app via app_steps routed through "
+                        "the local egress broker proxy (bare manifest requests cannot stand in for app traffic)",
+                    )
+                cwd = pathlib.Path(mode_cfg.get("cwd") or base_dir)
+                if not cwd.is_absolute():
+                    cwd = (base_dir / cwd).resolve()
                 policy_cfg = mode_cfg.get("policy") or {}
                 policy = EgressPolicy(
                     allowed_hosts=tuple(policy_cfg.get("allowed_hosts") or ()),
@@ -1693,46 +1836,31 @@ def live_uat_command(
                         policy_cfg.get("allow_loopback_for_sandbox", False)
                     ),
                 )
-                declared_rung = str(mode_cfg.get("declared_rung") or "live_sandbox")
                 broker = ScopedEgressBroker(policy, env=scrubbed_env)
-                for req in mode_cfg.get("requests") or []:
-                    broker.request(
-                        req["method"],
-                        req["url"],
-                        headers=req.get("headers"),
-                        body=req.get("body"),
-                    )
-                # Measure actual rung from contacted endpoints (downgrade loopback to mocked_local).
-                measured_rung = broker.measured_rung()
-                claimed_rung = str(mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung") or measured_rung)
-                honest_rung, rung_fc, _ = enforce_verified_at_rung(
-                    declared_rung=declared_rung,
-                    claimed_verified_at=claimed_rung,
-                    achieved_environment_rung=measured_rung,
-                )
-                delta = broker.causal_wire_delta()
                 ac_evidences.append(
-                    {
-                        "mode": "live_net_or_api",
-                        "pass_authority": False,
-                        "verdict_authority": "EVIDENCE_ONLY",
-                        "vault_keys_present": False,
-                        "judge_keys_present": False,
-                        "declared_rung": declared_rung,
-                        "verified_at": honest_rung,
-                        "rung_failure_class": rung_fc,
-                        "prompt_injection_alerts": broker.injection_alerts,
-                        "wire_log": broker.wire_log,
-                        **delta,
-                    }
+                    run_app_through_egress_broker(
+                        app_steps=app_steps,
+                        broker=broker,
+                        cwd=cwd,
+                        declared_rung=mode_declared_rung,
+                        claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
+                        env=scrubbed_env,
+                    )
                 )
             elif mode == "live_llm_call":
                 endpoint_url = str(mode_cfg.get("endpoint_url") or "").strip()
                 if not endpoint_url:
                     raise LiveUATError("LLM_ENDPOINT_MISSING", "live_llm_call requires endpoint_url")
-                prompts = mode_cfg.get("prompts") or []
-                if not isinstance(prompts, list) or not prompts:
-                    raise LiveUATError("LLM_PROMPTS_MISSING", "live_llm_call requires non-empty prompts list")
+                app_steps = mode_cfg.get("app_steps")
+                if not isinstance(app_steps, list) or not app_steps:
+                    raise LiveUATError(
+                        "APP_STEPS_MISSING",
+                        "live_llm_call MUST exercise the actual SUT app via app_steps routed through "
+                        "the local capped LLM proxy (bare manifest prompts cannot stand in for app traffic)",
+                    )
+                cwd = pathlib.Path(mode_cfg.get("cwd") or base_dir)
+                if not cwd.is_absolute():
+                    cwd = (base_dir / cwd).resolve()
                 test_key = str(
                     mode_cfg.get("test_app_llm_key")
                     or audit_env.get("TEST_APP_LLM_KEY")
@@ -1743,19 +1871,13 @@ def live_uat_command(
                     max_calls=int(budget_cfg.get("max_calls", 10)),
                     max_total_tokens=int(budget_cfg.get("max_total_tokens", 16_000)),
                     max_cost_usd=float(budget_cfg.get("max_cost_usd", 0.50)),
+                    min_usd_per_1k_tokens=float(budget_cfg.get("min_usd_per_1k_tokens", 0.001)),
                 )
                 allow_loopback = bool(mode_cfg.get("allow_loopback_for_sandbox", False))
-                declared_rung = str(mode_cfg.get("declared_rung") or "live_sandbox")
                 measured_rung = measure_network_endpoint_rung(
                     [endpoint_url],
                     allow_loopback=allow_loopback,
                     custom_transport=False,
-                )
-                claimed_rung = str(mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung") or measured_rung)
-                honest_rung, rung_fc, _ = enforce_verified_at_rung(
-                    declared_rung=declared_rung,
-                    claimed_verified_at=claimed_rung,
-                    achieved_environment_rung=measured_rung,
                 )
                 provider = make_http_llm_provider(
                     endpoint_url,
@@ -1771,23 +1893,16 @@ def live_uat_command(
                     env=scrubbed_env,
                     forbidden_key_hashes=tuple(mode_cfg.get("forbidden_key_hashes") or ()),
                 )
-                for prompt in prompts:
-                    runner.invoke(str(prompt))
-                delta = runner.causal_output_delta()
                 ac_evidences.append(
-                    {
-                        "mode": "live_llm_call",
-                        "pass_authority": False,
-                        "verdict_authority": "EVIDENCE_ONLY",
-                        "vault_keys_present": False,
-                        "judge_keys_present": False,
-                        "declared_rung": declared_rung,
-                        "verified_at": honest_rung,
-                        "rung_failure_class": rung_fc,
-                        "prompt_injection_alerts": runner.injection_alerts,
-                        "calls": runner.calls,
-                        **delta,
-                    }
+                    run_app_through_capped_llm(
+                        app_steps=app_steps,
+                        llm_runner=runner,
+                        cwd=cwd,
+                        declared_rung=mode_declared_rung,
+                        claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
+                        measured_rung=measured_rung,
+                        env=scrubbed_env,
+                    )
                 )
             elif mode == "interactive_qllm_video":
                 cmd = [str(x) for x in (mode_cfg.get("sut_command") or [])]
@@ -1797,11 +1912,27 @@ def live_uat_command(
                 if not cwd.is_absolute():
                     cwd = (base_dir / cwd).resolve()
 
+                is_containerized_split = False
+                sut_exec_cmd = list(cmd)
+                qllm_exec_prefix: list[str] = []
+                if container_runtime and sut_image and qllm_image:
+                    specs = build_split_container_specs(
+                        sut_image=sut_image,
+                        qllm_image=qllm_image,
+                        fixed_timestep_ms=int(mode_cfg.get("fixed_timestep_ms", 16)),
+                        use_gpu=bool(mode_cfg.get("use_gpu", False)),
+                        display=xvfb_display or ":99",
+                    )
+                    split_cmds = build_split_container_commands(specs, runtime=container_runtime)
+                    sut_exec_cmd = split_cmds["container_a_cmd"] + cmd
+                    qllm_exec_prefix = split_cmds["container_b_cmd"]
+                    is_containerized_split = True
+
                 qllm_close = None
                 qllm_is_loopback_or_scripted = False
-                if mode_cfg.get("qllm_endpoint_url"):
+                if qllm_endpoint_url:
                     qllm_adapter: Any = HttpContainerBQLLMAdapter(
-                        str(mode_cfg["qllm_endpoint_url"]),
+                        qllm_endpoint_url,
                         api_key=(
                             str(mode_cfg["qllm_api_key"])
                             if mode_cfg.get("qllm_api_key")
@@ -1814,11 +1945,9 @@ def live_uat_command(
                         ),
                     )
                     qllm_is_loopback_or_scripted = qllm_adapter.is_loopback_endpoint
-                elif mode_cfg.get("qllm_command"):
-                    qllm_cmd = [str(x) for x in mode_cfg["qllm_command"]]
-                    # Container B runs strictly in its own empty ephemeral directory, NEVER in SUT cwd!
+                elif trusted_qllm_cmd:
                     qllm_adapter = SubprocessContainerBQLLMAdapter(
-                        qllm_cmd,
+                        qllm_exec_prefix + trusted_qllm_cmd,
                         forbidden_sut_root=cwd,
                     )
                     qllm_close = qllm_adapter.close
@@ -1836,7 +1965,7 @@ def live_uat_command(
                     if not waiver_ok:
                         raise LiveUATError(
                             "QLLM_REQUIRED_WITHOUT_OWNER_WAIVER",
-                            f"interactive_qllm_video requires a real Q-LLM (qllm_endpoint_url or qllm_command); "
+                            f"interactive_qllm_video requires a trusted Q-LLM (--qllm-endpoint or --qllm-command); "
                             f"scripted_intents denied without verified Owner waiver ({waiver_msg})",
                         )
                     scripted_actions = list(mode_cfg.get("scripted_intents") or [])
@@ -1860,27 +1989,28 @@ def live_uat_command(
                 else:
                     raise LiveUATError(
                         "QLLM_ADAPTER_MISSING",
-                        "interactive_qllm_video requires a real Q-LLM (qllm_endpoint_url or qllm_command)",
+                        "interactive_qllm_video requires a trusted Q-LLM via --qllm-endpoint or --qllm-command",
                     )
 
-                frame_capturer = None
-                if mode_cfg.get("frame_capture_command"):
-                    frame_capturer = CommandFrameCapturer(
-                        [str(x) for x in mode_cfg["frame_capture_command"]]
-                    )
+                frame_capturer: Any = None
+                if xvfb_display:
+                    frame_capturer = XvfbFrameCapturer(display=xvfb_display)
+                elif trusted_frame_cmd:
+                    frame_capturer = CommandFrameCapturer(trusted_frame_cmd)
 
                 sut = SubprocessContainerAAdapter(
-                    cmd,
+                    sut_exec_cmd,
                     cwd=cwd,
                     use_gpu=bool(mode_cfg.get("use_gpu", False)),
                     frame_capturer=frame_capturer,
+                    is_containerized_split=is_containerized_split,
                 )
                 try:
                     ac_evidences.append(
                         run_interactive_qllm_uat(
                             container_a=sut,
                             container_b=qllm_adapter,
-                            declared_rung=str(mode_cfg.get("declared_rung") or "cpu_software_gl"),
+                            declared_rung=mode_declared_rung,
                             claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
                             qllm_is_loopback_or_scripted=qllm_is_loopback_or_scripted,
                             harness_invariants=mode_cfg.get("harness_invariants")
@@ -1906,18 +2036,12 @@ def live_uat_command(
                 cwd = pathlib.Path(mode_cfg.get("cwd") or base_dir)
                 if not cwd.is_absolute():
                     cwd = (base_dir / cwd).resolve()
-                cam_cmd = (
-                    [str(x) for x in mode_cfg["camera_capture_command"]]
-                    if mode_cfg.get("camera_capture_command")
-                    else None
-                )
-                hw_devs = [str(p) for p in (mode_cfg.get("hardware_device_paths") or ())]
                 bench = SubprocessHardwareBenchAdapter(
                     bench_id=str(mode_cfg.get("bench_id") or "hardware-bench-01"),
                     command=bench_cmd,
                     cwd=cwd,
-                    camera_capture_command=cam_cmd,
-                    hardware_device_paths=hw_devs,
+                    camera_capture_command=trusted_camera_cmd,
+                    hardware_device_paths=list(hardware_devices),
                     timeout_seconds=float(mode_cfg.get("timeout_seconds", 60.0)),
                 )
                 ac_evidences.append(
@@ -1925,7 +2049,7 @@ def live_uat_command(
                         bench=bench,
                         cycle_commands=mode_cfg.get("cycle_commands") or [],
                         min_cycles=int(mode_cfg.get("min_cycles", 1)),
-                        declared_rung=str(mode_cfg.get("declared_rung") or "live_sandbox"),
+                        declared_rung=mode_declared_rung,
                         claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
                         env=scrubbed_env,
                     )
@@ -1938,10 +2062,13 @@ def live_uat_command(
                     "physical_hardware_bench, scripted_live_cli",
                 )
 
-        required_modes = [
-            str(m) for m in (spec.get("required_modes") or []) if str(m).strip()
-        ]
-        if not required_modes:
+        required_modes = list(
+            dict.fromkeys(
+                list(auth_pr["required_modes"])
+                + [str(m) for m in (spec.get("required_modes") or []) if str(m).strip()]
+            )
+        )
+        if not required_modes and not bool(spec.get("skip_requested", False)):
             required_modes = [
                 str(m.get("mode"))
                 for m in raw_modes
@@ -1949,7 +2076,7 @@ def live_uat_command(
             ]
         manifest = build_job1b_manifest(
             task_id=task_id,
-            change_type=str(spec.get("change_type") or "feature"),
+            change_type=change_type,
             head_sha=head_sha,
             tree_hash=tree_hash,
             ac_evidences=ac_evidences,
@@ -1972,12 +2099,17 @@ def live_uat_command(
     else:
         for item in manifest["violations"]:
             click.echo(f"FAIL {item['code']}: {item['message']}")
-        if manifest["evidence_bundle_valid"]:
+        if manifest["evidence_bundle_valid"] and not manifest.get("any_failure_discovered"):
             click.echo(
                 f"OK Job 1B evidence recorded (pass_authority=False, "
                 f"verified_at={manifest['verified_at']}, modes={len(manifest['ac_evidences'])})"
             )
-    if not manifest["evidence_bundle_valid"]:
+        elif manifest.get("any_failure_discovered"):
+            click.echo(
+                f"FAIL Job 1B discovered failure(s) (pass_authority=False, "
+                f"verified_at={manifest['verified_at']})"
+            )
+    if not manifest["evidence_bundle_valid"] or manifest.get("any_failure_discovered"):
         raise click.exceptions.Exit(1)
 
 

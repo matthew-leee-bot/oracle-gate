@@ -29,6 +29,7 @@ import datetime as _dt
 import hashlib
 import hmac
 import http.client
+import http.server
 import ipaddress
 import json
 import os
@@ -36,10 +37,13 @@ import pathlib
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
+import zlib
 from html.parser import HTMLParser
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -431,16 +435,204 @@ def measure_network_endpoint_rung(
     return "live_sandbox"
 
 
+VALID_CHANGE_TYPES: tuple[str, ...] = (
+    "feature",
+    "bugfix",
+    "refactor",
+    "docs_only",
+    "bootstrap",
+)
+
+REAL_HARDWARE_DEVICE_RE = re.compile(
+    r"^/dev/(?:video\d+|ttyUSB\d+|ttyACM\d+|spidev\d+\.\d+|i2c-\d+|hidraw\d+|gpiochip\d+)$"
+)
+
+
+def validate_real_pixel_image(raw_bytes: bytes, *, min_width: int = 16, min_height: int = 16) -> dict[str, Any]:
+    """Verify ``raw_bytes`` is a genuine encoded pixel image (PNG, P6 PPM, JPEG, or BMP).
+
+    Rejects fake ASCII step-counter payloads and stub strings with
+    ``INVALID_FRAME_PIXEL_FORMAT``.
+    """
+
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) < 24:
+        raise LiveUATError(
+            "INVALID_FRAME_PIXEL_FORMAT",
+            "captured frame is too small to be a real pixel image",
+        )
+    data = bytes(raw_bytes)
+
+    # 1. PNG (\x89PNG\r\n\x1a\n + valid IHDR chunk CRC + IDAT + IEND)
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 33:
+        chunk_len = struct.unpack(">I", data[8:12])[0]
+        chunk_type = data[12:16]
+        if chunk_type != b"IHDR" or chunk_len != 13 or len(data) < 33:
+            raise LiveUATError("INVALID_FRAME_PIXEL_FORMAT", "malformed PNG IHDR header")
+        ihdr_body = data[16:29]
+        ihdr_crc = struct.unpack(">I", data[29:33])[0]
+        if (zlib.crc32(chunk_type + ihdr_body) & 0xFFFFFFFF) != ihdr_crc:
+            raise LiveUATError("INVALID_FRAME_PIXEL_FORMAT", "PNG IHDR CRC mismatch")
+        width, height = struct.unpack(">II", ihdr_body[:8])
+        if width < min_width or height < min_height:
+            raise LiveUATError(
+                "INVALID_FRAME_PIXEL_FORMAT",
+                f"PNG dimensions {width}x{height} below minimum {min_width}x{min_height}",
+            )
+        if b"IDAT" not in data[33:] or b"IEND" not in data[33:]:
+            raise LiveUATError("INVALID_FRAME_PIXEL_FORMAT", "PNG missing IDAT or IEND chunk")
+        return {"format": "png", "width": width, "height": height, "bytes": len(data)}
+
+    # 2. Binary PPM (P6\n<width> <height>\n<maxval>\n<W*H*3 RGB pixel bytes>)
+    if data.startswith(b"P6"):
+        m = re.match(rb"^P6[\s#][^\n]*?(?:\n#[^\n]*)*\s*(\d+)\s+(\d+)\s+(\d+)\s", data)
+        if not m:
+            m = re.match(rb"^P6\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
+        if not m:
+            raise LiveUATError("INVALID_FRAME_PIXEL_FORMAT", "malformed P6 PPM header")
+        width = int(m.group(1))
+        height = int(m.group(2))
+        maxval = int(m.group(3))
+        if width < min_width or height < min_height or maxval <= 0 or maxval > 65535:
+            raise LiveUATError(
+                "INVALID_FRAME_PIXEL_FORMAT",
+                f"invalid PPM header {width}x{height} maxval={maxval}",
+            )
+        bytes_per_sample = 1 if maxval < 256 else 2
+        expected_pixels = width * height * 3 * bytes_per_sample
+        actual_pixels = len(data) - m.end()
+        if actual_pixels < expected_pixels:
+            raise LiveUATError(
+                "INVALID_FRAME_PIXEL_FORMAT",
+                f"PPM pixel payload truncated ({actual_pixels} < {expected_pixels} bytes)",
+            )
+        return {"format": "ppm", "width": width, "height": height, "bytes": len(data)}
+
+    # 3. JPEG (SOI \xff\xd8 ... EOI \xff\xd9)
+    if data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9") and len(data) >= 64:
+        return {"format": "jpeg", "width": None, "height": None, "bytes": len(data)}
+
+    # 4. BMP (BM header with width/height >= min_width x min_height)
+    if data.startswith(b"BM") and len(data) >= 54:
+        width = abs(struct.unpack("<i", data[18:22])[0])
+        height = abs(struct.unpack("<i", data[22:26])[0])
+        if width >= min_width and height >= min_height and len(data) >= 54 + width * height:
+            return {"format": "bmp", "width": width, "height": height, "bytes": len(data)}
+
+    raise LiveUATError(
+        "INVALID_FRAME_PIXEL_FORMAT",
+        "frame bytes are not a recognized real pixel image (PNG, binary P6 PPM, JPEG, or BMP)",
+    )
+
+
+def verify_authenticated_pr_metadata(
+    pr_metadata: Mapping[str, Any],
+    *,
+    manifest_spec: Mapping[str, Any] | None = None,
+    signature: str | None = None,
+    public_key: str | bytes | None = None,
+) -> dict[str, Any]:
+    """Validate authoritative PR metadata pinned strictly outside the Job 1B manifest."""
+
+    if not isinstance(pr_metadata, Mapping):
+        raise LiveUATError("PR_METADATA_INVALID", "PR metadata must be a mapping")
+    if signature is not None:
+        if public_key is None:
+            raise LiveUATError(
+                "PR_METADATA_KEY_MISSING",
+                "PR metadata signature provided without pinned public key",
+            )
+        unsigned = {k: v for k, v in pr_metadata.items() if k != "signature"}
+        msg = canonical_json(unsigned).encode("utf-8")
+        if not ed25519_verify(public_key, msg, signature):
+            raise LiveUATError(
+                "PR_METADATA_SIGNATURE_INVALID",
+                "authenticated PR metadata Ed25519 signature verification failed",
+            )
+
+    change_type = pr_metadata.get("change_type")
+    if not isinstance(change_type, str) or change_type not in VALID_CHANGE_TYPES:
+        raise LiveUATError(
+            "INVALID_CHANGE_TYPE",
+            f"PR metadata change_type {change_type!r} must be one of {VALID_CHANGE_TYPES}",
+        )
+    task_id = str(pr_metadata.get("task_id") or "").strip()
+    head_sha = str(pr_metadata.get("head_sha") or "").strip()
+    tree_hash = str(pr_metadata.get("tree_hash") or "").strip()
+    if not task_id:
+        raise LiveUATError("PR_METADATA_INVALID", "PR metadata missing task_id")
+    if not _is_real_sha40(head_sha) or not _is_real_sha40(tree_hash):
+        raise LiveUATError("PR_METADATA_INVALID", "PR metadata requires real non-zero 40-hex head_sha and tree_hash")
+
+    raw_modes = pr_metadata.get("required_modes")
+    if raw_modes is None:
+        req_modes: list[str] = []
+    elif isinstance(raw_modes, list) and all(isinstance(m, str) and m in JOB1B_MODES for m in raw_modes):
+        req_modes = list(dict.fromkeys(raw_modes))
+    else:
+        raise LiveUATError("PR_METADATA_INVALID", "PR metadata required_modes must be a list of valid Job 1B modes")
+
+    declared_rung = str(pr_metadata.get("declared_rung") or "mocked_local")
+    if declared_rung not in RUNG_RANK:
+        raise LiveUATError("PR_METADATA_INVALID", f"invalid PR metadata declared_rung {declared_rung!r}")
+
+    if isinstance(manifest_spec, Mapping):
+        m_ct = manifest_spec.get("change_type")
+        if m_ct is not None and m_ct != change_type:
+            raise LiveUATError(
+                "PR_METADATA_MISMATCH",
+                f"manifest change_type {m_ct!r} disagrees with authenticated PR metadata {change_type!r}",
+            )
+        for field_name, auth_val in (("task_id", task_id), ("head_sha", head_sha), ("tree_hash", tree_hash)):
+            m_val = manifest_spec.get(field_name)
+            if m_val is not None and str(m_val).strip() != auth_val:
+                raise LiveUATError(
+                    "PR_METADATA_MISMATCH",
+                    f"manifest {field_name}={m_val!r} disagrees with authenticated PR metadata {auth_val!r}",
+                )
+        m_modes = manifest_spec.get("required_modes")
+        if isinstance(m_modes, list) and not set(req_modes).issubset(set(m_modes)):
+            raise LiveUATError(
+                "PR_METADATA_MISMATCH",
+                "manifest required_modes cannot drop modes required by authenticated PR metadata",
+            )
+        m_rung = manifest_spec.get("declared_rung")
+        if isinstance(m_rung, str) and m_rung in RUNG_RANK and RUNG_RANK[m_rung] < RUNG_RANK[declared_rung]:
+            raise LiveUATError(
+                "PR_METADATA_MISMATCH",
+                f"manifest declared_rung {m_rung!r} weakens authenticated PR metadata {declared_rung!r}",
+            )
+
+    return {
+        "task_id": task_id,
+        "change_type": change_type,
+        "head_sha": head_sha,
+        "tree_hash": tree_hash,
+        "required_modes": req_modes,
+        "declared_rung": declared_rung,
+    }
+
+
 def measure_interactive_rung(
     *,
     container_a_has_harness_capture: bool,
+    has_real_xvfb_or_gpu_capture: bool = False,
+    is_containerized_split: bool = False,
     use_gpu: bool = False,
     qllm_is_loopback_or_scripted: bool = False,
     capabilities: Mapping[str, Any] | None = None,
 ) -> str:
-    """Measure the honest ``verified_at`` rung for interactive Q-LLM runs."""
+    """Measure the honest ``verified_at`` rung for interactive Q-LLM runs.
 
-    if not container_a_has_harness_capture or qllm_is_loopback_or_scripted:
+    Uncontainerized host-subprocess runs or synthetic non-Xvfb frame commands
+    ALWAYS report ``mocked_local`` honestly.
+    """
+
+    if (
+        not container_a_has_harness_capture
+        or not has_real_xvfb_or_gpu_capture
+        or not is_containerized_split
+        or qllm_is_loopback_or_scripted
+    ):
         return "mocked_local"
     caps = dict(capabilities) if capabilities is not None else probe_host_capabilities()
     if use_gpu and caps.get("has_real_gpu") is True:
@@ -453,20 +645,28 @@ def measure_hardware_bench_rung(
     has_independent_camera_capture: bool,
     hardware_device_paths: Sequence[str] = (),
 ) -> str:
-    """Measure honest rung for Stage 4 hardware bench runs (never trust mock scripts as live)."""
+    """Measure honest rung for Stage 4 hardware bench runs.
+
+    Strictly allowlists canonical physical hardware device nodes (video, ttyUSB,
+    ttyACM, spidev, i2c, hidraw, gpiochip) and NEVER accepts pseudo-devices like
+    ``/dev/null`` or symlinks to them.
+    """
 
     if not has_independent_camera_capture:
         return "mocked_local"
-    # Verify real physical device node(s) exist on host (character/block device, not regular file).
     candidate_devs: list[pathlib.Path] = [pathlib.Path(p) for p in hardware_device_paths if str(p).strip()]
     if not candidate_devs:
         dev_root = pathlib.Path("/dev")
         if dev_root.is_dir():
-            for pattern in ("video*", "ttyUSB*", "ttyACM*", "spidev*", "i2c-*"):
+            for pattern in ("video*", "ttyUSB*", "ttyACM*", "spidev*", "i2c-*", "hidraw*", "gpiochip*"):
                 candidate_devs.extend(sorted(dev_root.glob(pattern)))
     for dev in candidate_devs:
         try:
-            if dev.is_char_device() or dev.is_block_device():
+            canonical = os.path.realpath(str(dev))
+            if not REAL_HARDWARE_DEVICE_RE.fullmatch(canonical):
+                continue
+            real_p = pathlib.Path(canonical)
+            if real_p.is_char_device():
                 return "live_sandbox"
         except OSError:
             continue
@@ -684,6 +884,172 @@ class ScopedEgressBroker:
         }
 
 
+class LocalEgressBrokerProxy:
+    """Real localhost HTTP proxy routing actual SUT app traffic through ``ScopedEgressBroker``."""
+
+    def __init__(self, broker: ScopedEgressBroker) -> None:
+        self.broker = broker
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    def __enter__(self) -> "LocalEgressBrokerProxy":
+        broker = self.broker
+
+        class _ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def _handle(self, method: str) -> None:
+                target_url = self.headers.get("X-Oracle-Target-URL") or self.path
+                if not target_url.startswith(("http://", "https://")):
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"proxy requires absolute target URL or X-Oracle-Target-URL header")
+                    return
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = self.rfile.read(length) if length > 0 else None
+                fwd_headers = {
+                    k: v
+                    for k, v in self.headers.items()
+                    if k.lower() not in {"host", "proxy-connection", "x-oracle-target-url", "content-length"}
+                }
+                try:
+                    res = broker.request(method, target_url, headers=fwd_headers, body=body)
+                except LiveUATError as exc:
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": exc.code, "message": exc.message}).encode("utf-8"))
+                    return
+                payload = str(res.get("body_text", "")).encode("utf-8")
+                self.send_response(int(res["status_code"]))
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._handle("GET")
+
+            def do_POST(self) -> None:  # noqa: N802
+                self._handle("POST")
+
+            def do_PUT(self) -> None:  # noqa: N802
+                self._handle("PUT")
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                self._handle("DELETE")
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProxyHandler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def proxy_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+def run_app_through_egress_broker(
+    *,
+    app_steps: Sequence[Mapping[str, Any]],
+    broker: ScopedEgressBroker,
+    cwd: str | pathlib.Path,
+    declared_rung: str = "live_sandbox",
+    claimed_rung: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Execute actual SUT app steps with outbound HTTP routed through ``LocalEgressBrokerProxy``."""
+
+    if not app_steps:
+        raise LiveUATError("APP_STEPS_MISSING", "live_net_or_api requires non-empty app_steps exercising the SUT")
+    scrubbed, findings = build_scrubbed_env(source_env=env)
+    if findings:
+        raise LiveUATError("EGRESS_APP_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
+    assert_zero_judge_or_vault_keys(scrubbed)
+
+    step_records: list[dict[str, Any]] = []
+    app_outputs: set[str] = set()
+    app_inputs: set[str] = set()
+    all_ok = True
+
+    with LocalEgressBrokerProxy(broker) as proxy:
+        run_env = dict(scrubbed)
+        run_env["HTTP_PROXY"] = proxy.proxy_url
+        run_env["HTTPS_PROXY"] = proxy.proxy_url
+        run_env["ORACLE_EGRESS_BROKER_URL"] = proxy.proxy_url
+        for idx, step in enumerate(app_steps, start=1):
+            argv = [str(a) for a in (step.get("argv") or [])]
+            if not argv:
+                raise LiveUATError("INVALID_APP_STEP", f"app_steps[{idx}] missing argv")
+            stdin_text = str(step.get("stdin", ""))
+            timeout = float(step.get("timeout_seconds", 30.0))
+            proc = subprocess.run(
+                argv,
+                input=stdin_text,
+                cwd=str(cwd),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode != 0:
+                all_ok = False
+            in_sig = canonical_sha256({"argv": argv, "stdin": stdin_text})
+            out_sig = sha256_text(proc.stdout)
+            app_inputs.add(in_sig)
+            app_outputs.add(out_sig)
+            step_records.append(
+                {
+                    "step": idx,
+                    "argv": argv,
+                    "exit_code": proc.returncode,
+                    "stdout_sha256": out_sig,
+                    "stderr_sha256": sha256_text(proc.stderr),
+                }
+            )
+
+    measured_rung = broker.measured_rung()
+    honest_rung, rung_fc, _ = enforce_verified_at_rung(
+        declared_rung=declared_rung,
+        claimed_verified_at=claimed_rung or measured_rung,
+        achieved_environment_rung=measured_rung,
+    )
+    delta = broker.causal_wire_delta()
+    causal_ok = bool(
+        all_ok
+        and delta["causal_delta_observed"]
+        and len(app_inputs) >= 2
+        and len(app_outputs) >= 2
+    )
+    return {
+        "mode": "live_net_or_api",
+        "pass_authority": False,
+        "verdict_authority": "EVIDENCE_ONLY",
+        "vault_keys_present": False,
+        "judge_keys_present": False,
+        "app_exercised": True,
+        "declared_rung": declared_rung,
+        "verified_at": honest_rung,
+        "rung_failure_class": rung_fc,
+        "prompt_injection_alerts": broker.injection_alerts,
+        "wire_log": broker.wire_log,
+        "app_steps": step_records,
+        "failure_discovered": not all_ok,
+        **delta,
+        "causal_delta_observed": causal_ok,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Mode (b): Capped TEST_APP_LLM_KEY Injection (live_llm_call)
 # ---------------------------------------------------------------------------
@@ -694,6 +1060,7 @@ class LLMBudgetCap:
     max_calls: int = 10
     max_total_tokens: int = 16_000
     max_cost_usd: float = 0.50
+    min_usd_per_1k_tokens: float = 0.001
 
 
 LLMProviderFn = Callable[[str, str], Mapping[str, Any]]
@@ -846,8 +1213,14 @@ class CappedLLMRunner:
 
         raw = self._provider(self._key, prompt)
         response_text = str(raw.get("text", ""))
-        tokens = int(raw.get("tokens", max(1, (len(prompt) + len(response_text)) // 4)))
-        cost = float(raw.get("cost_usd", 0.0))
+        # Independent harness-side token and cost lower bounds prevent an untrusted
+        # endpoint from reporting 0 tokens / $0.00 to evade budget caps.
+        est_tokens = max(1, (len(prompt) + len(response_text) + 3) // 4)
+        reported_tokens = int(raw.get("tokens", est_tokens))
+        tokens = max(reported_tokens, est_tokens)
+        min_cost = round((tokens / 1000.0) * self.budget.min_usd_per_1k_tokens, 6)
+        reported_cost = float(raw.get("cost_usd", 0.0))
+        cost = max(reported_cost, min_cost)
 
         if self.tokens_used + tokens > self.budget.max_total_tokens:
             raise LiveUATError(
@@ -901,6 +1274,159 @@ class CappedLLMRunner:
             "distinct_responses": len(distinct_responses),
             "transcript_sha256": canonical_sha256(self.calls),
         }
+
+
+class LocalCappedLLMProxy:
+    """Real localhost HTTP LLM proxy routing actual SUT app AI calls through ``CappedLLMRunner``."""
+
+    def __init__(self, llm_runner: CappedLLMRunner) -> None:
+        self.llm_runner = llm_runner
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    def __enter__(self) -> "LocalCappedLLMProxy":
+        runner = self.llm_runner
+
+        class _LLMProxyHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                raw = self.rfile.read(length).decode("utf-8", "replace") if length > 0 else "{}"
+                try:
+                    req = json.loads(raw) if raw else {}
+                except json.JSONDecodeError:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"invalid JSON")
+                    return
+                prompt = str(req.get("prompt") or "")
+                if not prompt and isinstance(req.get("messages"), list):
+                    prompt = "\n".join(str(m.get("content", "")) for m in req["messages"] if isinstance(m, Mapping))
+                try:
+                    res = runner.invoke(prompt)
+                except LiveUATError as exc:
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": exc.code, "message": exc.message}).encode("utf-8"))
+                    return
+                body = json.dumps(
+                    {"text": res["response_text"], "tokens": res["tokens"], "cost_usd": res["cost_usd"]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LLMProxyHandler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def proxy_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}/v1/llm"
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+def run_app_through_capped_llm(
+    *,
+    app_steps: Sequence[Mapping[str, Any]],
+    llm_runner: CappedLLMRunner,
+    cwd: str | pathlib.Path,
+    declared_rung: str = "live_sandbox",
+    claimed_rung: str | None = None,
+    measured_rung: str = "mocked_local",
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Execute actual SUT app steps routing AI calls through ``LocalCappedLLMProxy``."""
+
+    if not app_steps:
+        raise LiveUATError("APP_STEPS_MISSING", "live_llm_call requires non-empty app_steps exercising the SUT")
+    scrubbed, findings = build_scrubbed_env(source_env=env)
+    if findings:
+        raise LiveUATError("LLM_APP_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
+    assert_zero_judge_or_vault_keys(scrubbed)
+
+    step_records: list[dict[str, Any]] = []
+    app_inputs: set[str] = set()
+    app_outputs: set[str] = set()
+    all_ok = True
+
+    with LocalCappedLLMProxy(llm_runner) as proxy:
+        run_env = dict(scrubbed)
+        run_env["ORACLE_LLM_PROXY_URL"] = proxy.proxy_url
+        run_env["TEST_APP_LLM_KEY"] = "proxy-mediated-capped-key"
+        for idx, step in enumerate(app_steps, start=1):
+            argv = [str(a) for a in (step.get("argv") or [])]
+            if not argv:
+                raise LiveUATError("INVALID_APP_STEP", f"app_steps[{idx}] missing argv")
+            stdin_text = str(step.get("stdin", ""))
+            timeout = float(step.get("timeout_seconds", 30.0))
+            proc = subprocess.run(
+                argv,
+                input=stdin_text,
+                cwd=str(cwd),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode != 0:
+                all_ok = False
+            app_inputs.add(canonical_sha256({"argv": argv, "stdin": stdin_text}))
+            out_sig = sha256_text(proc.stdout)
+            app_outputs.add(out_sig)
+            step_records.append(
+                {
+                    "step": idx,
+                    "argv": argv,
+                    "exit_code": proc.returncode,
+                    "stdout_sha256": out_sig,
+                    "stderr_sha256": sha256_text(proc.stderr),
+                }
+            )
+
+    honest_rung, rung_fc, _ = enforce_verified_at_rung(
+        declared_rung=declared_rung,
+        claimed_verified_at=claimed_rung or measured_rung,
+        achieved_environment_rung=measured_rung,
+    )
+    delta = llm_runner.causal_output_delta()
+    causal_ok = bool(
+        all_ok
+        and delta["causal_delta_observed"]
+        and len(app_inputs) >= 2
+        and len(app_outputs) >= 2
+    )
+    return {
+        "mode": "live_llm_call",
+        "pass_authority": False,
+        "verdict_authority": "EVIDENCE_ONLY",
+        "vault_keys_present": False,
+        "judge_keys_present": False,
+        "app_exercised": True,
+        "declared_rung": declared_rung,
+        "verified_at": honest_rung,
+        "rung_failure_class": rung_fc,
+        "prompt_injection_alerts": llm_runner.injection_alerts,
+        "calls": llm_runner.calls,
+        "app_steps": step_records,
+        "failure_discovered": not all_ok,
+        **delta,
+        "causal_delta_observed": causal_ok,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -968,11 +1494,7 @@ class CommandFrameCapturer:
             raw_bytes = proc.stdout or b""
             if raw_bytes:
                 out_file.write_bytes(raw_bytes)
-        if len(raw_bytes) < 16:
-            raise LiveUATError(
-                "HARNESS_FRAME_CAPTURE_EMPTY",
-                f"harness frame capture at step {step} yielded fewer than 16 raw bytes ({len(raw_bytes)})",
-            )
+        validate_real_pixel_image(raw_bytes)
         digest = sha256_bytes(raw_bytes)
         return FrameCaptureResult(
             frame_bytes=raw_bytes,
@@ -984,7 +1506,9 @@ class CommandFrameCapturer:
 
 
 class XvfbFrameCapturer:
-    """Harness-side Xvfb/X11 framebuffer capturer using ``import`` or ``xwd``."""
+    """Harness-side Xvfb/X11 framebuffer capturer using ``import`` (PNG) or ``xwd``."""
+
+    is_real_xvfb_capture: bool = True
 
     def __init__(self, display: str = ":99", *, timeout_seconds: float = 10.0) -> None:
         self._display = display
@@ -992,15 +1516,30 @@ class XvfbFrameCapturer:
 
     def __call__(self, step: int, capture_dir: pathlib.Path) -> FrameCaptureResult:
         import_bin = shutil.which("import")
-        xwd_bin = shutil.which("xwd")
+        ffmpeg_bin = shutil.which("ffmpeg")
         if import_bin:
             cmd = [import_bin, "-window", "root", "-display", self._display, "png:-"]
-        elif xwd_bin:
-            cmd = [xwd_bin, "-root", "-silent", "-display", self._display]
+        elif ffmpeg_bin:
+            cmd = [
+                ffmpeg_bin,
+                "-loglevel",
+                "error",
+                "-f",
+                "x11grab",
+                "-i",
+                self._display,
+                "-frames:v",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "-",
+            ]
         else:
             raise LiveUATError(
                 "XVFB_CAPTURE_TOOL_MISSING",
-                "neither ImageMagick 'import' nor 'xwd' is available for Xvfb frame capture",
+                "neither ImageMagick 'import' nor 'ffmpeg' x11grab is available for real PNG Xvfb frame capture",
             )
         capturer = CommandFrameCapturer(cmd, timeout_seconds=self._timeout)
         res = capturer(step, capture_dir)
@@ -1177,21 +1716,53 @@ class SubprocessContainerAAdapter:
         cwd: str | pathlib.Path,
         use_gpu: bool = False,
         frame_capturer: FrameCaptureFn | None = None,
+        is_containerized_split: bool = False,
         extra_env: Mapping[str, str] | None = None,
         timeout_seconds: float = 15.0,
+        _owns_cwd: bool = False,
     ) -> None:
         self._command = list(command)
         self._cwd = pathlib.Path(cwd)
         self._use_gpu = bool(use_gpu)
         self._frame_capturer = frame_capturer
+        self._is_containerized_split = bool(is_containerized_split)
         self._extra_env = dict(extra_env or {})
         self._timeout = timeout_seconds
+        self._owns_cwd = _owns_cwd
         self._proc: subprocess.Popen[str] | None = None
         self._capture_dir: pathlib.Path | None = None
+        self._run_cwd: pathlib.Path | None = None
+
+    def _stop_process(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        if self._capture_dir is not None:
+            shutil.rmtree(self._capture_dir, ignore_errors=True)
+            self._capture_dir = None
+        if self._run_cwd is not None:
+            shutil.rmtree(self._run_cwd, ignore_errors=True)
+            self._run_cwd = None
 
     def _start(self) -> None:
-        self.close()
+        self._stop_process()
         self._capture_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-a-frames-", dir="/tmp"))
+        self._run_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-sut-run-", dir="/tmp"))
+        if self._cwd.is_dir():
+            shutil.copytree(
+                self._cwd,
+                self._run_cwd,
+                dirs_exist_ok=True,
+                symlinks=False,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".venv"),
+            )
         scrubbed, findings = build_scrubbed_env(extra_allowlist=self._extra_env)
         if findings:
             raise LiveUATError(
@@ -1201,7 +1772,7 @@ class SubprocessContainerAAdapter:
         assert_zero_judge_or_vault_keys(scrubbed)
         self._proc = subprocess.Popen(
             self._command,
-            cwd=str(self._cwd),
+            cwd=str(self._run_cwd),
             env=scrubbed,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1230,7 +1801,8 @@ class SubprocessContainerAAdapter:
         elif isinstance(raw.get("frame_path"), str) and raw["frame_path"].strip():
             fpath = pathlib.Path(raw["frame_path"].strip())
             if not fpath.is_absolute():
-                fpath = (self._cwd / fpath).resolve()
+                base_c = self._run_cwd or self._cwd
+                fpath = (base_c / fpath).resolve()
             else:
                 fpath = fpath.resolve()
             if fpath.is_symlink() or not fpath.is_file():
@@ -1240,11 +1812,12 @@ class SubprocessContainerAAdapter:
                 )
             frame_bytes = fpath.read_bytes()
 
-        if frame_bytes is None or len(frame_bytes) < 16:
+        if frame_bytes is None:
             raise LiveUATError(
                 "MISSING_HARNESS_FRAME_CAPTURE",
                 f"step {step} provided no captured frame bytes; self-reported render_hash strings are untrusted",
             )
+        validate_real_pixel_image(frame_bytes)
 
         computed_hash = sha256_bytes(frame_bytes)
         sut_claimed = raw.get("render_hash")
@@ -1291,39 +1864,67 @@ class SubprocessContainerAAdapter:
         return self._rpc({"op": "action", "intent": dict(intent)})
 
     def spawn_clean(self) -> "SubprocessContainerAAdapter":
+        # Copy SUT working directory into a fresh ephemeral replay workspace so
+        # clean-container bug replay NEVER reuses a mutated working directory.
+        fresh_cwd = pathlib.Path(tempfile.mkdtemp(prefix="oracle-replay-sut-", dir="/tmp"))
+        if self._cwd.is_dir():
+            shutil.copytree(
+                self._cwd,
+                fresh_cwd,
+                dirs_exist_ok=True,
+                symlinks=False,
+                ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".venv"),
+            )
         return SubprocessContainerAAdapter(
             self._command,
-            cwd=self._cwd,
+            cwd=fresh_cwd,
             use_gpu=self._use_gpu,
             frame_capturer=self._frame_capturer,
+            is_containerized_split=self._is_containerized_split,
             extra_env=self._extra_env,
             timeout_seconds=self._timeout,
+            _owns_cwd=True,
         )
 
     def has_independent_frame_capture(self) -> bool:
         return self._frame_capturer is not None
 
     def runtime_rung(self) -> str:
+        has_real_xvfb = bool(getattr(self._frame_capturer, "is_real_xvfb_capture", False))
         return measure_interactive_rung(
             container_a_has_harness_capture=self._frame_capturer is not None,
+            has_real_xvfb_or_gpu_capture=has_real_xvfb,
+            is_containerized_split=self._is_containerized_split,
             use_gpu=self._use_gpu,
             qllm_is_loopback_or_scripted=False,
         )
 
     def close(self) -> None:
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=3)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-            self._proc = None
-        if self._capture_dir is not None:
-            shutil.rmtree(self._capture_dir, ignore_errors=True)
-            self._capture_dir = None
+        self._stop_process()
+        if self._owns_cwd and self._cwd.exists():
+            shutil.rmtree(self._cwd, ignore_errors=True)
+
+
+def build_split_container_commands(
+    specs: Mapping[str, Any],
+    *,
+    runtime: str = "docker",
+) -> dict[str, list[str]]:
+    """Translate ``build_split_container_specs()`` into executable OCI CLI commands."""
+
+    def _render(side: Mapping[str, Any]) -> list[str]:
+        cmd = [runtime, "run", "--rm", *[str(f) for f in (side.get("flags") or ())]]
+        for mount in side.get("mounts") or ():
+            cmd.extend(["-v", str(mount)])
+        for k, v in sorted((side.get("env") or {}).items()):
+            cmd.extend(["-e", f"{k}={v}"])
+        cmd.append(str(side["image"]))
+        return cmd
+
+    return {
+        "container_a_cmd": _render(specs["container_a_sut"]),
+        "container_b_cmd": _render(specs["container_b_qllm"]),
+    }
 
 
 class HttpContainerBQLLMAdapter:
@@ -1897,15 +2498,21 @@ def run_interactive_qllm_uat(
         )
         for a in executed_intents
     }
+    distinct_non_initial_states = set(state_hashes[1:])
     has_channel_delta = render_deltas > 0 or physics_deltas > 0 or dom_deltas > 0
-    # Require >=2 distinct action inputs for clean non-failure causal claims (or reproduced failure).
-    sufficient_inputs = len(distinct_action_sigs) >= 2 or failure_discovered
+    # Require >=2 distinct action inputs yielding >=2 distinct post-action outputs
+    # for clean non-failure causal claims (or reproduced failure).
+    sufficient_inputs = (
+        (len(distinct_action_sigs) >= 2 and len(distinct_non_initial_states) >= 2)
+        or failure_discovered
+    )
 
     causal_3way = {
         "render_delta_count": render_deltas,
         "physics_or_state_delta_count": physics_deltas,
         "dom_or_ui_delta_count": dom_deltas,
         "distinct_action_inputs": len(distinct_action_sigs),
+        "distinct_output_states": len(distinct_non_initial_states),
         "all_three_channels_observed": (
             render_deltas > 0 and physics_deltas > 0 and dom_deltas > 0
         ),
@@ -2050,11 +2657,7 @@ class SubprocessHardwareBenchAdapter:
             raw_bytes = proc.stdout or b""
             if raw_bytes:
                 out_file.write_bytes(raw_bytes)
-        if len(raw_bytes) < 16:
-            raise LiveUATError(
-                "BENCH_CAMERA_CAPTURE_EMPTY",
-                f"camera capture ({phase}) returned fewer than 16 bytes",
-            )
+        validate_real_pixel_image(raw_bytes)
         return {
             "ts_utc": _utc_now(),
             "phase": phase,
@@ -2163,12 +2766,13 @@ class SubprocessHardwareBenchAdapter:
                                 f"camera_frames[{idx}] frame_path missing or symlink",
                             )
                         frame_bytes = fp.read_bytes()
-                    if frame_bytes is None or len(frame_bytes) < 16:
+                    if frame_bytes is None:
                         raise LiveUATError(
                             "UNVERIFIED_CAMERA_FRAME_HASH",
                             f"camera_frames[{idx}] MUST provide raw frame bytes or harness camera_capture_command; "
                             "bare bench-printed frame_sha256 strings are untrusted",
                         )
+                    validate_real_pixel_image(frame_bytes)
                     computed_hash = sha256_bytes(frame_bytes)
                     printed_hash = frame.get("frame_sha256")
                     if isinstance(printed_hash, str) and printed_hash.strip() and printed_hash.strip() != computed_hash:
@@ -2288,12 +2892,13 @@ def run_hardware_bench_uat(
                     fp = pathlib.Path(frame["frame_path"].strip()).resolve()
                     if fp.is_file() and not fp.is_symlink():
                         raw_b = fp.read_bytes()
-                if raw_b is None or len(raw_b) < 16:
+                if raw_b is None:
                     raise LiveUATError(
                         "UNVERIFIED_CAMERA_FRAME_HASH",
                         f"cycle {idx} camera_frames[{f_idx}] lacks harness-verifiable frame bytes; "
                         "bare bench-printed frame_sha256 strings are untrusted",
                     )
+                validate_real_pixel_image(raw_b)
                 computed = sha256_bytes(raw_b)
                 byte_len = len(raw_b)
                 if isinstance(frame.get("frame_sha256"), str) and frame["frame_sha256"] != computed:
@@ -2456,6 +3061,61 @@ def run_scripted_live_cli_uat(
     # Require >=2 distinct inputs yielding >=2 distinct outputs to prove cause and effect.
     causal_ok = len(distinct_inputs) >= 2 and len(distinct_outputs) >= 2
 
+    # Detect unexpected non-zero exit (unless step explicitly expects non-zero exit code)
+    # and replay deterministically from a fresh clean temp workspace.
+    failed_steps: list[tuple[int, int, int]] = []
+    for idx, (step, tr) in enumerate(zip(steps, transcripts), start=1):
+        exp_rc = step.get("expect_exit_code")
+        if exp_rc is not None:
+            if int(tr["exit_code"]) != int(exp_rc):
+                failed_steps.append((idx, int(tr["exit_code"]), int(exp_rc)))
+        elif int(tr["exit_code"]) != 0:
+            failed_steps.append((idx, int(tr["exit_code"]), 0))
+
+    failure_discovered = bool(failed_steps)
+    replay_report: dict[str, Any] | None = None
+    if failure_discovered:
+        first_fail_idx, orig_rc, _ = failed_steps[0]
+        replay_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-cli-replay-", dir="/tmp"))
+        try:
+            src_cwd = pathlib.Path(cwd)
+            if src_cwd.is_dir():
+                shutil.copytree(
+                    src_cwd,
+                    replay_dir,
+                    dirs_exist_ok=True,
+                    symlinks=False,
+                    ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".venv"),
+                )
+            replayed_rc: int | None = None
+            for step in steps[:first_fail_idx]:
+                rproc = subprocess.run(
+                    [str(a) for a in step["argv"]],
+                    input=str(step.get("stdin", "")),
+                    cwd=str(replay_dir),
+                    env=scrubbed,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                replayed_rc = rproc.returncode
+            reproduced = replayed_rc == orig_rc
+            replay_script = {
+                "schema_version": "2.0",
+                "steps": [{"argv": [str(a) for a in s["argv"]], "stdin": str(s.get("stdin", ""))} for s in steps[:first_fail_idx]],
+            }
+            replay_report = {
+                "clean_container_replayed": True,
+                "reproduced": reproduced,
+                "original_exit_code": orig_rc,
+                "replayed_exit_code": replayed_rc,
+                "replay_script": replay_script,
+                "replay_script_sha256": canonical_sha256(replay_script),
+            }
+        finally:
+            shutil.rmtree(replay_dir, ignore_errors=True)
+
     evidence = {
         "mode": "scripted_live_cli",
         "pass_authority": False,
@@ -2469,6 +3129,8 @@ def run_scripted_live_cli_uat(
         "distinct_inputs": len(distinct_inputs),
         "distinct_outputs": len(distinct_outputs),
         "causal_delta_observed": causal_ok,
+        "failure_discovered": failure_discovered,
+        "clean_container_replay": replay_report,
         "prompt_injection_alerts": injection_alerts,
         "transcripts": transcripts,
     }
@@ -2502,9 +3164,18 @@ def build_job1b_manifest(
     if env is not None:
         assert_zero_judge_or_vault_keys(env)
 
-    mandatory = change_type in {"feature", "bugfix"}
     violations: list[dict[str, str]] = []
     waiver_verified = False
+
+    if not isinstance(change_type, str) or change_type not in VALID_CHANGE_TYPES:
+        violations.append(
+            {
+                "code": "INVALID_CHANGE_TYPE",
+                "message": f"change_type {change_type!r} must be one of {VALID_CHANGE_TYPES}",
+            }
+        )
+    # Fail closed: anything other than explicit lowercase non-feature types is mandatory!
+    mandatory = change_type not in {"docs_only", "bootstrap", "refactor"}
 
     if not _is_real_sha40(head_sha) or not _is_real_sha40(tree_hash):
         violations.append(
@@ -2529,13 +3200,37 @@ def build_job1b_manifest(
             if mandatory and not ok:
                 violations.append({"code": "JOB1B_MANDATORY_SKIP_DENIED", "message": msg})
         # Non-mandatory skips without a verified Owner waiver keep owner_waiver_verified=False.
-    elif mandatory and not ac_evidences:
-        violations.append(
-            {
-                "code": "JOB1B_NO_LIVE_EVIDENCE",
-                "message": f"change_type={change_type!r} mandates >=1 Job 1B live UAT mode",
-            }
-        )
+    else:
+        if mandatory and not ac_evidences:
+            violations.append(
+                {
+                    "code": "JOB1B_NO_LIVE_EVIDENCE",
+                    "message": f"change_type={change_type!r} mandates >=1 Job 1B live UAT mode",
+                }
+            )
+        # Verify EVERY mode in required_modes actually executed (unless covered by verified Owner waiver).
+        executed_modes = {str(e.get("mode") or "") for e in ac_evidences}
+        missing_modes = [m for m in required_modes if m not in executed_modes]
+        if missing_modes:
+            ok_partial = False
+            if owner_waiver is not None:
+                ok_partial, _ = verify_owner_waiver(
+                    owner_waiver,
+                    task_id=task_id,
+                    head_sha=head_sha,
+                    tree_hash=tree_hash,
+                    owner_public_key=owner_public_key,
+                    required_modes=missing_modes,
+                    now_utc=now_utc,
+                )
+                waiver_verified = waiver_verified or ok_partial
+            if not ok_partial:
+                violations.append(
+                    {
+                        "code": "MISSING_REQUIRED_JOB1B_MODE",
+                        "message": f"required Job 1B mode(s) did not execute: {missing_modes}",
+                    }
+                )
 
     for idx, item in enumerate(ac_evidences):
         mode = item.get("mode")
@@ -2649,6 +3344,7 @@ def build_job1b_manifest(
     else:
         overall_rung = "human_required" if skip_requested else "mocked_local"
 
+    any_failure_discovered = any(e.get("failure_discovered") is True for e in ac_evidences)
     manifest: dict[str, Any] = {
         "schema_version": "2.0",
         "job": "Job_1B_Live_UAT",
@@ -2663,6 +3359,7 @@ def build_job1b_manifest(
         "verified_at": overall_rung,
         "skip_requested": skip_requested,
         "owner_waiver_verified": waiver_verified,
+        "any_failure_discovered": any_failure_discovered,
         "evidence_bundle_valid": not violations,
         "violations": violations,
         "ac_evidences": [dict(e) for e in ac_evidences],
@@ -2670,15 +3367,22 @@ def build_job1b_manifest(
     }
     manifest["manifest_sha256"] = canonical_sha256(manifest)
     if host_evidence_key is not None:
-        key = (
-            host_evidence_key.encode("utf-8")
-            if isinstance(host_evidence_key, str)
-            else host_evidence_key
-        )
-        sig = hmac.new(
-            key, canonical_json(manifest).encode("utf-8"), hashlib.sha256
-        ).hexdigest()
-        manifest["host_evidence_sig"] = f"hmac-sha256:{sig}"
+        if isinstance(host_evidence_key, str) and host_evidence_key.strip().startswith("ed25519-priv:"):
+            from .owner_waiver import ed25519_sign
+
+            manifest["host_evidence_sig"] = ed25519_sign(
+                host_evidence_key.strip(), canonical_json(manifest).encode("utf-8")
+            )
+        else:
+            key = (
+                host_evidence_key.encode("utf-8")
+                if isinstance(host_evidence_key, str)
+                else host_evidence_key
+            )
+            sig = hmac.new(
+                key, canonical_json(manifest).encode("utf-8"), hashlib.sha256
+            ).hexdigest()
+            manifest["host_evidence_sig"] = f"hmac-sha256:{sig}"
 
     if out_path is not None:
         target = pathlib.Path(out_path)

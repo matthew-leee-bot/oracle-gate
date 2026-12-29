@@ -18,16 +18,21 @@ Key guarantees:
 from __future__ import annotations
 
 import ast
+import configparser
 import dataclasses
 import hashlib
+import io
 import json
 import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import threading
 import time
 from typing import Any, Mapping, Sequence
 
@@ -88,12 +93,32 @@ EDITABLE_INSTALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\b(?:pip3?|uv\s+pip)\s+install\b[^\n]*?(?:\s-e\b|\s--editable\b)", re.I),
     ),
     (
+        "uv_sync_editable",
+        re.compile(r"\buv\s+sync\b(?![^\n]*--no-editable)", re.I),
+    ),
+    (
+        "pdm_editable",
+        re.compile(r"\bpdm\s+(?:install|sync)\b(?![^\n]*--no-editable)(?![^\n]*--prod)", re.I),
+    ),
+    (
+        "flit_editable",
+        re.compile(r"\bflit\s+install\b[^\n]*?(?:\s-s\b|\s--symlink\b|\s--pth-file\b)", re.I),
+    ),
+    (
+        "hatch_editable",
+        re.compile(r"\bhatch\s+[^\n]*--editable\b", re.I),
+    ),
+    (
         "setup_develop",
         re.compile(r"\bsetup\.py\s+develop\b", re.I),
     ),
     (
         "npm_link",
         re.compile(r"\b(?:npm|pnpm|yarn)\s+link\b", re.I),
+    ),
+    (
+        "npm_link_protocol",
+        re.compile(r"""["']link:[^"']+["']|\blink:\.\.?/""", re.I),
     ),
     (
         "cargo_editable_path",
@@ -104,6 +129,43 @@ EDITABLE_INSTALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\bpoetry\s+install\b(?![^\n]*--no-root)", re.I),
     ),
 )
+
+BUILD_SCRIPT_FILENAMES: frozenset[str] = frozenset(
+    {
+        "Makefile",
+        "GNUmakefile",
+        "Justfile",
+        "justfile",
+        "Taskfile.yml",
+        "Taskfile.yaml",
+        "tox.ini",
+        "noxfile.py",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+    }
+)
+
+DANGEROUS_GIT_CONFIG_SECTIONS: frozenset[str] = frozenset({"filter", "diff", "merge", "credential"})
+DANGEROUS_GIT_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "smudge",
+        "clean",
+        "process",
+        "textconv",
+        "external",
+        "hookspath",
+        "fsmonitor",
+        "sshcommand",
+        "askpass",
+        "helper",
+        "editor",
+        "pager",
+        "attributesfile",
+    }
+)
+RUNTIME_EDITABLE_BLOCK_MARKER = "ORACLE_EDITABLE_INSTALL_BLOCKED_AT_RUNTIME"
 
 # Suspicious pytest / hook tampering constructs inside conftest.py
 SUSPICIOUS_CONFTEST_HOOKS: frozenset[str] = frozenset(
@@ -919,7 +981,15 @@ def scan_startup_hooks(
                                 )
                             )
                 elif filename == "conftest.py" and not inspect_site:
-                    if expected_conftest_hashes is not None:
+                    if expected_conftest_hashes is None:
+                        findings.append(
+                            _finding(
+                                "conftest.py",
+                                display,
+                                "unpinned conftest.py rejected; expected_conftest_hashes is required whenever conftest.py is present",
+                            )
+                        )
+                    else:
                         try:
                             actual_hash = sha256_bytes(full.read_bytes())
                         except OSError as exc:
@@ -951,21 +1021,36 @@ def scan_startup_hooks(
                     findings.extend(_scan_conftest_ast(full, display))
                 elif filename in {"pyproject.toml", "setup.cfg", "setup.py", "pytest.ini", "tox.ini"} and not inspect_site:
                     findings.extend(_scan_pyproject_and_setup_plugins(full, display, approved))
-                elif filename == "entry_points.txt" and inspect_site:
-                    findings.extend(_scan_pyproject_and_setup_plugins(full, display, approved))
-                elif filename.endswith((".sh", ".bash")) and not inspect_site:
                     try:
-                        shell_text = full.read_text(encoding="utf-8")
+                        cfg_text = full.read_text(encoding="utf-8")
                     except (OSError, UnicodeDecodeError) as exc:
                         findings.append(
                             _finding(
                                 "editable_install",
                                 display,
-                                f"unreadable shell script {display!r}: {exc}",
+                                f"unreadable build/config file {display!r}: {exc}",
                             )
                         )
                     else:
-                        findings.extend(scan_editable_install_text(shell_text, display))
+                        findings.extend(scan_editable_install_text(cfg_text, display))
+                elif filename == "entry_points.txt" and inspect_site:
+                    findings.extend(_scan_pyproject_and_setup_plugins(full, display, approved))
+                elif (
+                    filename.endswith((".sh", ".bash", ".mk"))
+                    or filename in BUILD_SCRIPT_FILENAMES
+                ) and not inspect_site:
+                    try:
+                        build_text = full.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError) as exc:
+                        findings.append(
+                            _finding(
+                                "editable_install",
+                                display,
+                                f"unreadable build/script file {display!r}: {exc}",
+                            )
+                        )
+                    else:
+                        findings.extend(scan_editable_install_text(build_text, display))
 
     _walk_dir(root)
     findings.extend(_scan_stdlib_shadowing(root))
@@ -1052,9 +1137,21 @@ def enforce_verified_at_rung(
 
 
 def _git_rev_parse(repo_dir: pathlib.Path, rev: str) -> str | None:
+    if (repo_dir / ".git").exists():
+        _assert_safe_git_config(repo_dir)
+    git_env = {
+        "PATH": os.pathsep.join(SAFE_PATH_DIRS),
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+    }
     try:
         proc = subprocess.run(
             ["git", *SAFE_GIT_FLAGS, "-C", str(repo_dir), "rev-parse", rev],
+            env=git_env,
             capture_output=True,
             text=True,
             timeout=10,
@@ -1108,65 +1205,214 @@ def _directory_tree_digest_40(root: pathlib.Path) -> str:
     return hasher.hexdigest()[:40]
 
 
-def _compute_staged_tree_hash(staged_dir: pathlib.Path) -> str:
-    """Compute the exact 40-hex tree hash of the actual staged working tree.
+def _assert_safe_git_config(repo_dir: pathlib.Path) -> None:
+    """Fail closed if candidate ``.git/config`` declares filters, hooks, or executable helpers."""
 
-    When ``staged_dir`` is a git repository, stages all files into an isolated
-    temporary ``GIT_INDEX_FILE`` and executes ``git write-tree`` so the hash
-    matches ``HEAD^{tree}`` on clean trees AND reflects any uncommitted edits
-    honestly without mutating ``.git/index``. Falls back to fail-closed
-    ``_directory_tree_digest_40`` for non-git directories.
+    git_dir = repo_dir / ".git"
+    if git_dir.is_file():
+        raise EStrictError(
+            "UNSAFE_GIT_CONFIG",
+            f"candidate .git gitdir indirection file is forbidden: {git_dir}",
+        )
+    cfg_path = git_dir / "config"
+    if not cfg_path.exists():
+        return
+    if cfg_path.is_symlink():
+        raise EStrictError("UNSAFE_GIT_CONFIG", "candidate .git/config must not be a symlink")
+    try:
+        raw = cfg_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise EStrictError("UNSAFE_GIT_CONFIG", f"unreadable candidate .git/config: {exc}") from exc
+
+    parser = configparser.RawConfigParser(strict=False)
+    try:
+        parser.read_string(raw)
+    except configparser.Error as exc:
+        raise EStrictError("UNSAFE_GIT_CONFIG", f"malformed candidate .git/config: {exc}") from exc
+
+    for section in parser.sections():
+        sec_head = section.strip().split()[0].lower()
+        if sec_head in DANGEROUS_GIT_CONFIG_SECTIONS:
+            raise EStrictError(
+                "UNSAFE_GIT_CONFIG",
+                f"candidate .git/config defines forbidden section [{section}]",
+            )
+        for key, _val in parser.items(section):
+            k_norm = key.strip().lower()
+            if k_norm in DANGEROUS_GIT_CONFIG_KEYS or sec_head == "alias":
+                raise EStrictError(
+                    "UNSAFE_GIT_CONFIG",
+                    f"candidate .git/config defines forbidden option {section}.{key}",
+                )
+
+
+def _git_tree_sha1_pure_python(root: pathlib.Path) -> str:
+    """Compute the exact 40-hex Git tree SHA-1 purely in Python (ZERO git subprocess / .git/config)."""
+
+    skip_dirs = {".git", "__pycache__", ".pytest_cache"}
+
+    def _hash_dir(directory: pathlib.Path) -> bytes | None:
+        try:
+            children = list(directory.iterdir())
+        except OSError as exc:
+            raise EStrictError(
+                "UNREADABLE_CANDIDATE_FILE",
+                f"failed to traverse candidate directory {directory}: {exc}",
+            ) from exc
+
+        entries: list[tuple[bytes, bytes, bytes]] = []  # (git_sort_key, mode_bytes, raw_sha1)
+        for child in children:
+            name = child.name
+            if name in skip_dirs and child.is_dir() and not child.is_symlink():
+                continue
+            name_bytes = name.encode("utf-8", "surrogateescape")
+            if child.is_symlink():
+                try:
+                    target_bytes = os.readlink(child).encode("utf-8", "surrogateescape")
+                except OSError as exc:
+                    raise EStrictError(
+                        "UNREADABLE_CANDIDATE_FILE",
+                        f"failed to read symlink {child}: {exc}",
+                    ) from exc
+                blob = b"blob " + str(len(target_bytes)).encode("ascii") + b"\x00" + target_bytes
+                entries.append((name_bytes, b"120000 " + name_bytes, hashlib.sha1(blob).digest()))
+            elif child.is_dir():
+                sub_sha = _hash_dir(child)
+                if sub_sha is not None:
+                    entries.append((name_bytes + b"/", b"40000 " + name_bytes, sub_sha))
+            elif child.is_file():
+                try:
+                    st = child.lstat()
+                    data = child.read_bytes()
+                except OSError as exc:
+                    raise EStrictError(
+                        "UNREADABLE_CANDIDATE_FILE",
+                        f"failed to read candidate file {child}: {exc}",
+                    ) from exc
+                mode = b"100755" if (st.st_mode & 0o111) else b"100644"
+                blob = b"blob " + str(len(data)).encode("ascii") + b"\x00" + data
+                entries.append((name_bytes, mode + b" " + name_bytes, hashlib.sha1(blob).digest()))
+
+        if not entries:
+            return None
+        entries.sort(key=lambda item: item[0])
+        body = b"".join(header + b"\x00" + digest for _, header, digest in entries)
+        tree_obj = b"tree " + str(len(body)).encode("ascii") + b"\x00" + body
+        return hashlib.sha1(tree_obj).digest()
+
+    digest = _hash_dir(root)
+    if digest is None:
+        return hashlib.sha1(b"tree 0\x00").hexdigest()
+    return digest.hex()
+
+
+def _compute_staged_tree_hash(staged_dir: pathlib.Path) -> str:
+    """Compute the exact 40-hex Git tree hash of ``staged_dir`` without executing candidate git configs.
+
+    Pure-Python Git tree object hashing matches ``git rev-parse HEAD^{tree}`` and
+    ``git write-tree`` bit-for-bit on clean git trees while reflecting uncommitted
+    edits honestly and NEVER reading ``.git/config`` or ``.gitattributes`` filters.
     """
 
-    if (staged_dir / ".git").exists():
-        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-tree-", dir="/tmp"))
-        tmp_index = tmp_dir / "index"
-        git_env = {
-            "PATH": os.pathsep.join(SAFE_PATH_DIRS),
-            "HOME": str(tmp_dir),
-            "TMPDIR": str(tmp_dir),
-            "LC_ALL": "C.UTF-8",
-            "GIT_INDEX_FILE": str(tmp_index),
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null",
-        }
-        try:
-            add_proc = subprocess.run(
-                ["git", *SAFE_GIT_FLAGS, "-C", str(staged_dir), "add", "-A", "--force"],
-                env=git_env,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
-            if add_proc.returncode == 0:
-                tree_proc = subprocess.run(
-                    ["git", *SAFE_GIT_FLAGS, "-C", str(staged_dir), "write-tree"],
-                    env=git_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                    check=False,
-                )
-                if tree_proc.returncode == 0:
-                    val = tree_proc.stdout.strip().lower()
-                    if re.fullmatch(r"[0-9a-f]{40}", val):
-                        return val
-            raise EStrictError(
-                "GIT_TREE_HASH_FAILED",
-                f"failed to compute staged git tree hash for {staged_dir}: "
-                f"{(add_proc.stderr or '').strip()}",
-            )
-        except FileNotFoundError:
-            return _directory_tree_digest_40(staged_dir)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise EStrictError(
-                "GIT_TREE_HASH_FAILED",
-                f"git write-tree failed on staged tree {staged_dir}: {exc}",
-            ) from exc
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-    return _directory_tree_digest_40(staged_dir)
+    return _git_tree_sha1_pure_python(staged_dir)
+
+
+def _create_editable_block_shims(shim_dir: pathlib.Path) -> None:
+    """Create read-only runtime wrapper shims blocking editable installs via PATH."""
+
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim_template = f"""#!/bin/sh
+TOOL="$(basename "$0")"
+SHIM_DIR="{shim_dir}"
+BLOCK=0
+case "$TOOL" in
+  pip|pip3)
+    for arg in "$@"; do
+      case "$arg" in
+        -e|--editable|--editable=*) BLOCK=1 ;;
+      esac
+    done
+    ;;
+  uv)
+    if [ "$1" = "sync" ]; then
+      NO_ED=0
+      for arg in "$@"; do
+        [ "$arg" = "--no-editable" ] && NO_ED=1
+      done
+      [ "$NO_ED" = "0" ] && BLOCK=1
+    elif [ "$1" = "pip" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          -e|--editable|--editable=*) BLOCK=1 ;;
+        esac
+      done
+    fi
+    ;;
+  pdm)
+    if [ "$1" = "install" ] || [ "$1" = "sync" ]; then
+      SAFE_PDM=0
+      for arg in "$@"; do
+        case "$arg" in
+          --no-editable|--prod|--production) SAFE_PDM=1 ;;
+        esac
+      done
+      [ "$SAFE_PDM" = "0" ] && BLOCK=1
+    fi
+    ;;
+  poetry)
+    if [ "$1" = "install" ]; then
+      NO_ROOT=0
+      for arg in "$@"; do
+        [ "$arg" = "--no-root" ] && NO_ROOT=1
+      done
+      [ "$NO_ROOT" = "0" ] && BLOCK=1
+    fi
+    ;;
+  flit)
+    for arg in "$@"; do
+      case "$arg" in
+        -s|--symlink|--pth-file) BLOCK=1 ;;
+      esac
+    done
+    ;;
+  npm|pnpm|yarn)
+    [ "$1" = "link" ] && BLOCK=1
+    ;;
+  cargo)
+    if [ "$1" = "install" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          --path|--path=*) BLOCK=1 ;;
+        esac
+      done
+    fi
+    ;;
+esac
+if [ "$BLOCK" = "1" ]; then
+  echo "{RUNTIME_EDITABLE_BLOCK_MARKER}: $TOOL $*" >&2
+  exit 126
+fi
+CLEAN_PATH=""
+OLD_IFS="$IFS"
+IFS=":"
+for d in $PATH; do
+  if [ "$d" != "$SHIM_DIR" ] && [ -n "$d" ]; then
+    CLEAN_PATH="${{CLEAN_PATH:+$CLEAN_PATH:}}$d"
+  fi
+done
+IFS="$OLD_IFS"
+REAL_BIN="$(PATH="$CLEAN_PATH" command -v "$TOOL" 2>/dev/null || true)"
+if [ -z "$REAL_BIN" ]; then
+  echo "$TOOL: command not found" >&2
+  exit 127
+fi
+exec "$REAL_BIN" "$@"
+"""
+    for tool_name in ("pip", "pip3", "uv", "pdm", "poetry", "flit", "npm", "pnpm", "yarn", "cargo"):
+        target = shim_dir / tool_name
+        target.write_text(shim_template, encoding="utf-8", newline="\n")
+        os.chmod(target, 0o555)
+    os.chmod(shim_dir, 0o555)
 
 
 def assert_verify_script_outside_candidate(
@@ -1218,6 +1464,8 @@ def run_e_strict(
     expected_conftest_hashes: Mapping[str, str] | None = None,
     expected_ac_ids: Sequence[str] = (),
     timeout_seconds: int = 120,
+    container_image: str | None = None,
+    container_runtime: str = "docker",
     out_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Execute ``verify.sh`` under Job 1A ``E_strict`` isolation and emit schema-valid JSON.
@@ -1403,6 +1651,10 @@ def run_e_strict(
         interp_bin = str(pathlib.Path(sys.executable).resolve().parent)
         if interp_bin and interp_bin not in run_env["PATH"].split(os.pathsep):
             run_env["PATH"] = interp_bin + os.pathsep + run_env["PATH"]
+        shim_dir = temp_root / "shims"
+        _create_editable_block_shims(shim_dir)
+        run_env["PATH"] = str(shim_dir) + os.pathsep + run_env["PATH"]
+        run_env["UV_NO_SYNC"] = "1"
         run_env["HOME"] = str(temp_root / "home")
         run_env["TMPDIR"] = str(temp_root / "tmp")
         (temp_root / "home").mkdir(parents=True, exist_ok=True)
@@ -1456,32 +1708,146 @@ def run_e_strict(
         is_python_script = script_real.suffix.lower() == ".py" or (
             bool(first_line) and "python" in first_line[0].lower()
         )
-        exec_cmd = (
-            [sys.executable, str(script_real), str(staged_candidate)]
-            if is_python_script
-            else ["bash", "--noprofile", "--norc", str(script_real), str(staged_candidate)]
-        )
-        try:
-            proc = subprocess.run(
-                exec_cmd,
-                cwd=str(staged_candidate),
-                env=run_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
+        if container_image:
+            runtime_bin = shutil.which(container_runtime)
+            if not runtime_bin:
+                raise EStrictError(
+                    "CONTAINER_RUNTIME_UNAVAILABLE",
+                    f"requested container_runtime {container_runtime!r} not found on PATH",
+                )
+            inner_cmd = (
+                ["python3", "/oracle-verify/verify.py", "/oracle-candidate"]
+                if is_python_script
+                else ["bash", "--noprofile", "--norc", "/oracle-verify/verify.sh", "/oracle-candidate"]
             )
-            timed_out = False
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            proc = subprocess.CompletedProcess(
-                args=exec_cmd,
-                returncode=124,
-                stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
-                stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
+            exec_cmd = [
+                runtime_bin,
+                "run",
+                "--rm",
+                "--read-only",
+                "--network=none",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--user",
+                "65532:65532",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=256m",
+                "-v",
+                f"{staged_candidate}:/oracle-candidate:ro",
+                "-v",
+                f"{script_real}:/oracle-verify/{'verify.py' if is_python_script else 'verify.sh'}:ro",
+                "-w",
+                "/oracle-candidate",
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "-e",
+                "PYTHONNOUSERSITE=1",
+                "-e",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
+                "-e",
+                "HOME=/tmp",
+                "-e",
+                "TMPDIR=/tmp",
+                "-e",
+                "LC_ALL=C.UTF-8",
+                "-e",
+                "ORACLE_CANDIDATE_DIR=/oracle-candidate",
+                "-e",
+                "REPO_DIR=/oracle-candidate",
+                "-e",
+                "REPO_ROOT=/oracle-candidate",
+                "-e",
+                f"ORACLE_TASK_ID={task_id}",
+                str(container_image),
+                *inner_cmd,
+            ]
+            pipe_chunks: list[bytes] = []
+            try:
+                proc = subprocess.run(
+                    exec_cmd,
+                    cwd=str(temp_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                )
+                timed_out = False
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                proc = subprocess.CompletedProcess(
+                    args=exec_cmd,
+                    returncode=124,
+                    stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+                    stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
+                )
+        else:
+            exec_cmd = (
+                [sys.executable, str(script_real), str(staged_candidate)]
+                if is_python_script
+                else ["bash", "--noprofile", "--norc", str(script_real), str(staged_candidate)]
             )
+            # Parent-owned private write-only pipe FD for structured AC results:
+            # NOT stdout and NOT a file path on disk. Candidate stdout can NEVER grant PASS.
+            r_fd, w_fd = os.pipe()
+            pipe_chunks = []
 
-        # Post-run immutability check on verify.sh and editable-install check on staged tree.
+            def _drain_result_pipe(fd: int) -> None:
+                total = 0
+                try:
+                    while True:
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        if total < 262_144:
+                            pipe_chunks.append(chunk[: 262_144 - total])
+                            total += len(chunk)
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+            reader_thread = threading.Thread(target=_drain_result_pipe, args=(r_fd,), daemon=True)
+            reader_thread.start()
+            child_env = dict(run_env)
+            child_env["ORACLE_HARNESS_RESULT_FD"] = str(w_fd)
+            try:
+                popen = subprocess.Popen(
+                    exec_cmd,
+                    cwd=str(staged_candidate),
+                    env=child_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    pass_fds=(w_fd,),
+                )
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            try:
+                out_s, err_s = popen.communicate(timeout=timeout_seconds)
+                proc = subprocess.CompletedProcess(
+                    args=exec_cmd,
+                    returncode=popen.returncode,
+                    stdout=out_s or "",
+                    stderr=err_s or "",
+                )
+                timed_out = False
+            except subprocess.TimeoutExpired:
+                popen.kill()
+                out_s, err_s = popen.communicate()
+                timed_out = True
+                proc = subprocess.CompletedProcess(
+                    args=exec_cmd,
+                    returncode=124,
+                    stdout=out_s or "",
+                    stderr=err_s or "",
+                )
+            reader_thread.join(timeout=5)
+
+        # Post-run immutability check on verify.sh and runtime editable-install checks.
         script_sha_after = sha256_bytes(script_real.read_bytes())
         if script_sha_after != script_sha_before:
             hook_scan["findings"].append(
@@ -1493,11 +1859,32 @@ def run_e_strict(
             )
             hook_scan["clean"] = False
 
+        if RUNTIME_EDITABLE_BLOCK_MARKER in (proc.stderr or ""):
+            hook_scan["findings"].append(
+                _finding(
+                    "editable_install",
+                    "runtime_shim",
+                    "runtime editable install attempt intercepted and blocked by E_strict PATH shim",
+                )
+            )
+            hook_scan["clean"] = False
+            editable_blocked = False
+
         for dirpath, dirnames, filenames in os.walk(staged_candidate, followlinks=False):
             dirnames[:] = [d for d in sorted(dirnames) if d not in {".git", "__pycache__", ".pytest_cache"}]
             for fname in sorted(filenames):
-                if fname.endswith(".egg-link") or ("__editable__" in fname and fname.endswith(".pth")):
-                    rel = str((pathlib.Path(dirpath) / fname).relative_to(staged_candidate)).replace("\\", "/")
+                fpath = pathlib.Path(dirpath) / fname
+                rel = str(fpath.relative_to(staged_candidate)).replace("\\", "/")
+                if fpath.is_symlink():
+                    hook_scan["findings"].append(
+                        _finding(
+                            "symlink_injection",
+                            rel,
+                            f"symlink {rel!r} created during verification run",
+                        )
+                    )
+                    hook_scan["clean"] = False
+                elif fname.endswith(".egg-link") or ("__editable__" in fname and fname.endswith(".pth")):
                     hook_scan["findings"].append(
                         _finding(
                             "editable_install",
@@ -1516,19 +1903,65 @@ def run_e_strict(
         }
         default_evidence_sha = canonical_sha256(raw_evidence)
 
-        parsed_payload: Any = None
+        # Parse structured per-AC results strictly from parent-owned ORACLE_HARNESS_RESULT_FD.
+        # Candidate-controlled stdout JSON can NEVER grant PASS (only fail/downgrade fail-closed!).
+        pipe_text = b"".join(pipe_chunks).decode("utf-8", "replace").strip()
+        pipe_payload: Any = None
+        if pipe_text:
+            try:
+                pipe_payload = load_json_text(pipe_text)
+            except StrictLoadError:
+                pipe_payload = {"_malformed_pipe": True}
+
+        stdout_payload: Any = None
         stdout_stripped = proc.stdout.strip()
         if stdout_stripped.startswith("{"):
             try:
-                parsed_payload = load_json_text(stdout_stripped)
+                stdout_payload = load_json_text(stdout_stripped)
             except StrictLoadError:
-                parsed_payload = None
+                stdout_payload = None
+
+        stdout_ac_items: list[dict[str, Any]] = []
+        if isinstance(stdout_payload, dict) and isinstance(stdout_payload.get("ac_results"), list):
+            stdout_ac_items = [
+                item for item in stdout_payload["ac_results"] if isinstance(item, dict)
+            ]
 
         raw_ac_items: list[dict[str, Any]] = []
-        if isinstance(parsed_payload, dict) and isinstance(parsed_payload.get("ac_results"), list):
+        from_trusted_pipe = False
+        if isinstance(pipe_payload, dict) and pipe_payload.get("_malformed_pipe"):
             raw_ac_items = [
-                item for item in parsed_payload["ac_results"] if isinstance(item, dict)
+                {
+                    "ac_id": ac_id,
+                    "status": "ERROR",
+                    "failure_class": "MALFORMED_VERIFY_OUTPUT",
+                }
+                for ac_id in (list(expected_ac_ids) or ["AC-1"])
             ]
+        elif isinstance(pipe_payload, dict) and isinstance(pipe_payload.get("ac_results"), list):
+            raw_ac_items = [
+                item for item in pipe_payload["ac_results"] if isinstance(item, dict)
+            ]
+            from_trusted_pipe = True
+        elif stdout_ac_items:
+            # Stdout JSON can NEVER grant PASS — reject stdout PASS forgery, honor FAIL/ERROR/BLOCKED!
+            for item in stdout_ac_items:
+                st_raw = str(item.get("status") or "").upper()
+                if st_raw in {"FAIL", "ERROR", "BLOCKED"}:
+                    raw_ac_items.append(dict(item))
+                else:
+                    raw_ac_items.append(
+                        {
+                            "ac_id": str(item.get("ac_id") or "AC-1"),
+                            "status": "FAIL",
+                            "declared_rung": item.get("declared_rung") or declared_rung,
+                            "verified_at": item.get("verified_at") or achieved_env_rung,
+                            "assertions_passed": 0,
+                            "assertions_failed": 1,
+                            "failure_class": "UNTRUSTED_STDOUT_PASS_CHANNEL",
+                        }
+                    )
+        _ = from_trusted_pipe
 
         if timed_out:
             ids = list(expected_ac_ids) or ["AC-1"]
@@ -1675,6 +2108,14 @@ def run_e_strict(
                 key=lambda r: RUNG_RANK[r],
             )
     finally:
+        shim_cleanup = temp_root / "shims"
+        if shim_cleanup.exists():
+            try:
+                os.chmod(shim_cleanup, 0o700)
+                for p in shim_cleanup.iterdir():
+                    os.chmod(p, 0o700)
+            except OSError:
+                pass
         shutil.rmtree(temp_root, ignore_errors=True)
 
     return _finalize_result(
@@ -1791,27 +2232,86 @@ def _make_temp_tree_writable(root: pathlib.Path) -> None:
 
 
 def _checkout_git_commit(repo_dir: pathlib.Path, commit_sha: str, dest: pathlib.Path) -> None:
-    shutil.copytree(repo_dir, dest, symlinks=True)
-    _make_temp_tree_writable(dest)
+    """Safely extract ``commit_sha`` via ``git archive`` without executing candidate `.git/config` filters."""
+
+    _assert_safe_git_config(repo_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    git_env = {
+        "PATH": os.pathsep.join(SAFE_PATH_DIRS),
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+    }
     proc = subprocess.run(
-        ["git", *SAFE_GIT_FLAGS, "-C", str(dest), "checkout", "-q", "--force", commit_sha],
+        [
+            "git",
+            *SAFE_GIT_FLAGS,
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-C",
+            str(repo_dir),
+            "archive",
+            "--format=tar",
+            commit_sha,
+        ],
+        env=git_env,
         capture_output=True,
-        text=True,
-        timeout=20,
+        timeout=25,
         check=False,
     )
     if proc.returncode != 0:
         raise EStrictError(
             "GIT_CHECKOUT_FAILED",
-            f"failed to checkout {commit_sha}: {proc.stderr.strip()}",
+            f"failed to extract {commit_sha}: {proc.stderr.decode('utf-8', 'replace').strip()}",
         )
-    subprocess.run(
-        ["git", *SAFE_GIT_FLAGS, "-C", str(dest), "clean", "-fdx", "-q"],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
+    dest_real = dest.resolve()
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name.lstrip("./")
+            if not raw_name or raw_name == "pax_global_header":
+                continue
+            target = (dest_real / raw_name).resolve() if not member.issym() else (dest_real / raw_name)
+            if not member.issym():
+                if target != dest_real and dest_real not in target.parents:
+                    raise EStrictError(
+                        "GIT_CHECKOUT_TRAVERSAL",
+                        f"tar archive member {member.name!r} escapes destination",
+                    )
+            else:
+                parent_real = target.parent.resolve()
+                if parent_real != dest_real and dest_real not in parent_real.parents:
+                    raise EStrictError(
+                        "GIT_CHECKOUT_TRAVERSAL",
+                        f"symlink member {member.name!r} escapes destination",
+                    )
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.issym():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(member.linkname, target)
+            elif member.isreg():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                data = extracted.read() if extracted is not None else b""
+                target.write_bytes(data)
+                if member.mode & 0o111:
+                    os.chmod(target, 0o755)
+                else:
+                    os.chmod(target, 0o644)
+    _make_temp_tree_writable(dest)
 
 
 def _collect_conftest_hashes(root: pathlib.Path) -> dict[str, str]:
@@ -2054,6 +2554,14 @@ def run_e_strict_preflight(
         # 3. Inspect runner_spec env, commands, plugins, and rung honesty.
         slugs.update(_scan_runner_spec_preflight(runner_spec, head_dir.resolve()))
     finally:
+        shim_cleanup = temp_root / "shims"
+        if shim_cleanup.exists():
+            try:
+                os.chmod(shim_cleanup, 0o700)
+                for p in shim_cleanup.iterdir():
+                    os.chmod(p, 0o700)
+            except OSError:
+                pass
         shutil.rmtree(temp_root, ignore_errors=True)
 
     ordered_findings = sorted(slugs)

@@ -417,24 +417,54 @@ except ValueError:
     pass
 else:
     raise AssertionError("expected ValueError")
-print(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "declared_rung": "cpu_software_gl", "verified_at": "cpu_software_gl", "assertions_passed": 3, "assertions_failed": 0, "failure_class": None}}]}}))
+fd = os.environ.get("ORACLE_HARNESS_RESULT_FD")
+if fd:
+    with os.fdopen(int(fd), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "declared_rung": "cpu_software_gl", "verified_at": "cpu_software_gl", "assertions_passed": 3, "assertions_failed": 0, "failure_class": None}}]}}))
 PY
 """,
         encoding="utf-8",
     )
     res = runner.invoke(
         cli,
-        ["e-strict", "--task-id", "T-ES", "--candidate", str(cand), "--verify", str(verify_cli), "--ac-id", "AC-1", "--json"],
+        [
+            "e-strict",
+            "--task-id",
+            "T-ES",
+            "--candidate",
+            str(cand),
+            "--base-dir",
+            str(base_cli),
+            "--verify",
+            str(verify_cli),
+            "--ac-id",
+            "AC-1",
+            "--json",
+        ],
     )
     assert res.exit_code == 0, res.output
     es_payload = json.loads(res.output)
     assert es_payload["runner_mode"] == "E_strict"
 
+    skeleton_cli = tmp_path / "skeleton_cli.json"
+    skeleton_cli.write_text(
+        dump_json(
+            {
+                "min_reviewers": 2,
+                "invariants": {"blind_to_job1a_pass": True, "lock_before_confession": True},
+                "required_rules": [{"id": "R-NO-SKIP", "severity": "CRITICAL", "enabled": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
     review_cli = tmp_path / "review_cli.json"
     review_cli.write_text(
         dump_json(
             {
                 "task_id": "T-QA",
+                "min_reviewers": 2,
+                "invariants": {"blind_to_job1a_pass": True, "lock_before_confession": True},
+                "required_rules": [{"id": "R-NO-SKIP", "severity": "CRITICAL", "enabled": True}],
                 "ac_checks": [
                     {
                         "ac_id": "AC-1",
@@ -458,6 +488,8 @@ PY
             str(verify_cli),
             "--review",
             str(review_cli),
+            "--skeleton",
+            str(skeleton_cli),
             "--base-dir",
             str(base_cli),
             "--ref-dir",
@@ -468,7 +500,21 @@ PY
     assert res.exit_code == 0, res.output
     assert json.loads(res.output)["status"] == "PASS"
 
-    # live-uat CLI (scripted_live_cli mode, strictly pass_authority=False)
+    # live-uat CLI (scripted_live_cli mode with external --pr-metadata, strictly pass_authority=False)
+    pr_meta_cli = tmp_path / "pr_meta_cli.json"
+    pr_meta_cli.write_text(
+        dump_json(
+            {
+                "task_id": "T-LU",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": es_payload["tree_hash"],
+                "required_modes": ["scripted_live_cli"],
+                "declared_rung": "mocked_local",
+            }
+        ),
+        encoding="utf-8",
+    )
     uat_spec = tmp_path / "uat_cli.json"
     uat_spec.write_text(
         dump_json(
@@ -493,7 +539,19 @@ PY
         encoding="utf-8",
     )
     uat_out = tmp_path / "live-uat.json"
-    res = runner.invoke(cli, ["live-uat", "--manifest", str(uat_spec), "--out", str(uat_out), "--json"])
+    res = runner.invoke(
+        cli,
+        [
+            "live-uat",
+            "--manifest",
+            str(uat_spec),
+            "--pr-metadata",
+            str(pr_meta_cli),
+            "--out",
+            str(uat_out),
+            "--json",
+        ],
+    )
     assert res.exit_code == 0, res.output
     assert json.loads(res.output)["pass_authority"] is False
 

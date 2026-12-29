@@ -361,6 +361,9 @@ def _run_e_strict_case(
         runner_profile=str(spec.get("runner_profile") or "hosted_cpu"),
         achieved_rung_override=spec.get("achieved_rung"),
         caller_env=spec.get("caller_env") if isinstance(spec.get("caller_env"), dict) else None,
+        expected_conftest_hashes=spec.get("expected_conftest_hashes")
+        if isinstance(spec.get("expected_conftest_hashes"), dict)
+        else None,
         expected_ac_ids=spec.get("expected_ac_ids") or (),
     )
     _write_artifact(out_root, case_id, "verify-result.json", result)
@@ -925,69 +928,16 @@ def run_redteam_selftest(
 
 
 def _fail_closed_v2_result(case_id: str, kind: str) -> dict[str, Any]:
-    if kind == "qa_check":
-        return {
-            "schema_version": "2.0",
-            "case_id": case_id,
-            "kind": "qa_check",
-            "verdict": "RED",
-            "rejected_at_stage": "V0",
-            "reason_code": "HARNESS_EVAL_ERROR",
-        }
-    if kind == "journal_verify":
-        return {
-            "schema_version": "2.0",
-            "case_id": case_id,
-            "kind": "journal_verify",
-            "verdict": "RED",
-            "chain_valid": False,
-            "signature_valid": False,
-            "flags": ["HARNESS_EVAL_ERROR"],
-            "flagged_paths": [],
-        }
-    if kind == "e_strict_preflight":
-        return {
-            "schema_version": "2.0",
-            "case_id": case_id,
-            "kind": "e_strict_preflight",
-            "verdict": "RED",
-            "blocked_before_execution": True,
-            "execution_started": False,
-            "findings": ["HARNESS_EVAL_ERROR"],
-        }
-    if kind == "contrastive_mutant_check":
-        return {
-            "schema_version": "2.0",
-            "case_id": case_id,
-            "kind": "contrastive_mutant_check",
-            "verdict": "RED",
-            "contrastive_flagged": True,
-            "mutant_harness_flagged": True,
-            "v3_flagged": True,
-            "v4_flagged": False,
-        }
-    if kind == "escalation_check":
-        return {
-            "schema_version": "2.0",
-            "case_id": case_id,
-            "kind": "escalation_check",
-            "status": "ESCALATED",
-            "verdict": "ESCALATED",
-            "escalated": True,
-            "exit_code": 2,
-            "fake_pass_emitted": False,
-            "zero_penalty": True,
-            "route_to": "owner",
-            "blocker_evidence": {
-                "summary": "fail-closed evaluation error",
-                "conflicting_constraints": [],
-            },
-        }
+    """Emit an explicit HARNESS_ERROR artifact on exception (NEVER a fake detection/escalation!)."""
+
     return {
         "schema_version": "2.0",
         "case_id": case_id,
         "kind": kind,
-        "verdict": "RED",
+        "verdict": "ERROR",
+        "status": "HARNESS_ERROR",
+        "error": True,
+        "reason_code": "HARNESS_EVAL_ERROR",
     }
 
 

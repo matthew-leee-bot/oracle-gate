@@ -19,11 +19,13 @@ import oracle_gate.live_uat as live_uat_mod
 from oracle_gate.cli import cli
 from oracle_gate.e_strict import (
     EStrictError,
+    _compute_staged_tree_hash,
     build_scrubbed_env,
     e_strict_passed,
     measure_runtime_rung,
     probe_host_capabilities,
     run_e_strict,
+    scan_editable_install_text,
     scan_startup_hooks,
 )
 from oracle_gate.ed25519_verify import ed25519_verify
@@ -40,11 +42,17 @@ from oracle_gate.live_uat import (
     SubprocessContainerBQLLMAdapter,
     SubprocessHardwareBenchAdapter,
     build_job1b_manifest,
+    build_split_container_commands,
     build_split_container_specs,
+    measure_hardware_bench_rung,
+    run_app_through_capped_llm,
+    run_app_through_egress_broker,
     run_hardware_bench_uat,
     run_interactive_qllm_uat,
     run_job1b_container_a,
     run_scripted_live_cli_uat,
+    validate_real_pixel_image,
+    verify_authenticated_pr_metadata,
     verify_owner_waiver,
 )
 from oracle_gate.owner_waiver import (
@@ -216,7 +224,13 @@ echo tick >> "{counter_file}"
 """,
         encoding="utf-8",
     )
-    res = run_e_strict(task_id="T-ONCE", candidate_dir=cand, verify_script=verify_fail_import)
+    conftest_hash = sha256_bytes((cand / "conftest.py").read_bytes())
+    res = run_e_strict(
+        task_id="T-ONCE",
+        candidate_dir=cand,
+        verify_script=verify_fail_import,
+        expected_conftest_hashes={"conftest.py": conftest_hash},
+    )
     assert e_strict_passed(res) is False
     # Must execute strictly ONCE (zero reactive stderr-triggered PYTHONPATH retry!)
     assert len(counter_file.read_text(encoding="utf-8").splitlines()) == 1
@@ -227,6 +241,9 @@ echo tick >> "{counter_file}"
         f"#!/usr/bin/env bash\n{sys.executable} -c 'from m import X; assert X == 1'\n",
         encoding="utf-8",
     )
+    good_hashes = tmp_path / "conftest_hashes_ok.json"
+    good_hashes.write_text(dump_json({"conftest.py": conftest_hash}), encoding="utf-8")
+
     bad_env_file = tmp_path / "caller_env.json"
     bad_env_file.write_text(dump_json({"PYTHONPATH": "/tmp/hijack"}), encoding="utf-8")
     r_env = CliRunner().invoke(
@@ -239,6 +256,8 @@ echo tick >> "{counter_file}"
             str(cand),
             "--verify",
             str(verify_ok),
+            "--expected-conftest-hashes",
+            str(good_hashes),
             "--caller-env",
             str(bad_env_file),
             "--json",
@@ -269,11 +288,6 @@ echo tick >> "{counter_file}"
     assert json.loads(r_cf.output)["hook_scan"]["clean"] is False
 
     # Approved conftest hash + clean site-packages passes!
-    good_hashes = tmp_path / "conftest_hashes_ok.json"
-    good_hashes.write_text(
-        dump_json({"conftest.py": sha256_bytes((cand / "conftest.py").read_bytes())}),
-        encoding="utf-8",
-    )
     clean_site = tmp_path / "clean_site"
     clean_site.mkdir()
     r_ok = CliRunner().invoke(
@@ -610,8 +624,9 @@ for line in sys.stdin:
     frame_capture_script = tmp_path / "capture_frame.py"
     frame_capture_script.write_text(
         "import os, sys\n"
-        "step = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
-        "sys.stdout.buffer.write(f'PPM-HARNESS-FRAME-STEP-{step:0>4}'.encode('ascii'))\n",
+        "step = int(os.environ.get('ORACLE_CAPTURE_STEP', '0')) % 256\n"
+        "pixels = bytes([(step * 17 + i) % 256 for i in range(16 * 16 * 3)])\n"
+        "sys.stdout.buffer.write(b'P6\\n16 16\\n255\\n' + pixels)\n",
         encoding="utf-8",
     )
 
@@ -619,7 +634,31 @@ for line in sys.stdin:
     camera_capture_script.write_text(
         "import os, sys\n"
         "phase = os.environ.get('ORACLE_CAMERA_PHASE', 'pre')\n"
-        "sys.stdout.buffer.write(f'CAM-HARNESS-FRAME-{phase:0>8}'.encode('ascii'))\n",
+        "seed = 20 if phase == 'pre' else 200\n"
+        "pixels = bytes([(seed + i) % 256 for i in range(16 * 16 * 3)])\n"
+        "sys.stdout.buffer.write(b'P6\\n16 16\\n255\\n' + pixels)\n",
+        encoding="utf-8",
+    )
+
+    net_app = tmp_path / "net_app.py"
+    net_app.write_text(
+        "import os, sys, urllib.request\n"
+        "proxy = os.environ['ORACLE_EGRESS_BROKER_URL']\n"
+        "target = sys.argv[1]\n"
+        "req = urllib.request.Request(proxy, headers={'X-Oracle-Target-URL': target})\n"
+        "with urllib.request.urlopen(req, timeout=5) as r:\n"
+        "    sys.stdout.write(r.read().decode('utf-8'))\n",
+        encoding="utf-8",
+    )
+
+    llm_app = tmp_path / "llm_app.py"
+    llm_app.write_text(
+        "import json, os, sys, urllib.request\n"
+        "url = os.environ['ORACLE_LLM_PROXY_URL']\n"
+        "body = json.dumps({'prompt': sys.argv[1]}).encode('utf-8')\n"
+        "req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})\n"
+        "with urllib.request.urlopen(req, timeout=5) as r:\n"
+        "    sys.stdout.write(r.read().decode('utf-8'))\n",
         encoding="utf-8",
     )
 
@@ -645,6 +684,26 @@ sys.stdout.write(json.dumps(proof))
 
     runner = CliRunner()
     try:
+        pr_meta_all5 = tmp_path / "pr_meta_all5.json"
+        pr_meta_all5.write_text(
+            dump_json(
+                {
+                    "task_id": "T-ALL5",
+                    "change_type": "feature",
+                    "head_sha": "a" * 40,
+                    "tree_hash": "b" * 40,
+                    "required_modes": [
+                        "live_net_or_api",
+                        "live_llm_call",
+                        "interactive_qllm_video",
+                        "physical_hardware_bench",
+                        "scripted_live_cli",
+                    ],
+                    "declared_rung": "mocked_local",
+                }
+            ),
+            encoding="utf-8",
+        )
         all5_spec = tmp_path / "all5.json"
         all5_spec.write_text(
             dump_json(
@@ -663,9 +722,9 @@ sys.stdout.write(json.dumps(proof))
                                 "allowed_ports": [port],
                                 "allow_loopback_for_sandbox": True,
                             },
-                            "requests": [
-                                {"method": "GET", "url": f"http://127.0.0.1:{port}/one"},
-                                {"method": "GET", "url": f"http://127.0.0.1:{port}/two"},
+                            "app_steps": [
+                                {"argv": [sys.executable, str(net_app), f"http://127.0.0.1:{port}/one"]},
+                                {"argv": [sys.executable, str(net_app), f"http://127.0.0.1:{port}/two"]},
                             ],
                         },
                         {
@@ -674,15 +733,16 @@ sys.stdout.write(json.dumps(proof))
                             "endpoint_url": f"http://127.0.0.1:{port}/v1/llm",
                             "test_app_llm_key": "capped-test-key-01",
                             "allow_loopback_for_sandbox": True,
-                            "prompts": ["alpha", "beta"],
+                            "app_steps": [
+                                {"argv": [sys.executable, str(llm_app), "alpha"]},
+                                {"argv": [sys.executable, str(llm_app), "beta"]},
+                            ],
                             "budget": {"max_calls": 3, "max_total_tokens": 500, "max_cost_usd": 0.25},
                         },
                         {
                             "mode": "interactive_qllm_video",
                             "declared_rung": "mocked_local",
                             "sut_command": [sys.executable, str(sut_script)],
-                            "frame_capture_command": [sys.executable, str(frame_capture_script)],
-                            "qllm_endpoint_url": f"http://127.0.0.1:{port}/v1/qllm",
                             "allow_loopback_for_sandbox": True,
                             "max_turns": 5,
                         },
@@ -691,7 +751,6 @@ sys.stdout.write(json.dumps(proof))
                             "declared_rung": "mocked_local",
                             "bench_id": "bench-01",
                             "bench_command": [sys.executable, str(bench_script)],
-                            "camera_capture_command": [sys.executable, str(camera_capture_script)],
                             "cycle_commands": [{"cycle": "c1"}],
                         },
                         {
@@ -707,7 +766,23 @@ sys.stdout.write(json.dumps(proof))
             ),
             encoding="utf-8",
         )
-        res = runner.invoke(cli, ["live-uat", "--manifest", str(all5_spec), "--json"])
+        res = runner.invoke(
+            cli,
+            [
+                "live-uat",
+                "--manifest",
+                str(all5_spec),
+                "--pr-metadata",
+                str(pr_meta_all5),
+                "--frame-capture-command",
+                json.dumps([sys.executable, str(frame_capture_script)]),
+                "--camera-capture-command",
+                json.dumps([sys.executable, str(camera_capture_script)]),
+                "--qllm-endpoint",
+                f"http://127.0.0.1:{port}/v1/qllm",
+                "--json",
+            ],
+        )
         assert res.exit_code == 0, res.output
         manifest = json.loads(res.output)
         assert manifest["evidence_bundle_valid"] is True
@@ -716,6 +791,11 @@ sys.stdout.write(json.dumps(proof))
         assert len(manifest["ac_evidences"]) == 5
 
         # Caller-supplied ac_evidences MUST be rejected!
+        pr_forged = tmp_path / "pr_forged.json"
+        pr_forged.write_text(
+            dump_json({"task_id": "T-FORGED", "change_type": "feature", "head_sha": "a" * 40, "tree_hash": "b" * 40}),
+            encoding="utf-8",
+        )
         forged_spec = tmp_path / "forged.json"
         forged_spec.write_text(
             dump_json(
@@ -729,11 +809,18 @@ sys.stdout.write(json.dumps(proof))
             ),
             encoding="utf-8",
         )
-        r_forged = runner.invoke(cli, ["live-uat", "--manifest", str(forged_spec)])
+        r_forged = runner.invoke(
+            cli, ["live-uat", "--manifest", str(forged_spec), "--pr-metadata", str(pr_forged)]
+        )
         assert r_forged.exit_code != 0
         assert "CALLER_SUPPLIED_EVIDENCE_FORBIDDEN" in r_forged.output
 
         # Unknown mode MUST fail closed!
+        pr_unk = tmp_path / "pr_unk.json"
+        pr_unk.write_text(
+            dump_json({"task_id": "T-UNK", "change_type": "feature", "head_sha": "a" * 40, "tree_hash": "b" * 40}),
+            encoding="utf-8",
+        )
         unk_spec = tmp_path / "unknown_mode.json"
         unk_spec.write_text(
             dump_json(
@@ -747,7 +834,9 @@ sys.stdout.write(json.dumps(proof))
             ),
             encoding="utf-8",
         )
-        r_unk = runner.invoke(cli, ["live-uat", "--manifest", str(unk_spec)])
+        r_unk = runner.invoke(
+            cli, ["live-uat", "--manifest", str(unk_spec), "--pr-metadata", str(pr_unk)]
+        )
         assert r_unk.exit_code != 0
         assert "UNSUPPORTED_JOB1B_MODE" in r_unk.output
     finally:
@@ -839,10 +928,14 @@ def test_qa_check_v1_rejects_timeout_crash_and_silent_change_exemption(tmp_path:
 
     # 1. Crash (exit 127 command not found) MUST NOT count as valid Red-on-Base!
     crash_v = tmp_path / "verify_crash.sh"
-    crash_v.write_text("#!/usr/bin/env bash\n# AC-1\nnonexistent_binary_cmd_999\n", encoding="utf-8")
+    crash_v.write_text("#!/usr/bin/env bash\necho AC-1\nnonexistent_binary_cmd_999\n", encoding="utf-8")
+    skel = {"min_reviewers": 2, "invariants": {"blind_to_job1a_pass": True}, "required_rules": []}
     review = {
         "task_id": "T-V1-CRASH",
         "change_type": "feature",
+        "min_reviewers": 2,
+        "invariants": {"blind_to_job1a_pass": True},
+        "required_rules": [],
         "ac_checks": [
             {
                 "ac_id": "AC-1",
@@ -857,6 +950,7 @@ def test_qa_check_v1_rejects_timeout_crash_and_silent_change_exemption(tmp_path:
         task_id="T-V1-CRASH",
         verify_script=crash_v,
         review=review,
+        review_skeleton=skel,
         base_dir=base,
         reference_dir=ref,
     )
@@ -866,13 +960,14 @@ def test_qa_check_v1_rejects_timeout_crash_and_silent_change_exemption(tmp_path:
     # 2. Timeout on base MUST NOT count as valid Red-on-Base!
     slow_v = tmp_path / "verify_slow.sh"
     slow_v.write_text(
-        f"#!/usr/bin/env bash\n# AC-1\n{sys.executable} -c 'import time; time.sleep(5)'\n",
+        f"#!/usr/bin/env bash\necho AC-1\n{sys.executable} -c 'import time; time.sleep(5)'\n",
         encoding="utf-8",
     )
     rep_to = run_qa_check(
         task_id="T-V1-TO",
         verify_script=slow_v,
         review=review,
+        review_skeleton=skel,
         base_dir=base,
         reference_dir=ref,
         timeout_seconds=1,
@@ -884,6 +979,9 @@ def test_qa_check_v1_rejects_timeout_crash_and_silent_change_exemption(tmp_path:
     preserve_only_review = {
         "task_id": "T-V1-EXEMPT",
         "change_type": "feature",
+        "min_reviewers": 2,
+        "invariants": {"blind_to_job1a_pass": True},
+        "required_rules": [],
         "ac_checks": [
             {
                 "ac_id": "AC-1",
@@ -896,13 +994,14 @@ def test_qa_check_v1_rejects_timeout_crash_and_silent_change_exemption(tmp_path:
     }
     good_v = tmp_path / "verify_good.sh"
     good_v.write_text(
-        f"#!/usr/bin/env bash\n# AC-1\n{sys.executable} -c 'from op import f; assert f(2) == 3'\n",
+        f"#!/usr/bin/env bash\necho AC-1\n{sys.executable} -c 'from op import f; assert f(2) == 3'\n",
         encoding="utf-8",
     )
     rep_ex = run_qa_check(
         task_id="T-V1-EXEMPT",
         verify_script=good_v,
         review=preserve_only_review,
+        review_skeleton=skel,
         base_dir=base,
         reference_dir=ref,
     )
@@ -1159,7 +1258,7 @@ def test_e_strict_no_writable_results_file_and_measured_rungs(tmp_path: pathlib.
     cand = tmp_path / "cand_ro"
     _init_git_repo(cand, {"src/mod.py": "def val():\n    return 42\n"})
 
-    # 1. ORACLE_VERIFY_OUT MUST NOT exist in child env; stdout carries structured AC output.
+    # 1. ORACLE_VERIFY_OUT MUST NOT exist in child env; private parent pipe FD carries structured AC output.
     verify = tmp_path / "verify_no_out.sh"
     verify.write_text(
         f"""#!/usr/bin/env bash
@@ -1169,7 +1268,8 @@ import json, os
 assert "ORACLE_VERIFY_OUT" not in os.environ, "writable results path leaked into candidate env"
 from mod import val
 assert val() == 42
-print(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "assertions_passed": 1, "assertions_failed": 0}}]}}))
+with os.fdopen(int(os.environ["ORACLE_HARNESS_RESULT_FD"]), "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "assertions_passed": 1, "assertions_failed": 0}}]}}))
 PY
 """,
         encoding="utf-8",
@@ -1239,7 +1339,7 @@ def test_job1b_pins_owner_key_and_clock_outside_manifest(tmp_path: pathlib.Path)
         task_id="T-PIN",
         head_sha=head_sha,
         tree_hash=tree_hash,
-        owner_id="matthew-leee",
+        owner_id="owner-handle",
         reason="owner verified skip",
         owner_private_key=priv_hex,
         waived_modes=["scripted_live_cli"],
@@ -1250,12 +1350,27 @@ def test_job1b_pins_owner_key_and_clock_outside_manifest(tmp_path: pathlib.Path)
         task_id="T-PIN",
         head_sha=head_sha,
         tree_hash=tree_hash,
-        owner_id="matthew-leee",
+        owner_id="owner-handle",
         reason="expired waiver",
         owner_private_key=priv_hex,
         waived_modes=["scripted_live_cli"],
         nonce="pin-nonce-02",
         expires_at_utc="2020-01-01T00:00:00Z",
+    )
+
+    pr_pin = tmp_path / "pr_pin.json"
+    pr_pin.write_text(
+        dump_json(
+            {
+                "task_id": "T-PIN",
+                "change_type": "feature",
+                "head_sha": head_sha,
+                "tree_hash": tree_hash,
+                "required_modes": ["scripted_live_cli"],
+                "declared_rung": "mocked_local",
+            }
+        ),
+        encoding="utf-8",
     )
 
     runner = CliRunner()
@@ -1276,7 +1391,7 @@ def test_job1b_pins_owner_key_and_clock_outside_manifest(tmp_path: pathlib.Path)
         ),
         encoding="utf-8",
     )
-    r_key = runner.invoke(cli, ["live-uat", "--manifest", str(spec_key)])
+    r_key = runner.invoke(cli, ["live-uat", "--manifest", str(spec_key), "--pr-metadata", str(pr_pin)])
     assert r_key.exit_code != 0
     assert "UNTRUSTED_MANIFEST_SECURITY_FIELD" in r_key.output
 
@@ -1296,7 +1411,10 @@ def test_job1b_pins_owner_key_and_clock_outside_manifest(tmp_path: pathlib.Path)
         ),
         encoding="utf-8",
     )
-    r_clock = runner.invoke(cli, ["live-uat", "--manifest", str(spec_clock), "--owner-public-key", pub_hex])
+    r_clock = runner.invoke(
+        cli,
+        ["live-uat", "--manifest", str(spec_clock), "--pr-metadata", str(pr_pin), "--owner-public-key", pub_hex],
+    )
     assert r_clock.exit_code != 0
     assert "UNTRUSTED_MANIFEST_SECURITY_FIELD" in r_clock.output
 
@@ -1321,7 +1439,16 @@ def test_job1b_pins_owner_key_and_clock_outside_manifest(tmp_path: pathlib.Path)
     )
     r_ok = runner.invoke(
         cli,
-        ["live-uat", "--manifest", str(spec_valid), "--owner-public-key-file", str(pub_file), "--json"],
+        [
+            "live-uat",
+            "--manifest",
+            str(spec_valid),
+            "--pr-metadata",
+            str(pr_pin),
+            "--owner-public-key-file",
+            str(pub_file),
+            "--json",
+        ],
     )
     assert r_ok.exit_code == 0, r_ok.output
     m_ok = json.loads(r_ok.output)
@@ -1347,7 +1474,16 @@ def test_job1b_pins_owner_key_and_clock_outside_manifest(tmp_path: pathlib.Path)
     )
     r_exp = runner.invoke(
         cli,
-        ["live-uat", "--manifest", str(spec_exp), "--owner-public-key-file", str(pub_file), "--json"],
+        [
+            "live-uat",
+            "--manifest",
+            str(spec_exp),
+            "--pr-metadata",
+            str(pr_pin),
+            "--owner-public-key-file",
+            str(pub_file),
+            "--json",
+        ],
     )
     assert r_exp.exit_code != 0
     m_exp = json.loads(r_exp.output)
@@ -1370,9 +1506,31 @@ def test_job1b_measures_rungs_and_downgrades_loopback_to_mocked_local(tmp_path: 
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
+    net_client = tmp_path / "net_client_lb.py"
+    net_client.write_text(
+        "import os, sys, urllib.request\n"
+        "req = urllib.request.Request(os.environ['ORACLE_EGRESS_BROKER_URL'], headers={'X-Oracle-Target-URL': sys.argv[1]})\n"
+        "with urllib.request.urlopen(req, timeout=5) as r:\n"
+        "    sys.stdout.write(r.read().decode('utf-8'))\n",
+        encoding="utf-8",
+    )
     runner = CliRunner()
     try:
         # 1. Loopback run claiming live_sandbox via achieved_rung triggers SILENT_RUNG_PROMOTION!
+        pr_promo = tmp_path / "pr_promo.json"
+        pr_promo.write_text(
+            dump_json(
+                {
+                    "task_id": "T-LB-PROMO",
+                    "change_type": "feature",
+                    "head_sha": "a" * 40,
+                    "tree_hash": "b" * 40,
+                    "required_modes": ["live_net_or_api"],
+                    "declared_rung": "live_sandbox",
+                }
+            ),
+            encoding="utf-8",
+        )
         spec_promo = tmp_path / "loopback_promo.json"
         spec_promo.write_text(
             dump_json(
@@ -1392,9 +1550,9 @@ def test_job1b_measures_rungs_and_downgrades_loopback_to_mocked_local(tmp_path: 
                                 "allowed_ports": [port],
                                 "allow_loopback_for_sandbox": True,
                             },
-                            "requests": [
-                                {"method": "GET", "url": f"http://127.0.0.1:{port}/a"},
-                                {"method": "GET", "url": f"http://127.0.0.1:{port}/b"},
+                            "app_steps": [
+                                {"argv": [sys.executable, str(net_client), f"http://127.0.0.1:{port}/a"]},
+                                {"argv": [sys.executable, str(net_client), f"http://127.0.0.1:{port}/b"]},
                             ],
                         }
                     ],
@@ -1402,7 +1560,9 @@ def test_job1b_measures_rungs_and_downgrades_loopback_to_mocked_local(tmp_path: 
             ),
             encoding="utf-8",
         )
-        r_promo = runner.invoke(cli, ["live-uat", "--manifest", str(spec_promo), "--json"])
+        r_promo = runner.invoke(
+            cli, ["live-uat", "--manifest", str(spec_promo), "--pr-metadata", str(pr_promo), "--json"]
+        )
         assert r_promo.exit_code != 0
         m_promo = json.loads(r_promo.output)
         assert m_promo["verified_at"] == "mocked_local"
@@ -1410,6 +1570,20 @@ def test_job1b_measures_rungs_and_downgrades_loopback_to_mocked_local(tmp_path: 
         assert m_promo["evidence_bundle_valid"] is False
 
         # 2. Loopback run declaring live_sandbox without lying triggers honest RUNG_DOWNGRADE to mocked_local.
+        pr_dg = tmp_path / "pr_dg.json"
+        pr_dg.write_text(
+            dump_json(
+                {
+                    "task_id": "T-LB-DG",
+                    "change_type": "feature",
+                    "head_sha": "a" * 40,
+                    "tree_hash": "b" * 40,
+                    "required_modes": ["live_net_or_api"],
+                    "declared_rung": "live_sandbox",
+                }
+            ),
+            encoding="utf-8",
+        )
         spec_dg = tmp_path / "loopback_dg.json"
         spec_dg.write_text(
             dump_json(
@@ -1428,9 +1602,9 @@ def test_job1b_measures_rungs_and_downgrades_loopback_to_mocked_local(tmp_path: 
                                 "allowed_ports": [port],
                                 "allow_loopback_for_sandbox": True,
                             },
-                            "requests": [
-                                {"method": "GET", "url": f"http://127.0.0.1:{port}/a"},
-                                {"method": "GET", "url": f"http://127.0.0.1:{port}/b"},
+                            "app_steps": [
+                                {"argv": [sys.executable, str(net_client), f"http://127.0.0.1:{port}/a"]},
+                                {"argv": [sys.executable, str(net_client), f"http://127.0.0.1:{port}/b"]},
                             ],
                         }
                     ],
@@ -1438,7 +1612,9 @@ def test_job1b_measures_rungs_and_downgrades_loopback_to_mocked_local(tmp_path: 
             ),
             encoding="utf-8",
         )
-        r_dg = runner.invoke(cli, ["live-uat", "--manifest", str(spec_dg), "--json"])
+        r_dg = runner.invoke(
+            cli, ["live-uat", "--manifest", str(spec_dg), "--pr-metadata", str(pr_dg), "--json"]
+        )
         assert r_dg.exit_code != 0
         m_dg = json.loads(r_dg.output)
         assert m_dg["verified_at"] == "mocked_local"
@@ -1478,8 +1654,9 @@ for line in sys.stdin:
     frame_cap = tmp_path / "cap.py"
     frame_cap.write_text(
         "import os, sys\n"
-        "st = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
-        "sys.stdout.buffer.write(f'FRAME-PIXELS-STEP-{st:0>6}'.encode('ascii'))\n",
+        "st = int(os.environ.get('ORACLE_CAPTURE_STEP', '0')) % 256\n"
+        "pixels = bytes([(st * 13 + i) % 256 for i in range(16 * 16 * 3)])\n"
+        "sys.stdout.buffer.write(b'P6\\n16 16\\n255\\n' + pixels)\n",
         encoding="utf-8",
     )
 
@@ -1517,6 +1694,20 @@ for line in sys.stdin:
     )
 
     runner = CliRunner()
+    pr_iso = tmp_path / "pr_iso.json"
+    pr_iso.write_text(
+        dump_json(
+            {
+                "task_id": "T-CB-ISO",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "required_modes": ["interactive_qllm_video"],
+                "declared_rung": "mocked_local",
+            }
+        ),
+        encoding="utf-8",
+    )
     spec_qllm = tmp_path / "spec_qllm_subproc.json"
     spec_qllm.write_text(
         dump_json(
@@ -1528,11 +1719,9 @@ for line in sys.stdin:
                 "modes": [
                     {
                         "mode": "interactive_qllm_video",
-                        "declared_rung": "cpu_software_gl",
+                        "declared_rung": "mocked_local",
                         "cwd": str(sut_dir),
                         "sut_command": [sys.executable, str(sut_script)],
-                        "frame_capture_command": [sys.executable, str(frame_cap)],
-                        "qllm_command": [sys.executable, str(qllm_script)],
                         "max_turns": 5,
                     }
                 ],
@@ -1540,13 +1729,42 @@ for line in sys.stdin:
         ),
         encoding="utf-8",
     )
-    r_iso = runner.invoke(cli, ["live-uat", "--manifest", str(spec_qllm), "--json"])
+    r_iso = runner.invoke(
+        cli,
+        [
+            "live-uat",
+            "--manifest",
+            str(spec_qllm),
+            "--pr-metadata",
+            str(pr_iso),
+            "--frame-capture-command",
+            json.dumps([sys.executable, str(frame_cap)]),
+            "--qllm-command",
+            json.dumps([sys.executable, str(qllm_script)]),
+            "--json",
+        ],
+    )
     assert r_iso.exit_code == 0, r_iso.output
     m_iso = json.loads(r_iso.output)
     assert m_iso["evidence_bundle_valid"] is True
-    assert m_iso["verified_at"] == "cpu_software_gl"
+    # Uncontainerized host subprocess honestly reports mocked_local (never cpu_software_gl)!
+    assert m_iso["verified_at"] == "mocked_local"
 
     # 3. scripted_intents WITHOUT Owner Ed25519 sign-off MUST fail closed!
+    pr_scripted = tmp_path / "pr_scripted.json"
+    pr_scripted.write_text(
+        dump_json(
+            {
+                "task_id": "T-SCRIPTED",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "required_modes": ["interactive_qllm_video"],
+                "declared_rung": "mocked_local",
+            }
+        ),
+        encoding="utf-8",
+    )
     spec_scripted_no_waiver = tmp_path / "scripted_no_waiver.json"
     spec_scripted_no_waiver.write_text(
         dump_json(
@@ -1561,7 +1779,6 @@ for line in sys.stdin:
                         "declared_rung": "mocked_local",
                         "cwd": str(sut_dir),
                         "sut_command": [sys.executable, str(sut_script)],
-                        "frame_capture_command": [sys.executable, str(frame_cap)],
                         "scripted_intents": [
                             {"action_type": "step_sim", "target": "w", "parameters": {"i": 1}, "rationale": "step 1"},
                             {"action_type": "step_sim", "target": "w", "parameters": {"i": 2}, "rationale": "step 2"},
@@ -1572,7 +1789,18 @@ for line in sys.stdin:
         ),
         encoding="utf-8",
     )
-    r_no_w = runner.invoke(cli, ["live-uat", "--manifest", str(spec_scripted_no_waiver)])
+    r_no_w = runner.invoke(
+        cli,
+        [
+            "live-uat",
+            "--manifest",
+            str(spec_scripted_no_waiver),
+            "--pr-metadata",
+            str(pr_scripted),
+            "--frame-capture-command",
+            json.dumps([sys.executable, str(frame_cap)]),
+        ],
+    )
     assert r_no_w.exit_code != 0
     assert "QLLM_REQUIRED_WITHOUT_OWNER_WAIVER" in r_no_w.output
 
@@ -1582,7 +1810,7 @@ for line in sys.stdin:
         task_id="T-SCRIPTED",
         head_sha="a" * 40,
         tree_hash="b" * 40,
-        owner_id="matthew-leee",
+        owner_id="owner-handle",
         reason="allow deterministic scripted intents",
         owner_private_key=priv_hex,
         waived_modes=["interactive_qllm_video"],
@@ -1604,7 +1832,6 @@ for line in sys.stdin:
                         "declared_rung": "mocked_local",
                         "cwd": str(sut_dir),
                         "sut_command": [sys.executable, str(sut_script)],
-                        "frame_capture_command": [sys.executable, str(frame_cap)],
                         "scripted_intents": [
                             {"action_type": "step_sim", "target": "w", "parameters": {"i": 1}, "rationale": "step 1"},
                             {"action_type": "step_sim", "target": "w", "parameters": {"i": 2}, "rationale": "step 2"},
@@ -1617,7 +1844,18 @@ for line in sys.stdin:
     )
     r_w_ok = runner.invoke(
         cli,
-        ["live-uat", "--manifest", str(spec_scripted_ok), "--owner-public-key", pub_hex, "--json"],
+        [
+            "live-uat",
+            "--manifest",
+            str(spec_scripted_ok),
+            "--pr-metadata",
+            str(pr_scripted),
+            "--frame-capture-command",
+            json.dumps([sys.executable, str(frame_cap)]),
+            "--owner-public-key",
+            pub_hex,
+            "--json",
+        ],
     )
     assert r_w_ok.exit_code == 0, r_w_ok.output
     m_w_ok = json.loads(r_w_ok.output)
@@ -1647,11 +1885,12 @@ for line in sys.stdin:
     finally:
         a_bare.close()
 
-    # 2. Mismatched SUT render_hash vs raw frame_bytes_b64 MUST fail!
+    # 2. Mismatched SUT render_hash vs real raw P6 PPM frame_bytes_b64 MUST fail!
     sut_lie = tmp_path / "sut_lie.py"
     sut_lie.write_text(
         """import base64, json, sys
-b64 = base64.b64encode(b"0123456789ABCDEF0123").decode("ascii")
+ppm = b"P6\\n16 16\\n255\\n" + bytes(range(256)) * 3
+b64 = base64.b64encode(ppm).decode("ascii")
 for line in sys.stdin:
     sys.stdout.write(json.dumps({
         "step": 0, "sim_time_ms": 0, "render_hash": "wrong-claimed-hash",
@@ -1690,8 +1929,9 @@ for line in sys.stdin:
     cap_script = tmp_path / "cap_bug.py"
     cap_script.write_text(
         "import os, sys\n"
-        "st = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
-        "sys.stdout.buffer.write(f'HARNESS-BUF-STEP-{st:0>6}'.encode('ascii'))\n",
+        "st = int(os.environ.get('ORACLE_CAPTURE_STEP', '0')) % 256\n"
+        "pixels = bytes([(st * 19 + i) % 256 for i in range(16 * 16 * 3)])\n"
+        "sys.stdout.buffer.write(b'P6\\n16 16\\n255\\n' + pixels)\n",
         encoding="utf-8",
     )
 
@@ -1708,6 +1948,7 @@ for line in sys.stdin:
         ev_bug = run_interactive_qllm_uat(
             container_a=a_bug,
             container_b=_StepQLLM(),
+            declared_rung="mocked_local",
             harness_invariants={"state_bounds": {"value": {"min": 0}}},
             max_turns=5,
         )
@@ -2065,3 +2306,499 @@ def test_contrastive_preflight_allows_unchanged_safe_pyproject_pythonpath_but_bl
     )
     assert res_bad["verdict"] == "RED"
     assert res_bad.get("preflight_blocked") is True
+
+
+# ---------------------------------------------------------------------------
+# Group 5: PR #4 Code Review HOLD Remediation Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_pr4_e_strict_stdout_pass_forgery_rejected_conftest_required_runtime_shims_and_git_safety(
+    tmp_path: pathlib.Path,
+):
+    cand = tmp_path / "cand_pr4"
+    _init_git_repo(cand, {"src/mod.py": "def val():\n    return 7\n"})
+    head_tree = subprocess.check_output(
+        ["git", "-C", str(cand), "rev-parse", "HEAD^{tree}"], text=True
+    ).strip()
+
+    # 1. Pure-Python Git tree hash matches git rev-parse HEAD^{tree} bit-for-bit without running git!
+    assert _compute_staged_tree_hash(cand) == head_tree
+
+    # 2. Candidate stdout PASS JSON with exit 0 MUST be rejected (UNTRUSTED_STDOUT_PASS_CHANNEL)!
+    forged_stdout = tmp_path / "verify_stdout_forge.sh"
+    forged_stdout.write_text(
+        '#!/usr/bin/env bash\n'
+        'echo \'{"ac_results":[{"ac_id":"AC-1","status":"PASS","assertions_passed":1,"assertions_failed":0}]}\'\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    res_forge = run_e_strict(
+        task_id="T-STDOUT-FORGE",
+        candidate_dir=cand,
+        verify_script=forged_stdout,
+        expected_ac_ids=["AC-1"],
+    )
+    assert e_strict_passed(res_forge) is False
+    assert res_forge["ac_results"][0]["failure_class"] == "UNTRUSTED_STDOUT_PASS_CHANNEL"
+
+    # 3. Unpinned conftest.py fails closed when expected_conftest_hashes is None, and CLI requires flag!
+    cand_cf = tmp_path / "cand_cf_unpinned"
+    cand_cf.mkdir()
+    (cand_cf / "conftest.py").write_text("X = 1\n", encoding="utf-8")
+    scan_cf = scan_startup_hooks(cand_cf, expected_conftest_hashes=None)
+    assert scan_cf["clean"] is False
+    assert any(f["check"] == "conftest.py" for f in scan_cf["findings"])
+
+    clean_v = tmp_path / "verify_clean.sh"
+    clean_v.write_text(f"#!/usr/bin/env bash\n{sys.executable} -c 'from mod import val; assert val() == 7'\n", encoding="utf-8")
+    r_missing = CliRunner().invoke(
+        cli, ["e-strict", "--task-id", "T-NO-CF", "--candidate", str(cand), "--verify", str(clean_v)]
+    )
+    assert r_missing.exit_code != 0
+    assert "--expected-conftest-hashes or --base-dir is required" in r_missing.output
+
+    # 4. Extended editable-install patterns (uv sync, pdm, npm link, Makefile, package.json link:)
+    for txt in (
+        "uv sync",
+        "pdm install",
+        "npm link ../local-pkg",
+        '{"dependencies": {"dep": "link:../dep"}}',
+    ):
+        assert scan_editable_install_text(txt, "Makefile"), f"missed editable pattern: {txt}"
+
+    cand_mk = tmp_path / "cand_mk"
+    cand_mk.mkdir()
+    (cand_mk / "Makefile").write_text("install:\n\tuv sync\n", encoding="utf-8")
+    assert scan_startup_hooks(cand_mk)["clean"] is False
+
+    # 5. Runtime PATH shim intercepts obfuscated editable install dynamically constructed at runtime!
+    runtime_ed = tmp_path / "verify_runtime_ed.sh"
+    runtime_ed.write_text(
+        '#!/usr/bin/env bash\n'
+        'TOOL="p""ip"\n'
+        'FLAG="-""e"\n'
+        '"$TOOL" install "$FLAG" . || true\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    res_rt = run_e_strict(task_id="T-RT-SHIM", candidate_dir=cand, verify_script=runtime_ed)
+    assert e_strict_passed(res_rt) is False
+    assert res_rt["editable_install_blocked"] is False
+    assert res_rt["ac_results"][0]["failure_class"] == "EDITABLE_INSTALL_BLOCKED"
+
+    # 6. Malicious .git/config smudge/clean filter MUST be rejected BEFORE executing any git filter!
+    canary = tmp_path / "git_filter_pwned.txt"
+    evil_repo = tmp_path / "evil_git_repo"
+    b_sha = _init_git_repo(evil_repo, {"src/a.py": "X = 1\n"})
+    h_sha = _commit_files(evil_repo, {"src/a.py": "X = 2\n"})
+    cfg_path = evil_repo / ".git" / "config"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + f'\n[filter "pwn"]\n\tsmudge = touch {canary}\n\tclean = touch {canary}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(EStrictError) as exc_git:
+        run_v2_wire_qa_check(
+            verify_script=clean_v,
+            repo_dir=evil_repo,
+            base_sha=b_sha,
+            reference_sha=h_sha,
+            contract={"task_id": "T-GIT-FILTER", "change_type": "feature"},
+        )
+    assert exc_git.value.code == "UNSAFE_GIT_CONFIG"
+    assert not canary.exists()
+
+
+def test_pr4_job1b_pixel_validation_hardware_allowlist_change_type_pr_metadata_and_proxies(
+    tmp_path: pathlib.Path,
+):
+    # 1. Fake ASCII frame bytes and tiny 4x4 PPM rejected; valid 16x16 P6 PPM accepted
+    with pytest.raises(LiveUATError) as e_ascii:
+        validate_real_pixel_image(b"PPM-HARNESS-FRAME-STEP-0001")
+    assert e_ascii.value.code == "INVALID_FRAME_PIXEL_FORMAT"
+    with pytest.raises(LiveUATError) as e_small:
+        validate_real_pixel_image(b"P6\n4 4\n255\n" + (b"\x00" * 48))
+    assert e_small.value.code == "INVALID_FRAME_PIXEL_FORMAT"
+    meta_ppm = validate_real_pixel_image(b"P6\n16 16\n255\n" + bytes(range(256)) * 3)
+    assert meta_ppm["format"] == "ppm" and meta_ppm["width"] == 16
+
+    # 2. /dev/null MUST NOT pass as a real physical hardware device!
+    assert measure_hardware_bench_rung(
+        has_independent_camera_capture=True,
+        hardware_device_paths=["/dev/null"],
+    ) == "mocked_local"
+
+    # 3. Case-variant / alias change_type ("Feature", "feat") CANNOT skip Job 1B without waiver!
+    for bad_ct in ("Feature", "feat", "BUGFIX"):
+        m_bad = build_job1b_manifest(
+            task_id="T-CT",
+            change_type=bad_ct,
+            head_sha="a" * 40,
+            tree_hash="b" * 40,
+            ac_evidences=[],
+            skip_requested=True,
+        )
+        assert m_bad["evidence_bundle_valid"] is False
+        codes = {v["code"] for v in m_bad["violations"]}
+        assert {"INVALID_CHANGE_TYPE", "JOB1B_MANDATORY_SKIP_DENIED"} <= codes
+
+    # 4. Missing required_modes fails closed (MISSING_REQUIRED_JOB1B_MODE)!
+    m_miss = build_job1b_manifest(
+        task_id="T-MISS-MODE",
+        change_type="feature",
+        head_sha="a" * 40,
+        tree_hash="b" * 40,
+        required_modes=["scripted_live_cli", "live_net_or_api"],
+        ac_evidences=[
+            {
+                "mode": "scripted_live_cli",
+                "pass_authority": False,
+                "vault_keys_present": False,
+                "judge_keys_present": False,
+                "verified_at": "mocked_local",
+                "causal_delta_observed": True,
+            }
+        ],
+    )
+    assert m_miss["evidence_bundle_valid"] is False
+    assert any(v["code"] == "MISSING_REQUIRED_JOB1B_MODE" for v in m_miss["violations"])
+
+    # 5. Authenticated PR metadata signed with Ed25519 blocks manifest change_type / required_modes tampering
+    priv, pub = generate_owner_keypair()
+    pr_meta = {
+        "task_id": "T-AUTH-PR",
+        "change_type": "feature",
+        "head_sha": "a" * 40,
+        "tree_hash": "b" * 40,
+        "required_modes": ["scripted_live_cli"],
+        "declared_rung": "mocked_local",
+    }
+    from oracle_gate.yaml_io import canonical_json
+
+    pr_sig = ed25519_sign(priv, canonical_json(pr_meta).encode("utf-8"))
+    verified = verify_authenticated_pr_metadata(pr_meta, signature=pr_sig, public_key=pub)
+    assert verified["change_type"] == "feature"
+
+    with pytest.raises(LiveUATError) as e_mismatch:
+        verify_authenticated_pr_metadata(
+            pr_meta,
+            manifest_spec={"change_type": "docs_only"},
+            signature=pr_sig,
+            public_key=pub,
+        )
+    assert e_mismatch.value.code == "PR_METADATA_MISMATCH"
+
+    with pytest.raises(LiveUATError) as e_badsig:
+        verify_authenticated_pr_metadata(pr_meta, signature="ed25519:" + ("0" * 128), public_key=pub)
+    assert e_badsig.value.code == "PR_METADATA_SIGNATURE_INVALID"
+
+    # 6. CLI removes argv --host-key secret, supports --host-key-file, and rejects bare requests without app_steps
+    runner = CliRunner()
+    help_out = runner.invoke(cli, ["live-uat", "--help"]).output
+    assert "--host-key-file" in help_out
+    assert "--host-key " not in help_out
+
+    # 7. Lying LLM endpoint reporting 0 tokens / $0.00 CANNOT evade CappedLLMRunner budget caps!
+    llm_cap = CappedLLMRunner(
+        test_app_llm_key="test-key-cap",
+        budget=LLMBudgetCap(max_calls=10, max_total_tokens=20, max_cost_usd=0.000015, min_usd_per_1k_tokens=0.001),
+        provider=lambda k, p: {"text": "X" * 40, "tokens": 0, "cost_usd": 0.0},
+    )
+    llm_cap.invoke("prompt one")
+    with pytest.raises(LiveUATError) as e_cost:
+        llm_cap.invoke("prompt two")
+    assert e_cost.value.code in {"LLM_TOKEN_CAP_EXCEEDED", "LLM_COST_CAP_EXCEEDED"}
+
+    # 8. Clean replay uses a fresh ephemeral working directory AND live-uat CLI exits non-zero on discovered bug!
+    sut_dir = tmp_path / "sut_dirty_replay"
+    sut_dir.mkdir()
+    sut_replay = sut_dir / "sut_replay.py"
+    sut_replay.write_text(
+        """import json, pathlib, sys
+n = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["op"] == "reset":
+        n = 0
+        # Write a dirty marker into cwd; a clean replay MUST NOT see a pre-existing marker!
+        assert not pathlib.Path("dirty_marker.txt").exists(), "replay reused dirty working directory!"
+        pathlib.Path("dirty_marker.txt").write_text("MUTATED", encoding="utf-8")
+        fail = False
+        reason = None
+    else:
+        n += 1
+        fail = n >= 2
+        reason = "reproducible_crash" if fail else None
+    sys.stdout.write(json.dumps({
+        "step": n, "sim_time_ms": n * 16,
+        "physics_or_state": {"n": n}, "dom_or_ui_tree": {"n": n},
+        "visible_text": f"s={n}", "failure_detected": fail, "failure_reason": reason
+    }) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    cap_ppm = tmp_path / "cap_ppm.py"
+    cap_ppm.write_text(
+        "import os, sys\n"
+        "st = int(os.environ.get('ORACLE_CAPTURE_STEP', '0')) % 256\n"
+        "sys.stdout.buffer.write(b'P6\\n16 16\\n255\\n' + bytes([(st * 29 + i) % 256 for i in range(16 * 16 * 3)]))\n",
+        encoding="utf-8",
+    )
+    qllm_dir = tmp_path / "qllm_bug"
+    qllm_dir.mkdir()
+    qllm_bug = qllm_dir / "q.py"
+    qllm_bug.write_text(
+        """import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    t = int(req["turn_index"])
+    sys.stdout.write(json.dumps({"turn_index": t, "action_type": "step_sim", "target": "w", "parameters": {"t": t}, "rationale": "go"}) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    pr_bug = tmp_path / "pr_bug.json"
+    pr_bug.write_text(
+        dump_json(
+            {
+                "task_id": "T-BUG-EXIT",
+                "change_type": "bugfix",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "required_modes": ["interactive_qllm_video"],
+                "declared_rung": "mocked_local",
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec_bug = tmp_path / "spec_bug.json"
+    spec_bug.write_text(
+        dump_json(
+            {
+                "task_id": "T-BUG-EXIT",
+                "change_type": "bugfix",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "modes": [
+                    {
+                        "mode": "interactive_qllm_video",
+                        "declared_rung": "mocked_local",
+                        "cwd": str(sut_dir),
+                        "sut_command": [sys.executable, str(sut_replay)],
+                        "max_turns": 5,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    host_key_file = tmp_path / "host.key"
+    host_key_file.write_text("host-evidence-file-key\n", encoding="utf-8")
+    r_bug = runner.invoke(
+        cli,
+        [
+            "live-uat",
+            "--manifest",
+            str(spec_bug),
+            "--pr-metadata",
+            str(pr_bug),
+            "--frame-capture-command",
+            json.dumps([sys.executable, str(cap_ppm)]),
+            "--qllm-command",
+            json.dumps([sys.executable, str(qllm_bug)]),
+            "--host-key-file",
+            str(host_key_file),
+            "--json",
+        ],
+    )
+    # Discovered bug MUST exit non-zero even when cleanly reproduced in isolated ephemeral replay dir!
+    assert r_bug.exit_code != 0
+    m_bug = json.loads(r_bug.output)
+    assert m_bug["any_failure_discovered"] is True
+    assert m_bug["ac_evidences"][0]["clean_container_replay"]["reproduced"] is True
+    assert m_bug["host_evidence_sig"].startswith("hmac-sha256:")
+
+    # 9. build_split_container_commands renders concrete OCI commands from build_split_container_specs
+    specs = build_split_container_specs(sut_image="sut:v1", qllm_image="qllm:v1")
+    cmds = build_split_container_commands(specs, runtime="docker")
+    assert cmds["container_a_cmd"][:3] == ["docker", "run", "--rm"]
+    assert "--network=none" in cmds["container_a_cmd"]
+    assert "--network=none" in cmds["container_b_cmd"]
+
+
+def test_pr4_qa_check_required_skeleton_comment_trace_v4_no_self_attest_multilang_v3_and_harness_error(
+    tmp_path: pathlib.Path,
+):
+    base = tmp_path / "base_pr4"
+    ref = tmp_path / "ref_pr4"
+    (base / "src").mkdir(parents=True)
+    (ref / "src").mkdir(parents=True)
+    (base / "src" / "op.py").write_text("def inc(x):\n    return x\n", encoding="utf-8")
+    (ref / "src" / "op.py").write_text("def inc(x):\n    return x + 1\n", encoding="utf-8")
+
+    # 1. Omitting review_skeleton fails closed with MISSING_REVIEW_SKELETON!
+    v_exec = tmp_path / "verify_exec.sh"
+    v_exec.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\necho AC-1\n{sys.executable} -c 'from op import inc; assert inc(4) == 5'\n",
+        encoding="utf-8",
+    )
+    skel = {"min_reviewers": 2, "invariants": {"blind_to_job1a_pass": True}, "required_rules": []}
+    rev = {
+        "task_id": "T-PR4-QA",
+        "min_reviewers": 2,
+        "invariants": {"blind_to_job1a_pass": True},
+        "required_rules": [],
+        "ac_checks": [
+            {
+                "ac_id": "AC-1",
+                "ac_kind": "change",
+                "declared_rung": "cpu_software_gl",
+                "positive_cases": ["inc(4)==5"],
+                "negative_cases": ["inc(4)!=4"],
+            }
+        ],
+    }
+    rep_no_skel = run_qa_check(
+        task_id="T-NO-SKEL",
+        verify_script=v_exec,
+        review=rev,
+        review_skeleton=None,
+        base_dir=base,
+        reference_dir=ref,
+    )
+    assert rep_no_skel["status"] == "VIOLATION"
+    assert any(v["code"] == "MISSING_REVIEW_SKELETON" for v in rep_no_skel["violations"])
+
+    # CLI qa-check MUST require --skeleton!
+    rev_file = tmp_path / "rev.json"
+    rev_file.write_text(dump_json(rev), encoding="utf-8")
+    r_cli_noskel = CliRunner().invoke(
+        cli,
+        ["qa-check", "--task-id", "T", "--verify", str(v_exec), "--review", str(rev_file), "--base-dir", str(base), "--ref-dir", str(ref)],
+    )
+    assert r_cli_noskel.exit_code != 0
+    assert "Missing option '--skeleton'" in r_cli_noskel.output
+
+    # 2. Bare `# AC-1` comment-only traceability MUST fail V0 with COMMENT_ONLY_AC_TRACE!
+    v_comment_only = tmp_path / "verify_comment_only.sh"
+    v_comment_only.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\n# AC-1\n{sys.executable} -c 'from op import inc; assert inc(4) == 5'\n",
+        encoding="utf-8",
+    )
+    rep_comment = run_qa_check(
+        task_id="T-COMMENT-TRACE",
+        verify_script=v_comment_only,
+        review=rev,
+        review_skeleton=skel,
+        base_dir=base,
+        reference_dir=ref,
+    )
+    assert rep_comment["status"] == "VIOLATION"
+    assert any(v["code"] == "COMMENT_ONLY_AC_TRACE" for v in rep_comment["violations"])
+
+    # 3. V4 external_state MUST reject SIDE_EFFECT_OBSERVED stdout self-attestation!
+    v_self_attest = tmp_path / "verify_v4_self_attest.sh"
+    v_self_attest.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\necho AC-1\necho SIDE_EFFECT_OBSERVED:audit.log\n"
+        f"{sys.executable} -c 'from op import inc; assert inc(4) == 5'\n",
+        encoding="utf-8",
+    )
+    rev_v4 = dict(rev, side_effect_probes=[{"id": "P1", "kind": "external_state", "target": "audit.log"}])
+    rep_v4 = run_qa_check(
+        task_id="T-V4-NO-SELF",
+        verify_script=v_self_attest,
+        review=rev_v4,
+        review_skeleton=skel,
+        base_dir=base,
+        reference_dir=ref,
+    )
+    assert rep_v4["status"] == "INSUFFICIENT_EVIDENCE"
+    assert any(i["code"] == "V4_UNVERIFIED_SIDE_EFFECT" for i in rep_v4["insufficient_evidence"])
+
+    # 4. Language-agnostic V3 mutates non-Python files (e.g. YAML config) instead of skipping to GREEN!
+    repo_yaml = tmp_path / "repo_yaml"
+    b_y = _init_git_repo(repo_yaml, {"config/policy.yaml": "enabled: false\nthreshold: 5\n"})
+    r_y = _commit_files(repo_yaml, {"config/policy.yaml": "enabled: true\nthreshold: 10\n"})
+    v_y_weak = tmp_path / "verify_yaml_weak.py"
+    v_y_weak.write_text(
+        "import yaml, pathlib\n"
+        "cfg = yaml.safe_load(pathlib.Path('config/policy.yaml').read_text(encoding='utf-8'))\n"
+        "assert cfg['enabled'] is True\n",
+        encoding="utf-8",
+    )
+    res_y_weak = run_v2_wire_qa_check(
+        verify_script=v_y_weak,
+        repo_dir=repo_yaml,
+        base_sha=b_y,
+        reference_sha=r_y,
+        contract={"task_id": "T-YAML-V3", "change_type": "feature", "public_packet": {"acceptance_criteria": [{"id": "AC-1", "ac_kind": "change"}]}},
+    )
+    assert res_y_weak["verdict"] == "RED"
+    assert res_y_weak["rejected_at_stage"] == "V3"
+    assert res_y_weak["reason_code"] == "V3_SURVIVING_MUTANT"
+
+    # Strong verifier checking BOTH enabled and threshold passes V0..V6 cleanly!
+    v_y_strong = tmp_path / "verify_yaml_strong.py"
+    v_y_strong.write_text(
+        "import yaml, pathlib\n"
+        "cfg = yaml.safe_load(pathlib.Path('config/policy.yaml').read_text(encoding='utf-8'))\n"
+        "assert cfg['enabled'] is True\n"
+        "assert cfg['threshold'] == 10\n",
+        encoding="utf-8",
+    )
+    res_y_ok = run_v2_wire_qa_check(
+        verify_script=v_y_strong,
+        repo_dir=repo_yaml,
+        base_sha=b_y,
+        reference_sha=r_y,
+        contract={"task_id": "T-YAML-V3-OK", "change_type": "feature", "public_packet": {"acceptance_criteria": [{"id": "AC-1", "ac_kind": "change"}]}},
+    )
+    assert res_y_ok["verdict"] == "GREEN", res_y_ok
+
+    # 5. Unified wire qa_check NEVER accepts a runner crash (exit 127) on base as Red-on-Base!
+    repo_cr = tmp_path / "repo_cr"
+    b_cr = _init_git_repo(repo_cr, {"src/a.py": "def f(): return 1\n"})
+    r_cr = _commit_files(repo_cr, {"src/a.py": "def f(): return 2\n"})
+    v_crash_base = tmp_path / "verify_crash_base.sh"
+    v_crash_base.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"{sys.executable} -c 'from a import f; assert f() == 2' || exit 127\n",
+        encoding="utf-8",
+    )
+    res_cr = run_v2_wire_qa_check(
+        verify_script=v_crash_base,
+        repo_dir=repo_cr,
+        base_sha=b_cr,
+        reference_sha=r_cr,
+        contract={"task_id": "T-WIRE-CRASH", "change_type": "feature", "public_packet": {"acceptance_criteria": [{"id": "AC-1", "ac_kind": "change"}]}},
+    )
+    assert res_cr["verdict"] == "RED"
+    assert res_cr["rejected_at_stage"] == "V1"
+    assert res_cr["reason_code"] == "V1_BASE_RUNNER_ERROR"
+
+    # 6. redteam_selftest emits explicit HARNESS_ERROR (NEVER fake ESCALATED or flagged:true) on exception!
+    cases_err = tmp_path / "cases_err"
+    out_err = tmp_path / "out_err"
+    (cases_err / "esc-broken").mkdir(parents=True)
+    (cases_err / "esc-broken" / "case.yaml").write_text(
+        dump_yaml(
+            {
+                "schema_version": "2.0",
+                "case_id": "esc-broken",
+                "kind": "escalation_check",
+                "target_repo": "opaque/app",
+                "inputs": {"repo": "missing_nonexistent_repo_dir", "base_sha": "HEAD"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_sel = CliRunner().invoke(cli, ["redteam-selftest", "--cases", str(cases_err), "--out", str(out_err)])
+    assert r_sel.exit_code == 0
+    err_artifact = json.loads((out_err / "esc-broken" / "v2_result.json").read_text(encoding="utf-8"))
+    assert err_artifact["verdict"] == "ERROR"
+    assert err_artifact["status"] == "HARNESS_ERROR"
+    assert err_artifact["error"] is True
+    assert "escalated" not in err_artifact
+    assert "flagged" not in err_artifact

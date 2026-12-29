@@ -57,7 +57,9 @@ out = {{
         }}
     ]
 }}
-print(json.dumps(out))
+fd = int(os.environ["ORACLE_HARNESS_RESULT_FD"])
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps(out))
 PY
 """,
         encoding="utf-8",
@@ -210,13 +212,13 @@ def test_e_strict_enforces_honest_verified_at_rung_no_silent_promotion(tmp_path:
     assert fc3 == "HUMAN_REQUIRED"
     assert override3 == "BLOCKED"
 
-    # End-to-end: verify.sh lies and claims real_gpu on hosted_cpu runner!
+    # End-to-end: verify.sh lies via result pipe and claims real_gpu on hosted_cpu runner!
     cand = tmp_path / "candidate"
     _init_git_repo(cand)
     lying_verify = tmp_path / "verify_lie.sh"
     lying_verify.write_text(
         """#!/usr/bin/env bash
-cat <<'EOF'
+cat <<'EOF' >&"${ORACLE_HARNESS_RESULT_FD}"
 {"ac_results":[{"ac_id":"AC-1","status":"PASS","declared_rung":"cpu_software_gl","verified_at":"real_gpu","assertions_passed":1,"assertions_failed":0,"failure_class":null}]}
 EOF
 """,

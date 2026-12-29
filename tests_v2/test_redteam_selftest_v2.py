@@ -245,17 +245,33 @@ def test_redteam_selftest_v2_real_production_gates_green_and_red(tmp_path: pathl
 
 
 def test_v2_code_and_tests_preserve_zero_repo_coupling():
-    banned = ["finance" + "Bot", "finance" + "bot", "lamp" + "-v2", "lamp" + "_v2", "dr" + "ive"]
+    banned = [
+        "".join(("finance", "Bot")),
+        "".join(("finance", "bot")),
+        "-".join(("lamp", "v2")),
+        "_".join(("lamp", "v2")),
+        "".join(("dr", "ive")),
+        "-".join(("matthew", "leee")),
+    ]
+    scan_paths: list[pathlib.Path] = []
+    for sub in ("src", "tests", "tests_v2", "toys"):
+        d = ROOT / sub
+        if d.is_dir():
+            scan_paths.extend(p for p in d.rglob("*") if p.is_file())
+    for single in ("Dockerfile", "pyproject.toml", "README.md"):
+        f = ROOT / single
+        if f.is_file():
+            scan_paths.append(f)
+
     failures: list[str] = []
-    for directory in (ROOT / "src", ROOT / "tests_v2"):
-        for path in directory.rglob("*"):
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            for ident in banned:
-                if re.search(re.escape(ident), text, flags=re.IGNORECASE):
-                    failures.append(f"{path.relative_to(ROOT)} matched {ident!r}")
+    for path in scan_paths:
+        if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for ident in banned:
+            if re.search(re.escape(ident), text, flags=re.IGNORECASE):
+                failures.append(f"{path.relative_to(ROOT)} matched {ident!r}")
     assert failures == []

@@ -66,7 +66,10 @@ payload = {{
         }}
     ]
 }}
-print(json.dumps(payload))
+fd = os.environ.get("ORACLE_HARNESS_RESULT_FD")
+if fd:
+    with os.fdopen(int(fd), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload))
 PY
 """,
         encoding="utf-8",
@@ -185,6 +188,7 @@ PY
         task_id="TASK-QA-V1",
         verify_script=bad_verify,
         review=bad_review,
+        review_skeleton=_skeleton(),
         base_dir=base,
         reference_dir=ref,
     )
@@ -218,7 +222,10 @@ else:
     raise AssertionError("expected ValueError")
 assert total_price(0, 10) == 0
 
-print(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "declared_rung": "cpu_software_gl", "verified_at": "cpu_software_gl", "assertions_passed": 2, "assertions_failed": 0, "failure_class": None}}]}}))
+fd = os.environ.get("ORACLE_HARNESS_RESULT_FD")
+if fd:
+    with os.fdopen(int(fd), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "declared_rung": "cpu_software_gl", "verified_at": "cpu_software_gl", "assertions_passed": 2, "assertions_failed": 0, "failure_class": None}}]}}))
 PY
 """,
         encoding="utf-8",
@@ -227,6 +234,7 @@ PY
         task_id="TASK-QA-V3",
         verify_script=weak_verify,
         review=_valid_review(),
+        review_skeleton=_skeleton(),
         base_dir=base,
         reference_dir=ref,
     )
@@ -251,6 +259,7 @@ def test_qa_check_v4_distinguishes_insufficient_evidence_vs_violation(tmp_path: 
         task_id="TASK-QA-V4A",
         verify_script=verify,
         review=review_unverified,
+        review_skeleton=_skeleton(),
         base_dir=base,
         reference_dir=ref,
     )
@@ -268,6 +277,7 @@ def test_qa_check_v4_distinguishes_insufficient_evidence_vs_violation(tmp_path: 
         task_id="TASK-QA-V4B",
         verify_script=tamper_verify,
         review=_valid_review(),
+        review_skeleton=_skeleton(),
         base_dir=base,
         reference_dir=ref,
     )
@@ -297,6 +307,7 @@ def test_qa_check_v0_rejects_unconditional_always_fail_checks(tmp_path: pathlib.
             task_id=f"TASK-QA-V0-AF-{idx}",
             verify_script=vscript,
             review=_valid_review(),
+            review_skeleton=_skeleton(),
             base_dir=base,
             reference_dir=ref,
         )

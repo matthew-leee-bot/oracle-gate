@@ -270,8 +270,9 @@ for line in sys.stdin:
     frame_grabber = tmp_path / "grab_frame.py"
     frame_grabber.write_text(
         "import os, sys\n"
-        "step = os.environ.get('ORACLE_CAPTURE_STEP', '0')\n"
-        "sys.stdout.buffer.write(f'P6\\n4 4\\n255\\nFRAME-DATA-STEP-{step:0>4}'.encode('ascii'))\n",
+        "step = int(os.environ.get('ORACLE_CAPTURE_STEP', '0')) % 256\n"
+        "pixels = bytes([(step + i) % 256 for i in range(16 * 16 * 3)])\n"
+        "sys.stdout.buffer.write(b'P6\\n16 16\\n255\\n' + pixels)\n",
         encoding="utf-8",
     )
 
@@ -284,7 +285,7 @@ for line in sys.stdin:
                 "turn_index": turn,
                 "action_type": "set_control",
                 "target": "throttle_pedal",
-                "parameters": {"throttle": 1},
+                "parameters": {"throttle": 1, "step": turn},
                 "rationale": f"advance simulation on turn {turn}",
             }
 
@@ -298,7 +299,7 @@ for line in sys.stdin:
         ev = run_interactive_qllm_uat(
             container_a=sut,
             container_b=_CaMeLQLLM(),
-            declared_rung="cpu_software_gl",
+            declared_rung="mocked_local",
             seed=42,
             fixed_timestep_ms=20,
             max_turns=10,
@@ -307,7 +308,7 @@ for line in sys.stdin:
         sut.close()
 
     assert ev["pass_authority"] is False
-    assert ev["verified_at"] == "cpu_software_gl"
+    assert ev["verified_at"] == "mocked_local"
     assert ev["frame_captured_by_harness"] is True
     assert ev["causal_3way_deltas"]["all_three_channels_observed"] is True
     # Prompt injection on step 2 was quarantined BEFORE Container B saw it!
@@ -405,6 +406,11 @@ def test_prompt_injection_scanner_catches_unicode_smuggling_and_base64():
 # ---------------------------------------------------------------------------
 
 
+def _ppm_frame(seed_byte: int) -> bytes:
+    pixels = bytes([(seed_byte + i) % 256 for i in range(16 * 16 * 3)])
+    return b"P6\n16 16\n255\n" + pixels
+
+
 def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
     class _BenchAdapter:
         def bench_id(self) -> str:
@@ -416,9 +422,9 @@ def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
                 started_at_utc="2026-12-28T08:00:00Z",
                 completed_at_utc="2026-12-28T08:02:00Z",
                 camera_frames=(
-                    {"ts_utc": "2026-12-28T08:00:01Z", "frame_bytes": b"RAW-FRAME-PRE-0001", "phase": "pre"},
-                    {"ts_utc": "2026-12-28T08:01:00Z", "frame_bytes": b"RAW-FRAME-ACT-0002", "phase": "active"},
-                    {"ts_utc": "2026-12-28T08:01:59Z", "frame_bytes": b"RAW-FRAME-PST-0003", "phase": "post"},
+                    {"ts_utc": "2026-12-28T08:00:01Z", "frame_bytes": _ppm_frame(10), "phase": "pre"},
+                    {"ts_utc": "2026-12-28T08:01:00Z", "frame_bytes": _ppm_frame(80), "phase": "active"},
+                    {"ts_utc": "2026-12-28T08:01:59Z", "frame_bytes": _ppm_frame(180), "phase": "post"},
                 ),
                 sensor_readings=(
                     {"ts_utc": "2026-12-28T08:00:01Z", "channel": "temp_c", "value": 22.5, "unit": "C"},
@@ -446,7 +452,7 @@ def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
             return "frozen-bench"
 
         def execute_cycle(self, cycle_index: int, cmd: Mapping[str, Any]) -> HardwareCycleProof:
-            same = b"FROZEN-FRAME-BYTES-000"
+            same = _ppm_frame(42)
             return HardwareCycleProof(
                 cycle_index=cycle_index,
                 started_at_utc="2026-12-28T08:00:00Z",
