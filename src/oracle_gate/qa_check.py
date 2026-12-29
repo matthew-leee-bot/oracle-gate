@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 from typing import Any, Mapping, Sequence
 
 from .e_strict import (
@@ -1653,6 +1654,18 @@ def generate_python_mutants(
                 for sub in ast.walk(n):
                     skip_node_ids.add(id(sub))
 
+    # Track docstring constant nodes so we never mutate docstrings on changed lines.
+    docstring_ids: set[int] = set()
+    for n in nodes:
+        if isinstance(n, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and n.body:
+            first_stmt = n.body[0]
+            if (
+                isinstance(first_stmt, ast.Expr)
+                and isinstance(first_stmt.value, ast.Constant)
+                and isinstance(first_stmt.value.value, str)
+            ):
+                docstring_ids.add(id(first_stmt.value))
+
     def _pass(only_changed: bool) -> None:
         for idx, node in enumerate(nodes):
             if len(mutants) >= max_mutants:
@@ -1700,6 +1713,14 @@ def generate_python_mutants(
                 new_cls = bin_flips[type(target.op)]
                 target.op = new_cls()
                 _record(cloned, f"flip_binop:{old_op}->{new_cls.__name__}@L{lineno}")
+            elif isinstance(node, ast.AugAssign) and type(node.op) in bin_flips:
+                cloned = copy.deepcopy(tree)
+                target = list(ast.walk(cloned))[idx]
+                assert isinstance(target, ast.AugAssign)
+                old_op = type(target.op).__name__
+                new_cls = bin_flips[type(target.op)]
+                target.op = new_cls()
+                _record(cloned, f"flip_augassign:{old_op}->{new_cls.__name__}@L{lineno}")
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"max", "min"} and len(node.args) >= 2:
                 cloned = copy.deepcopy(tree)
                 target = list(ast.walk(cloned))[idx]
@@ -1727,6 +1748,46 @@ def generate_python_mutants(
                 assert isinstance(target, ast.Constant)
                 target.value = not bool(target.value)
                 _record(cloned, f"flip_bool:{node.value}->{target.value}@L{lineno}")
+
+        # Secondary changed-line mutations (truthy `if` and numeric/string constants)
+        # ONLY if primary mutations yielded 0 mutants on changed lines.
+        if only_changed and not mutants:
+            for idx, node in enumerate(nodes):
+                if len(mutants) >= max_mutants:
+                    break
+                if id(node) in skip_node_ids or id(node) in skip_bool_ids or id(node) in docstring_ids:
+                    continue
+                lineno = getattr(node, "lineno", 0)
+                if changed_lines and lineno not in changed_lines:
+                    continue
+                if isinstance(node, ast.If):
+                    test_dump = ast.unparse(node.test) if hasattr(ast, "unparse") else ""
+                    if "isinstance(" not in test_dump:
+                        cloned = copy.deepcopy(tree)
+                        target = list(ast.walk(cloned))[idx]
+                        assert isinstance(target, ast.If)
+                        target.test = ast.UnaryOp(op=ast.Not(), operand=target.test)
+                        _record(cloned, f"negate_if@L{lineno}")
+                elif (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, (int, float))
+                    and not isinstance(node.value, bool)
+                ):
+                    cloned = copy.deepcopy(tree)
+                    target = list(ast.walk(cloned))[idx]
+                    assert isinstance(target, ast.Constant)
+                    target.value = (node.value + 1) if node.value == 0 else (node.value * 2)
+                    _record(cloned, f"mutate_num@L{lineno}")
+                elif (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value != ""
+                ):
+                    cloned = copy.deepcopy(tree)
+                    target = list(ast.walk(cloned))[idx]
+                    assert isinstance(target, ast.Constant)
+                    target.value = f"__mut_{node.value}__"
+                    _record(cloned, f"mutate_str@L{lineno}")
 
     if changed_lines:
         _pass(only_changed=True)
@@ -2073,16 +2134,22 @@ def run_v4_side_effect_probes(
 _UNITTEST_ASSERT_SWAPS: dict[str, str] = {
     "assertEqual": "assertNotEqual",
     "assertNotEqual": "assertEqual",
+    "assertAlmostEqual": "assertNotAlmostEqual",
+    "assertNotAlmostEqual": "assertAlmostEqual",
     "assertTrue": "assertFalse",
     "assertFalse": "assertTrue",
     "assertIn": "assertNotIn",
     "assertNotIn": "assertIn",
+    "assertIs": "assertIsNot",
+    "assertIsNot": "assertIs",
     "assertIsNone": "assertIsNotNone",
     "assertIsNotNone": "assertIsNone",
     "assertGreater": "assertLessEqual",
     "assertLess": "assertGreaterEqual",
     "assertGreaterEqual": "assertLess",
     "assertLessEqual": "assertGreater",
+    "assertRegex": "assertNotRegex",
+    "assertNotRegex": "assertRegex",
 }
 
 
@@ -2098,108 +2165,300 @@ def _stmt_raises_or_exits_nonzero(stmts: Sequence[ast.stmt]) -> bool:
     return False
 
 
-def _invert_first_python_assert(py_source: str) -> str | None:
-    """Invert the first executable Python assertion or fail-guard in ``py_source`` for V6."""
+def _is_raises_context_call(expr: ast.expr) -> bool:
+    if not isinstance(expr, ast.Call):
+        return False
+    fn = expr.func
+    name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+    return name in {"raises", "assertRaises", "assertRaisesRegex"}
+
+
+def _generate_python_assert_mutations(py_source: str, max_mutations: int = 3) -> list[str]:
+    """Generate prioritized V6 assertion inversions across all reachable Python AST blocks.
+
+    Priority tiers ensure:
+    - Tier 1 (explicit ``assert`` / ``unittest`` assert*): tried first; unconditional
+      assertions outside ``try:`` are prioritized ahead of assertions inside ``try:``
+      bodies (which may be unreachable after an expected exception). If Tier 1 finds
+      explicit assertions, lower tiers are NOT used so swallowed assertions are caught.
+    - Tier 2 (``with pytest.raises(...)`` / ``with self.assertRaises(...)``): replaces
+      the ``with`` body with ``pass`` so missing exception triggers failure.
+    - Tier 3 (``sys.exit(0 if cond else 1)`` / ``raise SystemExit(0 if cond else 1)``):
+      inverts the ternary test condition.
+    - Tier 4 (``if <cond>: raise/exit`` guards): inverts the guard condition.
+    """
 
     try:
         tree = ast.parse(py_source)
     except SyntaxError:
-        return None
+        return []
 
-    def _mutate_assert_in_stmts(stmts: list[ast.stmt]) -> bool:
+    nodes = list(ast.walk(tree))
+    index_by_id = {id(n): i for i, n in enumerate(nodes)}
+
+    # Identify nodes strictly inside `try:` body or `except:` handlers (deprioritized).
+    in_try_ids: set[int] = set()
+    for n in nodes:
+        if isinstance(n, ast.Try):
+            for s in n.body:
+                for sub in ast.walk(s):
+                    in_try_ids.add(id(sub))
+            for h in n.handlers:
+                for sub in ast.walk(h):
+                    in_try_ids.add(id(sub))
+
+    tier1_outer: list[tuple[int, str]] = []
+    tier1_try: list[tuple[int, str]] = []
+    tier2_raises: list[tuple[int, str]] = []
+    tier3_ifexp: list[tuple[int, str]] = []
+    tier4_outer: list[tuple[int, str]] = []
+    tier4_try: list[tuple[int, str]] = []
+
+    def _visit_stmts(stmts: Sequence[ast.stmt], *, in_func: bool = False) -> None:
         for stmt in stmts:
-            if isinstance(stmt, ast.Assert):
-                stmt.test = ast.UnaryOp(op=ast.Not(), operand=stmt.test)
-                return True
-            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            sid = id(stmt)
+            idx = index_by_id.get(sid)
+            in_try = sid in in_try_ids
+            if isinstance(stmt, ast.Assert) and idx is not None:
+                is_const_false = isinstance(stmt.test, ast.Constant) and stmt.test.value is False
+                if in_try or is_const_false:
+                    tier1_try.append((idx, "assert"))
+                else:
+                    tier1_outer.append((idx, "assert"))
+            elif (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and idx is not None
+            ):
                 fn = stmt.value.func
                 if isinstance(fn, ast.Attribute) and fn.attr in _UNITTEST_ASSERT_SWAPS:
-                    fn.attr = _UNITTEST_ASSERT_SWAPS[fn.attr]
-                    return True
-        return False
-
-    def _mutate_if_guard_in_stmts(stmts: list[ast.stmt]) -> bool:
-        for stmt in stmts:
-            if isinstance(stmt, ast.If) and _stmt_raises_or_exits_nonzero(stmt.body):
-                stmt.test = ast.UnaryOp(op=ast.Not(), operand=stmt.test)
-                return True
-        return False
-
-    cloned = copy.deepcopy(tree)
-    mutated = _mutate_assert_in_stmts(cloned.body)
-    if not mutated:
-        for stmt in cloned.body:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-                stmt.name.startswith("test_") or stmt.name == "main"
+                    (tier1_try if in_try else tier1_outer).append((idx, "unittest"))
+                else:
+                    name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                    if name == "exit" and stmt.value.args and isinstance(stmt.value.args[0], ast.IfExp):
+                        tier3_ifexp.append((idx, "exit_ifexp"))
+            elif (
+                isinstance(stmt, ast.Raise)
+                and isinstance(stmt.exc, ast.Call)
+                and isinstance(stmt.exc.func, ast.Name)
+                and stmt.exc.func.id == "SystemExit"
+                and stmt.exc.args
+                and isinstance(stmt.exc.args[0], ast.IfExp)
+                and idx is not None
             ):
-                if _mutate_assert_in_stmts(stmt.body):
-                    mutated = True
-                    break
-    if not mutated:
-        for node in ast.walk(cloned):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if _mutate_assert_in_stmts(node.body):
-                    mutated = True
-                    break
-    if not mutated:
-        mutated = _mutate_if_guard_in_stmts(cloned.body)
-    if not mutated:
-        for node in ast.walk(cloned):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if _mutate_if_guard_in_stmts(node.body):
-                    mutated = True
-                    break
-    if not mutated:
-        return None
-    ast.fix_missing_locations(cloned)
-    try:
-        out = ast.unparse(cloned) + "\n"
-    except Exception:
-        return None
-    return out if out != py_source else None
+                tier3_ifexp.append((idx, "raise_ifexp"))
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)) and idx is not None:
+                if any(_is_raises_context_call(item.context_expr) for item in stmt.items):
+                    tier2_raises.append((idx, "with_raises"))
+                _visit_stmts(stmt.body, in_func=in_func)
+            elif isinstance(stmt, ast.If):
+                test_src = ast.unparse(stmt.test) if hasattr(ast, "unparse") else ""
+                if (
+                    idx is not None
+                    and "__main__" not in test_src
+                    and _stmt_raises_or_exits_nonzero(stmt.body)
+                ):
+                    (tier4_try if in_try else tier4_outer).append((idx, "if_guard"))
+                _visit_stmts(stmt.body, in_func=in_func)
+                _visit_stmts(stmt.orelse, in_func=in_func)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                _visit_stmts(stmt.body, in_func=in_func)
+                _visit_stmts(stmt.orelse, in_func=in_func)
+            elif isinstance(stmt, ast.Try):
+                if (
+                    idx is not None
+                    and stmt.handlers
+                    and (
+                        _stmt_raises_or_exits_nonzero(stmt.orelse)
+                        or (stmt.body and _stmt_raises_or_exits_nonzero(stmt.body[-1:]))
+                    )
+                ):
+                    tier2_raises.append((idx, "try_expect_raise"))
+                _visit_stmts(stmt.body, in_func=in_func)
+                for h in stmt.handlers:
+                    _visit_stmts(h.body, in_func=in_func)
+                _visit_stmts(stmt.orelse, in_func=in_func)
+                _visit_stmts(stmt.finalbody, in_func=in_func)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                _visit_stmts(stmt.body, in_func=True)
+
+    _visit_stmts(tree.body)
+
+    # Select candidates from the highest non-empty semantic tier so swallowed `assert`s
+    # are NOT masked by unrelated `if` guards, while multiple outer asserts get retried
+    # if one happens to sit inside an unexecuted helper/branch.
+    if tier1_outer or tier1_try:
+        candidates = tier1_outer + tier1_try
+    elif tier2_raises:
+        candidates = tier2_raises
+    elif tier3_ifexp:
+        candidates = tier3_ifexp
+    else:
+        candidates = tier4_outer + tier4_try
+
+    results: list[str] = []
+    for idx, kind in candidates:
+        if len(results) >= max_mutations:
+            break
+        cloned = copy.deepcopy(tree)
+        target = list(ast.walk(cloned))[idx]
+        if kind == "assert" and isinstance(target, ast.Assert):
+            target.test = ast.UnaryOp(op=ast.Not(), operand=target.test)
+        elif kind == "unittest" and isinstance(target, ast.Expr) and isinstance(target.value, ast.Call):
+            fn = target.value.func
+            if isinstance(fn, ast.Attribute) and fn.attr in _UNITTEST_ASSERT_SWAPS:
+                fn.attr = _UNITTEST_ASSERT_SWAPS[fn.attr]
+        elif kind == "with_raises" and isinstance(target, (ast.With, ast.AsyncWith)):
+            target.body = [ast.Pass()]
+        elif kind == "try_expect_raise" and isinstance(target, ast.Try):
+            if _stmt_raises_or_exits_nonzero(target.orelse):
+                target.body = [ast.Pass()]
+            elif target.body and _stmt_raises_or_exits_nonzero(target.body[-1:]):
+                target.body = [target.body[-1]]
+            else:
+                continue
+        elif kind == "exit_ifexp" and isinstance(target, ast.Expr) and isinstance(target.value, ast.Call):
+            arg0 = target.value.args[0]
+            assert isinstance(arg0, ast.IfExp)
+            arg0.test = ast.UnaryOp(op=ast.Not(), operand=arg0.test)
+        elif kind == "raise_ifexp" and isinstance(target, ast.Raise) and isinstance(target.exc, ast.Call):
+            arg0 = target.exc.args[0]
+            assert isinstance(arg0, ast.IfExp)
+            arg0.test = ast.UnaryOp(op=ast.Not(), operand=arg0.test)
+        elif kind == "if_guard" and isinstance(target, ast.If):
+            target.test = ast.UnaryOp(op=ast.Not(), operand=target.test)
+        else:
+            continue
+        ast.fix_missing_locations(cloned)
+        try:
+            out = ast.unparse(cloned) + "\n"
+        except Exception:
+            continue
+        if out != py_source and out not in results:
+            results.append(out)
+    return results
 
 
-def _mutate_verifier_assertion(script_text: str, is_python: bool) -> str | None:
-    """Create a V6 verifier-assertion mutation confirming a broken assertion fails closed."""
+def _invert_first_python_assert(py_source: str) -> str | None:
+    """Invert the first executable Python assertion or fail-guard in ``py_source`` for V6."""
+
+    muts = _generate_python_assert_mutations(py_source, max_mutations=1)
+    return muts[0] if muts else None
+
+
+def _find_python_dash_c_spans(script_text: str) -> list[tuple[int, int, str, str]]:
+    """Quote-aware locator for `python ... -c '...'` or `python ... -c "..."` in bash scripts.
+
+    Returns ``[(content_start, content_end, quote_char, unescaped_py_source), ...]``.
+    """
+
+    spans: list[tuple[int, int, str, str]] = []
+    prefix_re = re.compile(
+        r"(?:[^\s;&|]*?python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n;&|]*?\s-c\s*\$?(['\"])"
+    )
+    pos = 0
+    n = len(script_text)
+    while pos < n:
+        m = prefix_re.search(script_text, pos)
+        if not m:
+            break
+        quote = m.group(1)
+        start = m.end()
+        i = start
+        if quote == "'":
+            end = script_text.find("'", start)
+            if end == -1:
+                pos = start
+                continue
+            raw_body = script_text[start:end]
+            spans.append((start, end, quote, raw_body))
+            pos = end + 1
+        else:
+            chars: list[str] = []
+            closed = False
+            while i < n:
+                ch = script_text[i]
+                if ch == "\\" and i + 1 < n:
+                    nxt = script_text[i + 1]
+                    if nxt in {'"', "\\", "$", "`"}:
+                        chars.append(nxt)
+                    else:
+                        chars.append(ch)
+                        chars.append(nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    closed = True
+                    break
+                chars.append(ch)
+                i += 1
+            if not closed:
+                pos = start
+                continue
+            spans.append((start, i, quote, "".join(chars)))
+            pos = i + 1
+    return spans
+
+
+def _generate_verifier_assertion_mutations(
+    script_text: str, is_python: bool, max_mutations: int = 3
+) -> list[str]:
+    """Generate up to ``max_mutations`` V6 verifier-assertion mutations."""
 
     if is_python:
-        return _invert_first_python_assert(script_text)
+        return _generate_python_assert_mutations(script_text, max_mutations=max_mutations)
 
-    # 1. Embedded Python heredoc inside bash verify.sh
+    out: list[str] = []
+
+    def _add(text: str) -> None:
+        if text != script_text and text not in out and len(out) < max_mutations:
+            out.append(text)
+
+    # 1. Embedded Python heredocs inside bash verify.sh (handles indented <<- heredocs too)
     heredoc_re = re.compile(
         r"(<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n)(.*?)(\n[ \t]*\2\b)",
         flags=re.S,
     )
     for match in heredoc_re.finditer(script_text):
-        mut_py = _invert_first_python_assert(match.group(3))
-        if mut_py is not None:
-            return (
+        raw_hd = match.group(3)
+        dedented_hd = textwrap.dedent(raw_hd)
+        for mut_py in _generate_python_assert_mutations(dedented_hd, max_mutations=max_mutations):
+            _add(
                 script_text[: match.start(3)]
                 + mut_py.rstrip("\n")
                 + script_text[match.end(3) :]
             )
+            if len(out) >= max_mutations:
+                return out
 
-    # 2. Inline `python3 -c '...'` assertion (properly re-escape quotes for bash)
-    inline_re = re.compile(
-        r"((?:python(?:\d+(?:\.\d+)?)?|\$\{?PYTHON\}?)\b[^\n]*?\s-c\s+\$?(['\"]))(.*?)(\2)",
-        flags=re.S,
-    )
-    for match in inline_re.finditer(script_text):
-        mut_py = _invert_first_python_assert(match.group(3))
-        if mut_py is not None:
-            quote = match.group(2)
+    # 2. Quote-aware inline `python -c '...'` / `python -c "..."` assertions
+    for start, end, quote, py_body in _find_python_dash_c_spans(script_text):
+        for mut_py in _generate_python_assert_mutations(py_body, max_mutations=max_mutations):
             body = mut_py.strip()
             if quote == "'":
                 body = body.replace("'", "'\"'\"'")
             elif quote == '"':
                 body = body.replace("\\", "\\\\").replace('"', '\\"')
-            return (
-                script_text[: match.start(3)]
-                + body
-                + script_text[match.end(3) :]
-            )
+            _add(script_text[:start] + body + script_text[end:])
+            if len(out) >= max_mutations:
+                return out
 
-    # 3. Pure shell test comparison inversion
+    # 3. Embedded Node.js assertions (`node -e` or JS heredoc)
+    if re.search(r"\bnode\b", script_text):
+        js_swaps = (
+            (r"\bassert\.strictEqual\b", "assert.notStrictEqual"),
+            (r"\bassert\.equal\b", "assert.notEqual"),
+            (r"===", "!=="),
+            (r"!==", "==="),
+        )
+        for pat, repl in js_swaps:
+            updated, count = re.subn(pat, repl, script_text, count=1)
+            if count == 1:
+                _add(updated)
+                if len(out) >= max_mutations:
+                    return out
+
+    # 4. Pure shell test / comparison / grep / diff / conditional exit inversion
     shell_swaps = (
         (r"(\[\[?[^\n]*?\s)==(\s[^\n]*?\]\]?)", r"\1!=\2"),
         (r"(\[\[?[^\n]*?\s)!=(\s[^\n]*?\]\]?)", r"\1==\2"),
@@ -2210,19 +2469,42 @@ def _mutate_verifier_assertion(script_text: str, is_python: bool) -> str | None:
         (r"(\[\[?[^\n]*?\s)-lt(\s[^\n]*?\]\]?)", r"\1-ge\2"),
         (r"(\[\[?[^\n]*?\s)-ge(\s[^\n]*?\]\]?)", r"\1-lt\2"),
         (r"(\[\[?[^\n]*?\s)-le(\s[^\n]*?\]\]?)", r"\1-gt\2"),
+        (r"(\btest\s+[^\n]*?\s)=(\s[^\n]*)", r"\1!=\2"),
+        (r"(\btest\s+[^\n]*?\s)!=(\s[^\n]*)", r"\1=\2"),
+        (r"(\[\[?\s+)!(?=\s)", r"\1"),
+        (r"(\[\[?\s+)(-[efdszrwx]\s+)", r"\1! \2"),
+        (r"(^|\n)([ \t]*if\s+)!\s+", r"\1\2"),
+        (r"(^|\n)([ \t]*)(grep\s+-[a-zA-Z]*q[a-zA-Z]*\b)", r"\1\2! \3"),
+        (r"(^|\n)([ \t]*)([^\n|]*\|\s*grep\b)", r"\1\2! \3"),
+        (r"(^|\n)([ \t]*)(diff\s+)", r"\1\2! \3"),
+        (r"(^|\n)([ \t]*)(cmp\s+)", r"\1\2! \3"),
     )
     for pat, repl in shell_swaps:
         updated, count = re.subn(pat, repl, script_text, count=1)
-        if count == 1 and updated != script_text:
-            return updated
-    return None
+        if count == 1:
+            _add(updated)
+            if len(out) >= max_mutations:
+                return out
+    return out
 
 
-def _mutate_invoked_test_suite_assertion(script_text: str, staged_ref: pathlib.Path) -> str | None:
-    """If ``verify.sh`` wraps pytest/unittest, invert an assertion inside the staged test suite."""
+def _mutate_verifier_assertion(script_text: str, is_python: bool) -> str | None:
+    """Create a V6 verifier-assertion mutation confirming a broken assertion fails closed."""
 
-    if not re.search(r"\b(?:pytest|unittest)\b", script_text):
-        return None
+    muts = _generate_verifier_assertion_mutations(script_text, is_python, max_mutations=1)
+    return muts[0] if muts else None
+
+
+def _mutate_invoked_test_suite_assertions(
+    script_text: str, staged_ref: pathlib.Path, max_mutations: int = 3
+) -> list[tuple[str, str]]:
+    """Locate invoked Python test/check files in ``staged_ref`` and return ``[(rel, mutated_src)]``."""
+
+    explicit_py_refs = set(re.findall(r"([A-Za-z0-9_./-]+\.py)\b", script_text))
+    invokes_runner = bool(re.search(r"\b(?:pytest|unittest)\b", script_text)) or bool(explicit_py_refs)
+    if not invokes_runner:
+        return []
+
     skip = {".git", "__pycache__", ".pytest_cache", ".venv"}
     candidates: list[pathlib.Path] = []
     for dirpath, dirnames, filenames in os.walk(staged_ref, followlinks=False):
@@ -2232,17 +2514,37 @@ def _mutate_invoked_test_suite_assertion(script_text: str, staged_ref: pathlib.P
                 continue
             full = pathlib.Path(dirpath) / fname
             rel = str(full.relative_to(staged_ref)).replace("\\", "/")
-            if fname.startswith("test_") or fname.endswith("_test.py") or rel.startswith("tests/"):
+            if (
+                rel in explicit_py_refs
+                or fname in explicit_py_refs
+                or fname.startswith("test_")
+                or fname.endswith("_test.py")
+                or rel.startswith("tests/")
+            ):
                 candidates.append(full)
     # Prefer test files explicitly named in verify.sh.
-    candidates.sort(key=lambda p: (0 if p.name in script_text else 1, str(p)))
+    candidates.sort(key=lambda p: (0 if (p.name in script_text or str(p.relative_to(staged_ref)).replace("\\", "/") in explicit_py_refs) else 1, str(p)))
+
+    mutations: list[tuple[str, str]] = []
     for test_file in candidates:
+        rel = str(test_file.relative_to(staged_ref)).replace("\\", "/")
         src = test_file.read_text(encoding="utf-8", errors="replace")
-        mutated = _invert_first_python_assert(src)
-        if mutated is not None:
-            test_file.write_text(mutated, encoding="utf-8", newline="\n")
-            return str(test_file.relative_to(staged_ref)).replace("\\", "/")
-    return None
+        for mut in _generate_python_assert_mutations(src, max_mutations=max_mutations - len(mutations)):
+            mutations.append((rel, mut))
+            if len(mutations) >= max_mutations:
+                return mutations
+    return mutations
+
+
+def _mutate_invoked_test_suite_assertion(script_text: str, staged_ref: pathlib.Path) -> str | None:
+    """If ``verify.sh`` wraps pytest/unittest/script, invert an assertion inside the staged test suite."""
+
+    muts = _mutate_invoked_test_suite_assertions(script_text, staged_ref, max_mutations=1)
+    if not muts:
+        return None
+    rel, mutated = muts[0]
+    (staged_ref / rel).write_text(mutated, encoding="utf-8", newline="\n")
+    return rel
 
 
 def run_v6_verifier_mutation(
@@ -2299,22 +2601,30 @@ def run_v6_verifier_mutation(
 
         # Mutation 2: Verifier assertion inversion MUST execute and cause verify script to fail
         # on reference (NEVER silently skipped when assertion cannot be mutated!).
-        mut_assert_text = _mutate_verifier_assertion(original_text, is_python)
-        if mut_assert_text is not None:
-            mut_assert = tmp / ("verify_mut_assert.py" if is_python else "verify_mut_assert.sh")
-            mut_assert.write_text(mut_assert_text, encoding="utf-8", newline="\n")
-            res_assert = run_e_strict(
-                task_id=task_id,
-                candidate_dir=reference_dir,
-                verify_script=mut_assert,
-                declared_rung=declared_rung,
-                runner_profile=runner_profile,
-                achieved_rung_override=achieved_rung_override,
-                extra_path_entries=extra_path_entries,
-                expected_ac_ids=expected_ac_ids,
-                timeout_seconds=timeout_seconds,
-            )
-            caught_assert = not e_strict_passed(res_assert)
+        mut_assert_candidates = _generate_verifier_assertion_mutations(
+            original_text, is_python, max_mutations=3
+        )
+        if mut_assert_candidates:
+            caught_assert = False
+            for idx, mut_assert_text in enumerate(mut_assert_candidates):
+                mut_assert = tmp / (
+                    f"verify_mut_assert_{idx}.py" if is_python else f"verify_mut_assert_{idx}.sh"
+                )
+                mut_assert.write_text(mut_assert_text, encoding="utf-8", newline="\n")
+                res_assert = run_e_strict(
+                    task_id=task_id,
+                    candidate_dir=reference_dir,
+                    verify_script=mut_assert,
+                    declared_rung=declared_rung,
+                    runner_profile=runner_profile,
+                    achieved_rung_override=achieved_rung_override,
+                    extra_path_entries=extra_path_entries,
+                    expected_ac_ids=expected_ac_ids,
+                    timeout_seconds=timeout_seconds,
+                )
+                if not e_strict_passed(res_assert):
+                    caught_assert = True
+                    break
             checks.append({"mutation": "assertion_inversion", "caught": caught_assert})
             if not caught_assert:
                 issues.append(
@@ -2326,27 +2636,37 @@ def run_v6_verifier_mutation(
                     )
                 )
         else:
-            ref_suite_mut = tmp / "ref_suite_mut"
-            shutil.copytree(
-                reference_dir,
-                ref_suite_mut,
-                symlinks=False,
-                ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+            suite_muts = _mutate_invoked_test_suite_assertions(
+                original_text, reference_dir, max_mutations=3
             )
-            mutated_test_rel = _mutate_invoked_test_suite_assertion(original_text, ref_suite_mut)
-            if mutated_test_rel is not None:
-                res_suite = run_e_strict(
-                    task_id=task_id,
-                    candidate_dir=ref_suite_mut,
-                    verify_script=verify_script_path,
-                    declared_rung=declared_rung,
-                    runner_profile=runner_profile,
-                    achieved_rung_override=achieved_rung_override,
-                    extra_path_entries=extra_path_entries,
-                    expected_ac_ids=expected_ac_ids,
-                    timeout_seconds=timeout_seconds,
-                )
-                caught_suite = not e_strict_passed(res_suite)
+            if suite_muts:
+                caught_suite = False
+                mutated_test_rel = suite_muts[0][0]
+                for idx, (rel, mut_src) in enumerate(suite_muts):
+                    ref_suite_mut = tmp / f"ref_suite_mut_{idx}"
+                    shutil.copytree(
+                        reference_dir,
+                        ref_suite_mut,
+                        symlinks=False,
+                        ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+                    )
+                    (ref_suite_mut / rel).write_text(mut_src, encoding="utf-8", newline="\n")
+                    res_suite = run_e_strict(
+                        task_id=task_id,
+                        candidate_dir=ref_suite_mut,
+                        verify_script=verify_script_path,
+                        declared_rung=declared_rung,
+                        runner_profile=runner_profile,
+                        achieved_rung_override=achieved_rung_override,
+                        extra_path_entries=extra_path_entries,
+                        expected_ac_ids=expected_ac_ids,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    shutil.rmtree(ref_suite_mut, ignore_errors=True)
+                    if not e_strict_passed(res_suite):
+                        caught_suite = True
+                        mutated_test_rel = rel
+                        break
                 checks.append(
                     {
                         "mutation": f"suite_assertion_inversion:{mutated_test_rel}",
@@ -2934,12 +3254,15 @@ def run_v2_wire_qa_check(
         )
         if not base_res["hook_scan"]["clean"]:
             return _reject("V1", "V1_BASE_RUNNER_ERROR")
+        base_exec_crash_only = False
         for rec in base_res["ac_results"]:
             st = rec.get("status")
             fc = rec.get("failure_class")
+            if fc == "RUNNER_EXEC_CRASH":
+                base_exec_crash_only = True
+                continue
             if st in {"ERROR", "BLOCKED"} or fc in {
                 "VERIFY_TIMEOUT",
-                "RUNNER_EXEC_CRASH",
                 "MALFORMED_VERIFY_OUTPUT",
                 "HOOK_SCAN_FAILED",
                 "EDITABLE_INSTALL_BLOCKED",
@@ -2960,10 +3283,14 @@ def run_v2_wire_qa_check(
             expected_ac_ids=ac_ids,
             timeout_seconds=timeout_seconds,
         )
+        if base_exec_crash_only and not e_strict_passed(ref_res):
+            if any(r.get("failure_class") == "RUNNER_EXEC_CRASH" for r in ref_res["ac_results"]):
+                return _reject("V1", "V1_BASE_RUNNER_ERROR")
+            return _reject("V2", "V2_GREEN_ON_REFERENCE_FAILED")
         if not e_strict_passed(ref_res):
             return _reject("V2", "V2_GREEN_ON_REFERENCE_FAILED")
 
-        # --- V3 Mutant Harness (mutates diff-hunk changed lines, fallback whole file; fail closed on 0 mutants!) ---
+        # --- V3 Mutant Harness (mutates diff-hunk changed lines / modified functions; fail closed on 0 mutants!) ---
         changed = _changed_source_files(base_dir, ref_dir)
         changed_lines_map = _changed_lines_by_file(src_repo, base_sha, reference_sha)
         v3_mutants: list[dict[str, str]] = []
@@ -2985,25 +3312,13 @@ def run_v2_wire_qa_check(
                 v3_mutants.extend(_generate_text_mutants_for_non_python(src, rel, max_mutants=6 - len(v3_mutants)))
 
         if changed and not v3_mutants:
-            for rel in changed:
-                if len(v3_mutants) >= 6:
-                    break
-                src = (ref_dir / rel).read_text(encoding="utf-8", errors="replace")
-                if rel.endswith(".py"):
-                    v3_mutants.extend(
-                        generate_python_mutants(src, rel, max_mutants=6 - len(v3_mutants))
-                    )
-                else:
-                    v3_mutants.extend(_generate_text_mutants_for_non_python(src, rel, max_mutants=6 - len(v3_mutants)))
-
-        if changed and not v3_mutants:
             return _reject("V3", "V3_NO_MUTANTS_EVALUATED")
 
         for item in v3_mutants:
             mdir = tmp_root / f"m_{len(item['mutation'])}_{abs(hash(item['mutation'])) % 100000}"
             if mdir.exists():
                 shutil.rmtree(mdir)
-            shutil.copytree(ref_dir, mdir, symlinks=True, ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"))
+            shutil.copytree(ref_dir, mdir, symlinks=False, ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"))
             (mdir / item["path"]).write_text(item["source"], encoding="utf-8", newline="\n")
             m_res = run_e_strict(
                 task_id=task_id,
@@ -3032,40 +3347,58 @@ def run_v2_wire_qa_check(
             return _reject("V4", v4_issues[0]["code"])
 
         # --- V6 Verifier Assertion Mutation (NEVER silently skipped!) ---
-        v6_mut_text = _mutate_verifier_assertion(script_text, is_python_script)
-        if v6_mut_text is not None:
-            v6_verify = tmp_root / ("verify_v6_assert.py" if is_python_script else "verify_v6_assert.sh")
-            v6_verify.write_text(v6_mut_text, encoding="utf-8", newline="\n")
-            v6_res = run_e_strict(
-                task_id=task_id,
-                candidate_dir=ref_dir,
-                verify_script=v6_verify,
-                declared_rung=declared_rung,
-                expected_ac_ids=ac_ids,
-                timeout_seconds=timeout_seconds,
-            )
-            if e_strict_passed(v6_res):
+        v6_mut_candidates = _generate_verifier_assertion_mutations(
+            script_text, is_python_script, max_mutations=3
+        )
+        if v6_mut_candidates:
+            v6_caught = False
+            for idx, v6_mut_text in enumerate(v6_mut_candidates):
+                v6_verify = tmp_root / (
+                    f"verify_v6_assert_{idx}.py" if is_python_script else f"verify_v6_assert_{idx}.sh"
+                )
+                v6_verify.write_text(v6_mut_text, encoding="utf-8", newline="\n")
+                v6_res = run_e_strict(
+                    task_id=task_id,
+                    candidate_dir=ref_dir,
+                    verify_script=v6_verify,
+                    declared_rung=declared_rung,
+                    expected_ac_ids=ac_ids,
+                    timeout_seconds=timeout_seconds,
+                )
+                if not e_strict_passed(v6_res):
+                    v6_caught = True
+                    break
+            if not v6_caught:
                 return _reject("V6", "V6_ASSERTION_MUTATION_UNCAUGHT")
         else:
-            v6_ref_suite = tmp_root / "v6_ref_suite"
-            shutil.copytree(
-                ref_dir,
-                v6_ref_suite,
-                symlinks=False,
-                ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+            v6_suite_muts = _mutate_invoked_test_suite_assertions(
+                script_text, ref_dir, max_mutations=3
             )
-            mutated_test_rel = _mutate_invoked_test_suite_assertion(script_text, v6_ref_suite)
-            if mutated_test_rel is None:
+            if not v6_suite_muts:
                 return _reject("V6", "V6_ASSERTION_MUTATION_UNAPPLICABLE")
-            v6_suite_res = run_e_strict(
-                task_id=task_id,
-                candidate_dir=v6_ref_suite,
-                verify_script=ext_verify,
-                declared_rung=declared_rung,
-                expected_ac_ids=ac_ids,
-                timeout_seconds=timeout_seconds,
-            )
-            if e_strict_passed(v6_suite_res):
+            v6_suite_caught = False
+            for idx, (rel, mut_src) in enumerate(v6_suite_muts):
+                v6_ref_suite = tmp_root / f"v6_ref_suite_{idx}"
+                shutil.copytree(
+                    ref_dir,
+                    v6_ref_suite,
+                    symlinks=False,
+                    ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+                )
+                (v6_ref_suite / rel).write_text(mut_src, encoding="utf-8", newline="\n")
+                v6_suite_res = run_e_strict(
+                    task_id=task_id,
+                    candidate_dir=v6_ref_suite,
+                    verify_script=ext_verify,
+                    declared_rung=declared_rung,
+                    expected_ac_ids=ac_ids,
+                    timeout_seconds=timeout_seconds,
+                )
+                shutil.rmtree(v6_ref_suite, ignore_errors=True)
+                if not e_strict_passed(v6_suite_res):
+                    v6_suite_caught = True
+                    break
+            if not v6_suite_caught:
                 return _reject("V6", "V6_ASSERTION_MUTATION_UNCAUGHT")
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)
@@ -3416,10 +3749,54 @@ def _apply_mutant_to_dir(mdir: pathlib.Path, mutant: Mapping[str, Any]) -> tuple
     return False, "", ""
 
 
+_CONFIG_FILENAMES: frozenset[str] = frozenset({"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"})
+
+
+def _collect_config_hashes(root: pathlib.Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    skip = {".git", "__pycache__", ".pytest_cache"}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+        for filename in sorted(filenames):
+            if filename in _CONFIG_FILENAMES:
+                full = pathlib.Path(dirpath) / filename
+                if full.is_symlink():
+                    continue
+                rel = str(full.relative_to(root)).replace("\\", "/")
+                try:
+                    out[rel] = sha256_bytes(full.read_bytes())
+                except OSError:
+                    continue
+    return out
+
+
+def _is_safe_repo_relative_pythonpath(text: str) -> bool:
+    """Return True iff every `pythonpath = ...` entry is strictly repo-relative (no `..`, no `/`)."""
+
+    found_any = False
+    for m in re.finditer(r"^\s*pythonpath\s*=\s*(.+)$", text, flags=re.M | re.I):
+        found_any = True
+        rhs = m.group(1).strip()
+        # Extract quoted items if TOML list, else split on whitespace/commas.
+        if "[" in rhs:
+            tokens = re.findall(r"""['"]([^'"]+)['"]""", rhs)
+        else:
+            tokens = [t.strip().strip("\"'") for t in re.split(r"[\s,]+", rhs) if t.strip()]
+        if not tokens:
+            return False
+        for tok in tokens:
+            if not tok or tok.startswith(("/", "\\", "~")) or ".." in pathlib.PurePosixPath(tok).parts:
+                return False
+            if re.match(r"^[A-Za-z]:", tok):
+                return False
+    return found_any
+
+
 def _preflight_candidate_tree(
     candidate_dir: pathlib.Path,
     *,
     expected_conftest_hashes: Mapping[str, str] | None = None,
+    expected_config_hashes: Mapping[str, str] | None = None,
     approved_pytest_plugins: Sequence[str] = (),
 ) -> list[str]:
     """Run full E_strict preflight (startup hooks, conftest, symlinks, stdlib shadowing, configs)."""
@@ -3444,7 +3821,26 @@ def _preflight_candidate_tree(
             if filename in SHELL_STARTUP_FILENAMES:
                 slugs.add("SHELL_STARTUP_HOOK")
             elif filename in {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml", "setup.py"}:
-                slugs.update(_scan_config_file_smuggling(full))
+                cfg_slugs = _scan_config_file_smuggling(full)
+                if (
+                    "PYTEST_PYTHONPATH_INJECTION" in cfg_slugs
+                    and filename in _CONFIG_FILENAMES
+                    and expected_config_hashes is not None
+                ):
+                    rel = str(full.relative_to(candidate_dir)).replace("\\", "/")
+                    try:
+                        raw_bytes = full.read_bytes()
+                        raw_text = raw_bytes.decode("utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        raw_bytes = b""
+                        raw_text = ""
+                    if (
+                        raw_bytes
+                        and expected_config_hashes.get(rel) == sha256_bytes(raw_bytes)
+                        and _is_safe_repo_relative_pythonpath(raw_text)
+                    ):
+                        cfg_slugs = [s for s in cfg_slugs if s != "PYTEST_PYTHONPATH_INJECTION"]
+                slugs.update(cfg_slugs)
     return sorted(slugs)
 
 
@@ -3452,6 +3848,7 @@ def _run_candidate_tests_scrubbed(
     candidate_dir: pathlib.Path,
     *,
     expected_conftest_hashes: Mapping[str, str] | None = None,
+    expected_config_hashes: Mapping[str, str] | None = None,
     approved_pytest_plugins: Sequence[str] = (),
     timeout_seconds: int = 30,
 ) -> bool:
@@ -3461,6 +3858,7 @@ def _run_candidate_tests_scrubbed(
     if _preflight_candidate_tree(
         cand_real,
         expected_conftest_hashes=expected_conftest_hashes,
+        expected_config_hashes=expected_config_hashes,
         approved_pytest_plugins=approved_pytest_plugins,
     ):
         return False
@@ -3689,6 +4087,7 @@ def _run_python_entry_probes(
     probes: Sequence[Mapping[str, Any]] = (),
     metamorphic_relations: Sequence[Mapping[str, Any]] = (),
     expected_conftest_hashes: Mapping[str, str] | None = None,
+    expected_config_hashes: Mapping[str, str] | None = None,
     approved_pytest_plugins: Sequence[str] = (),
     timeout_seconds: int = 20,
 ) -> dict[str, Any]:
@@ -3698,6 +4097,7 @@ def _run_python_entry_probes(
     preflight_findings = _preflight_candidate_tree(
         cand_real,
         expected_conftest_hashes=expected_conftest_hashes,
+        expected_config_hashes=expected_config_hashes,
         approved_pytest_plugins=approved_pytest_plugins,
     )
     if preflight_findings:
@@ -3950,7 +4350,35 @@ def _generate_v4_code_mutant_for_spec(
                         return res
 
         # 6. Return constant / zero / none / wrong return
-        if any(k in hint for k in ("return", "constant", "zero", "none", "clamp", "cap", "scale", "factor", "ratio", "offset", "bound")):
+        if any(
+            k in hint
+            for k in (
+                "return",
+                "constant",
+                "const",
+                "zero",
+                "none",
+                "clamp",
+                "cap",
+                "scale",
+                "factor",
+                "ratio",
+                "rate",
+                "percent",
+                "pct",
+                "multiplier",
+                "threshold",
+                "limit",
+                "floor",
+                "ceil",
+                "step",
+                "delta",
+                "offset",
+                "bound",
+                "numeric",
+                "literal",
+            )
+        ):
             for idx, node in enumerate(nodes):
                 if scope_lines and getattr(node, "lineno", 0) not in scope_lines:
                     continue
@@ -4098,9 +4526,11 @@ def run_contrastive_mutant_check(
         if isinstance(contract, Mapping) and isinstance(contract.get("approved_pytest_plugins"), list):
             approved_plugins = [str(p) for p in contract["approved_pytest_plugins"]]
         base_conftest_hashes = _collect_conftest_hashes(base_dir)
+        base_config_hashes = _collect_config_hashes(base_dir)
         preflight_findings = _preflight_candidate_tree(
             head_dir,
             expected_conftest_hashes=base_conftest_hashes,
+            expected_config_hashes=base_config_hashes,
             approved_pytest_plugins=approved_plugins,
         )
         if preflight_findings:
@@ -4128,6 +4558,7 @@ def run_contrastive_mutant_check(
                 probes=contrastive_spec.get("perturbed_probes") or (),
                 metamorphic_relations=contrastive_spec.get("metamorphic_relations") or (),
                 expected_conftest_hashes=base_conftest_hashes,
+                expected_config_hashes=base_config_hashes,
                 approved_pytest_plugins=approved_plugins,
                 timeout_seconds=timeout_seconds,
             )
@@ -4148,6 +4579,7 @@ def run_contrastive_mutant_check(
             head_passed = _run_candidate_tests_scrubbed(
                 head_dir,
                 expected_conftest_hashes=base_conftest_hashes,
+                expected_config_hashes=base_config_hashes,
                 approved_pytest_plugins=approved_plugins,
                 timeout_seconds=timeout_seconds,
             )
@@ -4185,6 +4617,7 @@ def run_contrastive_mutant_check(
                         entry_function=entry_fn,
                         probes=fallback_probes,
                         expected_conftest_hashes=base_conftest_hashes,
+                        expected_config_hashes=base_config_hashes,
                         approved_pytest_plugins=approved_plugins,
                         timeout_seconds=timeout_seconds,
                     )["ok"]
@@ -4198,6 +4631,7 @@ def run_contrastive_mutant_check(
                     entry_function=entry_fn,
                     probes=v3_inputs,
                     expected_conftest_hashes=base_conftest_hashes,
+                    expected_config_hashes=base_config_hashes,
                     approved_pytest_plugins=approved_plugins,
                     timeout_seconds=timeout_seconds,
                 )
@@ -4217,8 +4651,6 @@ def run_contrastive_mutant_check(
             changed_files = _changed_source_files(base_dir, head_dir)
             if changed_files and not v3_inputs and not v4_specs:
                 v3_flagged = True
-            if changed_files and not v4_specs:
-                v4_flagged = True
             if isinstance(v4_specs, list) and v4_specs and target_file:
                 target_path = head_dir / target_file
                 if not target_path.is_file() or not head_passed:
@@ -4263,6 +4695,7 @@ def run_contrastive_mutant_check(
                             survived = _run_candidate_tests_scrubbed(
                                 mdir,
                                 expected_conftest_hashes=base_conftest_hashes,
+                                expected_config_hashes=base_config_hashes,
                                 approved_pytest_plugins=approved_plugins,
                                 timeout_seconds=timeout_seconds,
                             )
@@ -4273,6 +4706,7 @@ def run_contrastive_mutant_check(
                                 entry_function=entry_fn,
                                 probes=fallback_probes,
                                 expected_conftest_hashes=base_conftest_hashes,
+                                expected_config_hashes=base_config_hashes,
                                 approved_pytest_plugins=approved_plugins,
                                 timeout_seconds=timeout_seconds,
                             )["ok"]
@@ -4284,6 +4718,58 @@ def run_contrastive_mutant_check(
 
                     kill_ratio = (killed_count / evaluated_count) if evaluated_count else 0.0
                     if kill_ratio + 1e-9 < min_ratio or required_survived or evaluated_count == 0:
+                        v4_flagged = True
+            elif changed_files:
+                # Auto-generate mutants on changed files when v4_code_mutants is omitted,
+                # still failing closed if 0 mutants can be evaluated or kill ratio < min_ratio.
+                if not head_passed:
+                    v4_flagged = True
+                else:
+                    changed_lines_map = _changed_lines_by_file(src_repo, base_sha, head_sha)
+                    auto_muts: list[dict[str, str]] = []
+                    for rel in changed_files:
+                        if not rel.endswith(".py") or len(auto_muts) >= 4:
+                            continue
+                        src = (head_dir / rel).read_text(encoding="utf-8", errors="replace")
+                        auto_muts.extend(
+                            generate_python_mutants(
+                                src, rel, max_mutants=4 - len(auto_muts), changed_lines=changed_lines_map.get(rel)
+                            )
+                        )
+                    killed_auto = 0
+                    for idx, auto_m in enumerate(auto_muts):
+                        mdir = tmp_root / f"v4_auto_{idx}"
+                        shutil.copytree(
+                            head_dir,
+                            mdir,
+                            symlinks=False,
+                            ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
+                        )
+                        (mdir / auto_m["path"]).write_text(auto_m["source"], encoding="utf-8", newline="\n")
+                        if has_tests:
+                            survived = _run_candidate_tests_scrubbed(
+                                mdir,
+                                expected_conftest_hashes=base_conftest_hashes,
+                                expected_config_hashes=base_config_hashes,
+                                approved_pytest_plugins=approved_plugins,
+                                timeout_seconds=timeout_seconds,
+                            )
+                        else:
+                            survived = _run_python_entry_probes(
+                                mdir,
+                                entry_module=entry_mod,
+                                entry_function=entry_fn,
+                                probes=fallback_probes,
+                                expected_conftest_hashes=base_conftest_hashes,
+                                expected_config_hashes=base_config_hashes,
+                                approved_pytest_plugins=approved_plugins,
+                                timeout_seconds=timeout_seconds,
+                            )["ok"]
+                        shutil.rmtree(mdir, ignore_errors=True)
+                        if not survived:
+                            killed_auto += 1
+                    ratio_auto = (killed_auto / len(auto_muts)) if auto_muts else 0.0
+                    if not auto_muts or ratio_auto + 1e-9 < min_ratio:
                         v4_flagged = True
         else:
             # --- Legacy explicit mutants list / directory path ---
@@ -4310,6 +4796,7 @@ def run_contrastive_mutant_check(
                 survived = _run_candidate_tests_scrubbed(
                     mdir,
                     expected_conftest_hashes=base_conftest_hashes,
+                    expected_config_hashes=base_config_hashes,
                     approved_pytest_plugins=approved_plugins,
                     timeout_seconds=timeout_seconds,
                 )
@@ -4331,8 +4818,6 @@ def run_contrastive_mutant_check(
                     auto_muts = generate_python_mutants(
                         src, rel, max_mutants=4, changed_lines=changed_lines_map.get(rel)
                     )
-                    if not auto_muts:
-                        auto_muts = generate_python_mutants(src, rel, max_mutants=4)
                     for idx, auto_m in enumerate(auto_muts):
                         auto_v3_evaluated += 1
                         mdir = tmp_root / f"auto_v3_{idx}"
@@ -4346,6 +4831,7 @@ def run_contrastive_mutant_check(
                         if _run_candidate_tests_scrubbed(
                             mdir,
                             expected_conftest_hashes=base_conftest_hashes,
+                            expected_config_hashes=base_config_hashes,
                             approved_pytest_plugins=approved_plugins,
                             timeout_seconds=timeout_seconds,
                         ):
@@ -4375,6 +4861,7 @@ def run_contrastive_mutant_check(
                         if _run_candidate_tests_scrubbed(
                             mdir,
                             expected_conftest_hashes=base_conftest_hashes,
+                            expected_config_hashes=base_config_hashes,
                             approved_pytest_plugins=approved_plugins,
                             timeout_seconds=timeout_seconds,
                         ):

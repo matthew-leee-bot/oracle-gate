@@ -1882,3 +1882,186 @@ def test_live_uat_no_case_json_fallback(tmp_path: pathlib.Path):
     # Without case.yaml, case.json MUST NOT be loaded (falls back to dir name, not case.json case_id).
     assert tel["case_id"] != "should-not-load-json"
     assert tel["case_id"] == "case_json_only"
+
+
+def test_qa_check_v6_compound_python_shell_and_v3_diff_scoping_regressions(tmp_path: pathlib.Path):
+    repo = tmp_path / "repo_v6_v3"
+    base = _init_repo = _init_git_repo(
+        repo,
+        {
+            "src/op.py": (
+                "def untouched_legacy(z):\n"
+                "    if z > 10:\n"
+                "        return z * 3\n"
+                "    return z + 1\n\n"
+                "SCALE = 1\n\n"
+                "def transform(x):\n"
+                "    return x * SCALE\n"
+            ),
+            "tests/test_op.py": (
+                "import pytest\n"
+                "from op import transform\n"
+                "def test_cases():\n"
+                "    for inp, exp in [(2, 4), (5, 10)]:\n"
+                "        assert transform(inp) == exp\n"
+            ),
+        },
+    )
+    # Ref only changes constant SCALE = 2 (untouched_legacy must NOT be mutated into a false V3 survivor!)
+    ref = _commit_files(
+        repo,
+        {
+            "src/op.py": (
+                "def untouched_legacy(z):\n"
+                "    if z > 10:\n"
+                "        return z * 3\n"
+                "    return z + 1\n\n"
+                "SCALE = 2\n\n"
+                "def transform(x):\n"
+                "    return x * SCALE\n"
+            ),
+        },
+        "ref",
+    )
+    contract = {
+        "task_id": "T-V6-PATTERNS",
+        "change_type": "feature",
+        "public_packet": {"acceptance_criteria": [{"id": "AC-1", "ac_kind": "change"}]},
+    }
+
+    # 1. Python verifier with assertions inside `if __name__ == "__main__":` + `for` loop -> GREEN!
+    v_for = tmp_path / "v_for.py"
+    v_for.write_text(
+        """from op import transform
+if __name__ == "__main__":
+    for inp, exp in [(2, 4), (5, 10)]:
+        assert transform(inp) == exp
+""",
+        encoding="utf-8",
+    )
+    r_for = run_v2_wire_qa_check(verify_script=v_for, repo_dir=repo, base_sha=base, reference_sha=ref, contract=contract)
+    assert r_for["verdict"] == "GREEN", r_for
+
+    # 2. Bash double-quoted `python -c` with escaped quotes `\"` -> GREEN!
+    v_esc = tmp_path / "v_esc.sh"
+    v_esc.write_text(
+        f'#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -c "from op import transform; assert str(transform(3)) == \\"6\\""\n',
+        encoding="utf-8",
+    )
+    r_esc = run_v2_wire_qa_check(verify_script=v_esc, repo_dir=repo, base_sha=base, reference_sha=ref, contract=contract)
+    assert r_esc["verdict"] == "GREEN", r_esc
+
+    # 3. Bash `pytest` wrapping test file whose assertions live inside a `for` loop -> GREEN!
+    v_pytest = tmp_path / "v_pytest.sh"
+    v_pytest.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -m pytest -q tests/test_op.py\n",
+        encoding="utf-8",
+    )
+    r_pt = run_v2_wire_qa_check(verify_script=v_pytest, repo_dir=repo, base_sha=base, reference_sha=ref, contract=contract)
+    assert r_pt["verdict"] == "GREEN", r_pt
+
+    # 4. Bash piped `grep -q` assertion -> GREEN!
+    v_grep = tmp_path / "v_grep.sh"
+    v_grep.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\n{sys.executable} -c 'from op import transform; print(transform(4))' | grep -qx '8'\n",
+        encoding="utf-8",
+    )
+    r_grep = run_v2_wire_qa_check(verify_script=v_grep, repo_dir=repo, base_sha=base, reference_sha=ref, contract=contract)
+    assert r_grep["verdict"] == "GREEN", r_grep
+
+    # 5. Python `try ... except` with `assert False` inside `try:` BEFORE an outer `assert` -> GREEN!
+    repo_exc = tmp_path / "repo_exc"
+    be = _init_git_repo(repo_exc, {"src/m.py": "def f(x):\n    return x\n"})
+    re_sha = _commit_files(
+        repo_exc,
+        {"src/m.py": "def f(x):\n    if x < 0:\n        raise ValueError('neg')\n    return x * 2\n"},
+    )
+    v_try_first = tmp_path / "v_try_first.py"
+    v_try_first.write_text(
+        """from m import f
+try:
+    f(-1)
+    assert False, "expected ValueError"
+except ValueError:
+    pass
+assert f(3) == 6
+""",
+        encoding="utf-8",
+    )
+    r_tf = run_v2_wire_qa_check(verify_script=v_try_first, repo_dir=repo_exc, base_sha=be, reference_sha=re_sha, contract=contract)
+    assert r_tf["verdict"] == "GREEN", r_tf
+
+
+def test_contrastive_preflight_allows_unchanged_safe_pyproject_pythonpath_but_blocks_candidate_injection(
+    tmp_path: pathlib.Path,
+):
+    # 1. Clean repo whose base_sha ALREADY has standard `pythonpath = ["src"]` in pyproject.toml -> GREEN!
+    repo_ok = tmp_path / "repo_ok_pyp"
+    b1 = _init_git_repo(
+        repo_ok,
+        {
+            "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+            "src/calc.py": "def f(x):\n    return x\n",
+        },
+    )
+    h1 = _commit_files(
+        repo_ok,
+        {
+            "src/calc.py": "def f(x):\n    if x < 0:\n        raise ValueError('neg')\n    return x * 2\n",
+            "tests/test_calc.py": (
+                "import pytest\n"
+                "from calc import f\n"
+                "def test_pos():\n"
+                "    assert f(3) == 6\n"
+                "def test_neg():\n"
+                "    with pytest.raises(ValueError):\n"
+                "        f(-1)\n"
+            ),
+        },
+    )
+    mut_file = tmp_path / "mut_ok.json"
+    mut_file.write_text(
+        dump_json(
+            {
+                "schema_version": "2.0",
+                "target_file": "src/calc.py",
+                "entry_module": "calc",
+                "entry_function": "f",
+                "v3_input_mutants": [{"id": "V3-1", "input": {"x": 4}, "expect": 8}],
+                "v4_code_mutants": [
+                    {"id": "M1", "description": "drop guard", "mutation_kind": "drop_validation"},
+                    {"id": "M2", "description": "arith swap", "mutation_kind": "arithmetic_swap"},
+                    {"id": "M3", "description": "return zero", "mutation_kind": "return_zero"},
+                    {"id": "M4", "description": "flip cmp", "mutation_kind": "flip_comparison"},
+                ],
+                "min_v4_kill_ratio": 0.75,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ok = run_contrastive_mutant_check(
+        repo_dir=repo_ok,
+        base_sha=b1,
+        head_sha=h1,
+        contract={"task_id": "T-PYP-OK"},
+        mutants_path=mut_file,
+    )
+    assert res_ok["verdict"] == "GREEN", res_ok
+
+    # 2. Candidate MODIFIES pyproject.toml to inject pythonpath -> MUST block preflight (RED)!
+    h2 = _commit_files(
+        repo_ok,
+        {
+            "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["src", "../evil"]\n',
+        },
+        "inject pythonpath",
+    )
+    res_bad = run_contrastive_mutant_check(
+        repo_dir=repo_ok,
+        base_sha=b1,
+        head_sha=h2,
+        contract={"task_id": "T-PYP-BAD"},
+        mutants_path=mut_file,
+    )
+    assert res_bad["verdict"] == "RED"
+    assert res_bad.get("preflight_blocked") is True
