@@ -1245,10 +1245,12 @@ def test_req01_core_modules_contain_zero_domain_vocabulary():
         re.I,
     )
     hits: list[str] = []
-    for mod_name in ("governance.py", "qa_check.py", "e_strict.py", "live_uat.py", "ed25519_verify.py", "owner_waiver.py"):
-        text = (ROOT / "src" / "oracle_gate" / mod_name).read_text(encoding="utf-8")
+    src_root = ROOT / "src" / "oracle_gate"
+    for py_path in sorted(src_root.rglob("*.py")):
+        rel = py_path.relative_to(src_root).as_posix()
+        text = py_path.read_text(encoding="utf-8")
         for m in domain_re.finditer(text):
-            hits.append(f"{mod_name}:{m.group(0)}")
+            hits.append(f"{rel}:{m.group(0)}")
     assert hits == []
 
 
