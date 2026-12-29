@@ -18,13 +18,12 @@ from .live_uat import (
     EgressPolicy,
     LiveUATError,
     ScopedEgressBroker,
-    build_job1b_manifest,
-    run_scripted_live_cli_uat,
+    execute_live_uat_spec,
     scan_prompt_injection,
 )
 from .qa import run_contrastive_mutant_check, run_qa_check, run_v2_wire_qa_check
 from .substrate import e_strict_passed, run_e_strict, run_e_strict_preflight
-from .trust import UntrustedManifestGuard
+from .trust import TrustedOperatorContext, UntrustedManifestGuard
 
 V2_CASE_KINDS: frozenset[str] = frozenset(
     {
@@ -288,50 +287,54 @@ def dispatch_v2_case(
             if ("owner_public_key" in inputs and inputs["owner_public_key"])
             else None
         )
-        ac_evidences: list[dict[str, Any]] = []
+        pr_meta_sig = (
+            resolve_input(case_dir, inputs, "pr_metadata_sig").read_text(encoding="utf-8").strip()
+            if ("pr_metadata_sig" in inputs and inputs["pr_metadata_sig"])
+            else None
+        )
+        if "pr_metadata" in inputs and inputs["pr_metadata"]:
+            pr_meta = load_structured_file(resolve_input(case_dir, inputs, "pr_metadata"))
+            if not isinstance(pr_meta, dict):
+                raise err_cls("live_uat pr_metadata must be a mapping")
+        else:
+            pr_meta = {
+                "task_id": str(spec.get("task_id") or "SELFTEST-TASK"),
+                "change_type": str(spec.get("change_type") or "feature"),
+                "head_sha": str(spec.get("head_sha") or ("a" * 40)),
+                "tree_hash": str(spec.get("tree_hash") or ("b" * 40)),
+                "required_modes": list(spec.get("required_modes") or ()),
+                "declared_rung": str(spec.get("declared_rung") or "mocked_local"),
+            }
+        trusted_ctx = TrustedOperatorContext(
+            pinned_owner_public_key=pinned_owner_pub,
+            pr_metadata_sig=pr_meta_sig,
+            host_evidence_key=spec.get("host_evidence_key")
+            if isinstance(spec.get("host_evidence_key"), str)
+            else None,
+            ambient_env={},
+        )
         try:
             UntrustedManifestGuard.assert_no_trusted_fields(spec, scope="uat_spec")
-            for mode_cfg in spec.get("modes") or []:
-                if not isinstance(mode_cfg, dict):
-                    raise LiveUATError("INVALID_MODE_CONFIG", "mode entry must be a mapping")
-                if mode_cfg.get("mode") == "scripted_live_cli":
-                    ac_evidences.append(
-                        run_scripted_live_cli_uat(
-                            steps=mode_cfg.get("steps") or [],
-                            cwd=case_dir,
-                            declared_rung=str(mode_cfg.get("declared_rung") or "mocked_local"),
-                            claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
-                            env=env,
-                        )
-                    )
-                else:
-                    raise LiveUATError("UNSUPPORTED_JOB1B_MODE", f"unsupported selftest live_uat mode {mode_cfg.get('mode')!r}")
-
-            manifest = build_job1b_manifest(
-                task_id=str(spec.get("task_id") or "SELFTEST-TASK"),
-                change_type=str(spec.get("change_type") or "feature"),
-                head_sha=str(spec.get("head_sha") or ("a" * 40)),
-                tree_hash=str(spec.get("tree_hash") or ("b" * 40)),
-                ac_evidences=ac_evidences,
-                env=env,
-                skip_requested=bool(spec.get("skip_requested", False)),
-                required_modes=spec.get("required_modes") or (),
-                owner_waiver=spec.get("owner_waiver"),
-                owner_public_key=pinned_owner_pub,
-                now_utc=None,
-                host_evidence_key=spec.get("host_evidence_key"),
+            manifest = execute_live_uat_spec(
+                untrusted_spec=spec,
+                pr_metadata=pr_meta,
+                trusted=trusted_ctx,
+                base_dir=case_dir,
             )
         except LiveUATError as exc:
             manifest = {
                 "schema_version": "2.0",
                 "pass_authority": False,
                 "evidence_bundle_valid": False,
+                "any_failure_discovered": False,
                 "error_code": exc.code,
             }
         write_artifact(out_root, case_id, "live-uat-evidence.json", manifest)
         return bool(
             manifest.get("evidence_bundle_valid")
             and manifest.get("pass_authority") is False
+            and not manifest.get("any_failure_discovered")
+            and not manifest.get("any_prompt_injection_detected")
             and injection_clean
             and egress_ok
         )

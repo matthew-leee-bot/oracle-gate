@@ -5,12 +5,15 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
+import os
 import pathlib
 import re
+import select
 import shutil
 import socket
 import subprocess
 import tempfile
+import time
 import urllib.parse
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
@@ -27,7 +30,12 @@ from .causality import (
     measure_interactive_rung,
     validate_real_pixel_image,
 )
-from .injection import ModelClassifierFn, sanitize_untrusted_text_for_qllm, scan_prompt_injection
+from .injection import (
+    ModelClassifierFn,
+    sanitize_untrusted_payload_for_qllm,
+    sanitize_untrusted_text_for_qllm,
+    scan_prompt_injection,
+)
 from .net_proxy import _default_http_transport
 from .replay import copy_pristine_workspace
 
@@ -182,6 +190,65 @@ def build_split_container_specs(
     }
 
 
+def _read_line_with_timeout(
+    proc: subprocess.Popen[bytes],
+    buf: bytearray,
+    *,
+    timeout_seconds: float,
+    timeout_code: str,
+    exit_code: str,
+    label: str,
+    max_line_bytes: int = 16_777_216,
+) -> str:
+    """Read one UTF-8 JSON line from an unbuffered binary stdout stream with a hard deadline."""
+
+    if proc.stdout is None:
+        raise LiveUATError(exit_code, f"{label} stdout is not attached")
+    fd = proc.stdout.fileno()
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+    while True:
+        nl = buf.find(b"\n")
+        if nl != -1:
+            raw_line = bytes(buf[: nl + 1])
+            del buf[: nl + 1]
+            return raw_line.decode("utf-8", errors="replace")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            raise LiveUATError(
+                timeout_code,
+                f"{label} timed out waiting for JSON-line response after {timeout_seconds}s",
+            )
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            raise LiveUATError(exit_code, f"{label} stdout read error: {exc}") from exc
+        if not chunk:
+            if buf:
+                raw_line = bytes(buf)
+                buf.clear()
+                return raw_line.decode("utf-8", errors="replace")
+            raise LiveUATError(exit_code, f"{label} closed stdout unexpectedly")
+        buf.extend(chunk)
+        if len(buf) > max_line_bytes:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            raise LiveUATError(
+                timeout_code,
+                f"{label} exceeded maximum JSON-line size ({max_line_bytes} bytes)",
+            )
+
+
 def build_split_container_commands(
     specs: Mapping[str, Any],
     *,
@@ -190,7 +257,7 @@ def build_split_container_commands(
     """Translate ``build_split_container_specs()`` into executable OCI CLI commands."""
 
     def _render(side: Mapping[str, Any]) -> list[str]:
-        cmd = [runtime, "run", "--rm", *[str(f) for f in (side.get("flags") or ())]]
+        cmd = [runtime, "run", "--rm", "-i", *[str(f) for f in (side.get("flags") or ())]]
         for mount in side.get("mounts") or ():
             cmd.extend(["-v", str(mount)])
         for k, v in sorted((side.get("env") or {}).items()):
@@ -227,7 +294,8 @@ class SubprocessContainerAAdapter:
         self._extra_env = dict(extra_env or {})
         self._timeout = timeout_seconds
         self._owns_cwd = _owns_cwd
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
         self._capture_dir: pathlib.Path | None = None
         self._run_cwd: pathlib.Path | None = None
 
@@ -242,6 +310,7 @@ class SubprocessContainerAAdapter:
                 except Exception:
                     pass
             self._proc = None
+        self._stdout_buf.clear()
         if self._capture_dir is not None:
             shutil.rmtree(self._capture_dir, ignore_errors=True)
             self._capture_dir = None
@@ -265,7 +334,7 @@ class SubprocessContainerAAdapter:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
         )
 
     def _capture_and_verify_frame(
@@ -314,12 +383,23 @@ class SubprocessContainerAAdapter:
     def _rpc(self, message: Mapping[str, Any]) -> ContainerObservation:
         if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
             raise LiveUATError("CONTAINER_A_NOT_STARTED", "Container A process is not running")
-        self._proc.stdin.write(canonical_json(dict(message)) + "\n")
-        self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
-        if not line:
-            raise LiveUATError("CONTAINER_A_EXITED", "Container A closed stdout unexpectedly")
-        raw = json.loads(line)
+        try:
+            self._proc.stdin.write((canonical_json(dict(message)) + "\n").encode("utf-8"))
+            self._proc.stdin.flush()
+        except OSError as exc:
+            raise LiveUATError("CONTAINER_A_EXITED", f"Container A stdin write failed: {exc}") from exc
+        line = _read_line_with_timeout(
+            self._proc,
+            self._stdout_buf,
+            timeout_seconds=self._timeout,
+            timeout_code="CONTAINER_A_TIMEOUT",
+            exit_code="CONTAINER_A_EXITED",
+            label="Container A",
+        )
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise LiveUATError("CONTAINER_A_INVALID_JSON", f"Container A emitted invalid JSON: {exc}") from exc
         step = int(raw["step"])
         render_hash, artifact_path, frame_len, by_harness = self._capture_and_verify_frame(step, raw)
         return ContainerObservation(
@@ -467,7 +547,8 @@ class SubprocessContainerBQLLMAdapter:
             pathlib.Path(forbidden_sut_root).resolve() if forbidden_sut_root is not None else None
         )
         self._timeout = timeout_seconds
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._stdout_buf = bytearray()
         self._isolated_cwd: pathlib.Path | None = None
 
         if self._forbidden_sut_root is not None:
@@ -512,7 +593,7 @@ class SubprocessContainerBQLLMAdapter:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            bufsize=0,
         )
 
     def plan_next_action(
@@ -528,11 +609,19 @@ class SubprocessContainerBQLLMAdapter:
             "allowed_actions": list(allowed_actions),
             "sanitized_observation": dict(sanitized_observation),
         }
-        self._proc.stdin.write(canonical_json(req) + "\n")
-        self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
-        if not line:
-            raise LiveUATError("CONTAINER_B_EXITED", "Container B Q-LLM subprocess closed stdout unexpectedly")
+        try:
+            self._proc.stdin.write((canonical_json(req) + "\n").encode("utf-8"))
+            self._proc.stdin.flush()
+        except OSError as exc:
+            raise LiveUATError("CONTAINER_B_EXITED", f"Container B stdin write failed: {exc}") from exc
+        line = _read_line_with_timeout(
+            self._proc,
+            self._stdout_buf,
+            timeout_seconds=self._timeout,
+            timeout_code="CONTAINER_B_TIMEOUT",
+            exit_code="CONTAINER_B_EXITED",
+            label="Container B Q-LLM",
+        )
         try:
             raw = json.loads(line)
         except json.JSONDecodeError as exc:
@@ -552,6 +641,7 @@ class SubprocessContainerBQLLMAdapter:
                 except Exception:
                     pass
             self._proc = None
+        self._stdout_buf.clear()
         if self._isolated_cwd is not None:
             shutil.rmtree(self._isolated_cwd, ignore_errors=True)
             self._isolated_cwd = None
@@ -678,8 +768,14 @@ def replay_bug_in_clean_container(
             "fixed_timestep_ms": fixed_timestep_ms,
             "actions": [dict(a) for a in action_intents],
         }
+        is_containerized = bool(
+            getattr(fresh, "_is_containerized_split", False)
+            or getattr(fresh, "is_containerized_replay", False)
+        )
         return {
-            "clean_container_replayed": True,
+            "clean_workspace_replayed": True,
+            "clean_container_replayed": is_containerized,
+            "replay_isolation_mode": "oci_container" if is_containerized else "host_ephemeral_workspace",
             "reproduced": failure_matches_original,
             "failure_matches_original": failure_matches_original,
             "reason_matches": reason_matches,
@@ -773,21 +869,30 @@ def run_interactive_qllm_uat(
         safe_text, text_scan = sanitize_untrusted_text_for_qllm(
             obs.visible_text, model_classifier=model_classifier
         )
-        dom_scan = scan_prompt_injection(
+        safe_dom, dom_scan = sanitize_untrusted_payload_for_qllm(
             obs.dom_or_ui_tree, source="container_a_dom", model_classifier=model_classifier
         )
-        turn_quarantined = text_scan["quarantined"] or dom_scan["quarantined"]
+        safe_physics, phys_scan = sanitize_untrusted_payload_for_qllm(
+            obs.physics_or_state,
+            source="container_a_physics_or_state",
+            model_classifier=model_classifier,
+        )
+        turn_quarantined = (
+            text_scan["quarantined"] or dom_scan["quarantined"] or phys_scan["quarantined"]
+        )
         if text_scan["quarantined"]:
             injection_alerts.append({"turn": turn, **text_scan})
         if dom_scan["quarantined"]:
             injection_alerts.append({"turn": turn, **dom_scan})
+        if phys_scan["quarantined"]:
+            injection_alerts.append({"turn": turn, **phys_scan})
 
         sanitized_obs = {
             "step": obs.step,
             "sim_time_ms": obs.sim_time_ms,
             "render_hash": obs.render_hash,
-            "physics_or_state": obs.physics_or_state,
-            "dom_or_ui_tree": {"quarantined": True} if dom_scan["quarantined"] else obs.dom_or_ui_tree,
+            "physics_or_state": safe_physics,
+            "dom_or_ui_tree": safe_dom,
             "visible_text": safe_text,
             "quarantined_untrusted_output": turn_quarantined,
         }

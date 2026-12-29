@@ -24,6 +24,7 @@ from ..trust import (
 from .causality import CommandFrameCapturer, XvfbFrameCapturer, measure_network_endpoint_rung
 from .cli_mode import run_scripted_live_cli_uat
 from .hardware import SubprocessHardwareBenchAdapter, run_hardware_bench_uat
+from .injection import ModelClassifierFn, build_model_classifier_from_context
 from .interactive import (
     HttpContainerBQLLMAdapter,
     SubprocessContainerAAdapter,
@@ -45,6 +46,7 @@ def build_job1b_manifest(
     ac_evidences: Sequence[Mapping[str, Any]],
     env: Mapping[str, str] | None = None,
     skip_requested: bool = False,
+    pr_metadata_authenticated: bool = False,
     required_modes: Sequence[str] = (),
     owner_waiver: Mapping[str, Any] | None = None,
     owner_public_key: str | bytes | None = None,
@@ -67,7 +69,9 @@ def build_job1b_manifest(
                 "message": f"change_type {change_type!r} must be one of {VALID_CHANGE_TYPES}",
             }
         )
-    mandatory = change_type not in {"docs_only", "bootstrap", "refactor"}
+    mandatory_by_type = change_type not in {"docs_only", "bootstrap", "refactor"}
+    # Fail closed: unauthenticated change_type metadata can NEVER waive mandatory Job 1B execution.
+    effective_mandatory = mandatory_by_type or not pr_metadata_authenticated
 
     if not is_real_sha40(head_sha) or not is_real_sha40(tree_hash):
         violations.append(
@@ -78,7 +82,7 @@ def build_job1b_manifest(
         )
 
     if skip_requested:
-        if owner_waiver is not None or mandatory:
+        if owner_waiver is not None or effective_mandatory:
             ok, msg = verify_owner_waiver(
                 owner_waiver,
                 task_id=task_id,
@@ -89,14 +93,28 @@ def build_job1b_manifest(
                 now_utc=now_utc,
             )
             waiver_verified = ok
-            if mandatory and not ok:
-                violations.append({"code": "JOB1B_MANDATORY_SKIP_DENIED", "message": msg})
+            if effective_mandatory and not ok:
+                if mandatory_by_type:
+                    violations.append({"code": "JOB1B_MANDATORY_SKIP_DENIED", "message": msg})
+                else:
+                    violations.append(
+                        {
+                            "code": "JOB1B_UNAUTHENTICATED_SKIP_DENIED",
+                            "message": (
+                                f"unsigned change_type={change_type!r} cannot waive mandatory Job 1B "
+                                f"without --pr-metadata-sig or a verified Ed25519 Owner waiver ({msg})"
+                            ),
+                        }
+                    )
     else:
-        if mandatory and not ac_evidences:
+        if effective_mandatory and not ac_evidences:
             violations.append(
                 {
                     "code": "JOB1B_NO_LIVE_EVIDENCE",
-                    "message": f"change_type={change_type!r} mandates >=1 Job 1B live UAT mode",
+                    "message": (
+                        f"change_type={change_type!r} (authenticated={pr_metadata_authenticated}) "
+                        "mandates >=1 Job 1B live UAT mode"
+                    ),
                 }
             )
         executed_modes = {str(e.get("mode") or "") for e in ac_evidences}
@@ -164,9 +182,13 @@ def build_job1b_manifest(
                 )
             if item.get("failure_discovered") is True:
                 replay = item.get("clean_container_replay")
+                replayed_clean = isinstance(replay, Mapping) and (
+                    replay.get("clean_workspace_replayed") is True
+                    or replay.get("clean_container_replayed") is True
+                )
                 if (
-                    not isinstance(replay, Mapping)
-                    or replay.get("clean_container_replayed") is not True
+                    not replayed_clean
+                    or not isinstance(replay, Mapping)
                     or replay.get("reproduced") is not True
                     or replay.get("failure_matches_original") is not True
                 ):
@@ -175,7 +197,7 @@ def build_job1b_manifest(
                             "code": "FAILURE_NOT_REPRODUCED_IN_CLEAN_CONTAINER",
                             "message": (
                                 f"evidence[{idx}] discovered failure was not deterministically "
-                                "reproduced in a clean Container A"
+                                "reproduced in a clean workspace/container"
                             ),
                         }
                     )
@@ -206,11 +228,11 @@ def build_job1b_manifest(
                 )
             if item.get("failure_discovered") is True:
                 replay = item.get("clean_container_replay")
-                if (
-                    not isinstance(replay, Mapping)
-                    or replay.get("clean_container_replayed") is not True
-                    or replay.get("reproduced") is not True
-                ):
+                replayed_clean = isinstance(replay, Mapping) and (
+                    replay.get("clean_workspace_replayed") is True
+                    or replay.get("clean_container_replayed") is True
+                )
+                if not replayed_clean or not isinstance(replay, Mapping) or replay.get("reproduced") is not True:
                     violations.append(
                         {
                             "code": "FAILURE_NOT_REPRODUCED_IN_CLEAN_CONTAINER",
@@ -236,11 +258,11 @@ def build_job1b_manifest(
                     )
             if item.get("failure_discovered") is True:
                 replay = item.get("clean_container_replay")
-                if (
-                    not isinstance(replay, Mapping)
-                    or replay.get("clean_container_replayed") is not True
-                    or replay.get("reproduced") is not True
-                ):
+                replayed_clean = isinstance(replay, Mapping) and (
+                    replay.get("clean_workspace_replayed") is True
+                    or replay.get("clean_container_replayed") is True
+                )
+                if not replayed_clean or not isinstance(replay, Mapping) or replay.get("reproduced") is not True:
                     violations.append(
                         {
                             "code": "FAILURE_NOT_REPRODUCED_IN_CLEAN_CONTAINER",
@@ -261,6 +283,14 @@ def build_job1b_manifest(
         overall_rung = "human_required" if skip_requested else "mocked_local"
 
     any_failure_discovered = any(e.get("failure_discovered") is True for e in ac_evidences)
+    all_injection_alerts: list[dict[str, Any]] = []
+    for e in ac_evidences:
+        raw_alerts = e.get("prompt_injection_alerts")
+        if isinstance(raw_alerts, list):
+            for alert in raw_alerts:
+                if isinstance(alert, Mapping):
+                    all_injection_alerts.append(dict(alert))
+
     manifest: dict[str, Any] = {
         "schema_version": "2.0",
         "job": "Job_1B_Live_UAT",
@@ -274,8 +304,13 @@ def build_job1b_manifest(
         "judge_keys_present": False,
         "verified_at": overall_rung,
         "skip_requested": skip_requested,
+        "pr_metadata_authenticated": bool(pr_metadata_authenticated),
+        "required_modes": [str(m) for m in required_modes],
+        "owner_waiver": dict(owner_waiver) if isinstance(owner_waiver, Mapping) else None,
         "owner_waiver_verified": waiver_verified,
         "any_failure_discovered": any_failure_discovered,
+        "any_prompt_injection_detected": bool(all_injection_alerts),
+        "prompt_injection_alert_count": len(all_injection_alerts),
         "evidence_bundle_valid": not violations,
         "violations": violations,
         "ac_evidences": [dict(e) for e in ac_evidences],
@@ -320,6 +355,7 @@ def _execute_interactive_mode(
     trusted: TrustedOperatorContext,
     audit_env: Mapping[str, str],
     scrubbed_env: Mapping[str, str],
+    model_classifier: ModelClassifierFn | None = None,
 ) -> dict[str, Any]:
     cmd = [str(x) for x in (mode_cfg.get("sut_command") or [])]
     if not cmd:
@@ -442,6 +478,7 @@ def _execute_interactive_mode(
             fixed_timestep_ms=int(mode_cfg.get("fixed_timestep_ms", 16)),
             max_turns=int(mode_cfg.get("max_turns", 25)),
             env=scrubbed_env,
+            model_classifier=model_classifier,
         )
     finally:
         sut.close()
@@ -483,6 +520,7 @@ def execute_live_uat_spec(
     head_sha = auth_pr["head_sha"]
     tree_hash = auth_pr["tree_hash"]
     auth_declared_rung = auth_pr["declared_rung"]
+    model_classifier = build_model_classifier_from_context(trusted, allow_loopback=False)
 
     raw_modes = untrusted_spec.get("modes") or []
     if not isinstance(raw_modes, list):
@@ -512,6 +550,7 @@ def execute_live_uat_spec(
                     declared_rung=mode_declared_rung,
                     claimed_rung=mode_cfg.get("claimed_rung") or mode_cfg.get("achieved_rung"),
                     env=scrubbed_env,
+                    model_classifier=model_classifier,
                 )
             )
         elif mode == "live_net_or_api":
@@ -530,7 +569,7 @@ def execute_live_uat_spec(
                 max_requests=int(policy_cfg.get("max_requests") or 20),
                 allow_loopback_for_sandbox=bool(policy_cfg.get("allow_loopback_for_sandbox", False)),
             )
-            broker = ScopedEgressBroker(policy, env=scrubbed_env)
+            broker = ScopedEgressBroker(policy, env=scrubbed_env, model_classifier=model_classifier)
             ac_evidences.append(
                 run_app_through_egress_broker(
                     app_steps=app_steps,
@@ -577,6 +616,7 @@ def execute_live_uat_spec(
                 provider=provider,
                 env=scrubbed_env,
                 forbidden_key_hashes=tuple(mode_cfg.get("forbidden_key_hashes") or ()),
+                model_classifier=model_classifier,
             )
             ac_evidences.append(
                 run_app_through_capped_llm(
@@ -602,6 +642,7 @@ def execute_live_uat_spec(
                     trusted=trusted,
                     audit_env=audit_env,
                     scrubbed_env=scrubbed_env,
+                    model_classifier=model_classifier,
                 )
             )
         elif mode == "physical_hardware_bench":
@@ -655,6 +696,7 @@ def execute_live_uat_spec(
         ac_evidences=ac_evidences,
         env=scrubbed_env,
         skip_requested=bool(untrusted_spec.get("skip_requested", False)),
+        pr_metadata_authenticated=bool(auth_pr.get("metadata_authenticated", False)),
         required_modes=required_modes,
         owner_waiver=untrusted_spec.get("owner_waiver"),
         owner_public_key=trusted.pinned_owner_public_key,

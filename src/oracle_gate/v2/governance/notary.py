@@ -12,6 +12,7 @@ from typing import Any, Mapping
 from ...locked_paths import SAFE_GIT_FLAGS
 from ...v2_schemas import validate_v2_schema
 from ...yaml_io import canonical_json, dump_json
+from ..trust import verify_owner_waiver
 from .rag import _iso_utc
 
 
@@ -39,9 +40,11 @@ def notarize_tree_hash(
     artifacts: Mapping[str, Mapping[str, Any]],
     repo_dir: str | pathlib.Path | None = None,
     expected_tree_hash: str | None = None,
+    owner_public_key: str | bytes | None = None,
+    now_utc: str | None = None,
     out_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
-    """Job 3 deterministic tree-hash notary (emits signed attestation only; zero green badge)."""
+    """Job 3 deterministic tree-hash & Owner-waiver notary (emits signed attestation only; zero green badge)."""
 
     if repo_dir is not None:
         tree_hash = _resolve_git_tree_hash(repo_dir, head_sha)
@@ -63,6 +66,40 @@ def notarize_tree_hash(
         art_head = payload.get("head_sha")
         if art_head is not None and art_head != head_sha:
             mismatches.append(f"{name}: head_sha {art_head!r} != expected {head_sha!r}")
+
+        is_job1b = (
+            payload.get("job") == "Job_1B_Live_UAT"
+            or "skip_requested" in payload
+            or "owner_waiver" in payload
+        )
+        if is_job1b:
+            waiver = payload.get("owner_waiver")
+            skip_req = bool(payload.get("skip_requested", False))
+            ct = str(payload.get("change_type") or "feature")
+            auth_meta = payload.get("pr_metadata_authenticated") is True
+            exempt_auth_skip = (
+                skip_req
+                and auth_meta
+                and ct in {"docs_only", "bootstrap", "refactor"}
+                and waiver is None
+            )
+            needs_waiver = (
+                (skip_req and not exempt_auth_skip)
+                or (waiver is not None)
+                or (payload.get("owner_waiver_verified") is True)
+            )
+            if needs_waiver:
+                ok_w, w_msg = verify_owner_waiver(
+                    waiver,
+                    task_id=task_id,
+                    head_sha=head_sha,
+                    tree_hash=tree_hash,
+                    owner_public_key=owner_public_key,
+                    required_modes=payload.get("required_modes") or (),
+                    now_utc=now_utc,
+                )
+                if not ok_w:
+                    mismatches.append(f"{name}: Job 1B Owner waiver verification failed: {w_msg}")
 
     unsigned = {
         "schema_version": "2.0",

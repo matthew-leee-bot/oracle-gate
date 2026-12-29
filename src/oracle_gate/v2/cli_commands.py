@@ -567,6 +567,8 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--hardware-device", "hardware_devices", multiple=True, help="Trusted canonical physical hardware device path(s) outside manifest (e.g. /dev/video0).")
     @click.option("--qllm-endpoint", "qllm_endpoint_url", default=None, help="Trusted Container B Q-LLM HTTP endpoint URL outside manifest.")
     @click.option("--qllm-command", "qllm_cmd_json", default=None, help="Trusted Container B Q-LLM subprocess command as JSON argv list outside manifest.")
+    @click.option("--injection-classifier-command", "injection_classifier_cmd_json", default=None, help="Trusted prompt-injection model classifier command as JSON argv list outside manifest.")
+    @click.option("--injection-classifier-endpoint", "injection_classifier_endpoint", default=None, help="Trusted prompt-injection model classifier HTTP/HTTPS endpoint outside manifest.")
     @click.option("--container-runtime", "container_runtime", default=None, help="Optional OCI runtime (docker/podman) for split Container A/B execution.")
     @click.option("--sut-image", "sut_image", default=None, help="Optional Container A SUT OCI image paired with --container-runtime.")
     @click.option("--qllm-image", "qllm_image", default=None, help="Optional Container B Q-LLM OCI image paired with --container-runtime.")
@@ -585,6 +587,8 @@ def register_v2_commands(cli: click.Group) -> None:
         hardware_devices: tuple[str, ...],
         qllm_endpoint_url: str | None,
         qllm_cmd_json: str | None,
+        injection_classifier_cmd_json: str | None,
+        injection_classifier_endpoint: str | None,
         container_runtime: str | None,
         sut_image: str | None,
         qllm_image: str | None,
@@ -612,6 +616,8 @@ def register_v2_commands(cli: click.Group) -> None:
                 hardware_devices=hardware_devices,
                 qllm_endpoint_url=qllm_endpoint_url,
                 qllm_cmd_json=qllm_cmd_json,
+                injection_classifier_cmd_json=injection_classifier_cmd_json,
+                injection_classifier_endpoint=injection_classifier_endpoint,
                 container_runtime=container_runtime,
                 sut_image=sut_image,
                 qllm_image=qllm_image,
@@ -689,6 +695,8 @@ def register_v2_commands(cli: click.Group) -> None:
     @click.option("--key", "notary_key", required=True)
     @click.option("--repo", "repo_dir", default=None)
     @click.option("--tree-hash", "tree_hash", default=None)
+    @click.option("--owner-public-key", "owner_public_key", default=None, help="Pinned Owner Ed25519 public key for Job 1B waiver verification.")
+    @click.option("--owner-public-key-file", "owner_public_key_file", default=None, help="File containing pinned Owner Ed25519 public key.")
     @click.option("--artifact", "artifact_specs", multiple=True, required=True, help="name=path JSON/YAML artifact.")
     @click.option("--out", "out_path", default=None)
     @click.option("--json", "as_json", is_flag=True, default=False)
@@ -698,11 +706,13 @@ def register_v2_commands(cli: click.Group) -> None:
         notary_key: str,
         repo_dir: str | None,
         tree_hash: str | None,
+        owner_public_key: str | None,
+        owner_public_key_file: str | None,
         artifact_specs: tuple[str, ...],
         out_path: str | None,
         as_json: bool,
     ) -> None:
-        """Job 3 deterministic tree-hash notary (signed attestation only; zero green badge)."""
+        """Job 3 deterministic tree-hash & Owner-waiver notary (signed attestation only; zero green badge)."""
 
         artifacts: dict[str, Any] = {}
         for spec in artifact_specs:
@@ -714,6 +724,15 @@ def register_v2_commands(cli: click.Group) -> None:
                 _exit_fail(f"error: artifact {name!r} must be a mapping")
             artifacts[name] = loaded
 
+        resolved_owner_pub = owner_public_key
+        if resolved_owner_pub is None and owner_public_key_file:
+            try:
+                resolved_owner_pub = pathlib.Path(owner_public_key_file).read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                _exit_fail(f"error: could not read --owner-public-key-file: {exc}")
+        if resolved_owner_pub is None and os.environ.get("ORACLE_OWNER_PUBLIC_KEY"):
+            resolved_owner_pub = os.environ["ORACLE_OWNER_PUBLIC_KEY"].strip()
+
         try:
             attestation = notarize_tree_hash(
                 task_id=task_id,
@@ -722,6 +741,7 @@ def register_v2_commands(cli: click.Group) -> None:
                 artifacts=artifacts,
                 repo_dir=repo_dir,
                 expected_tree_hash=tree_hash,
+                owner_public_key=resolved_owner_pub,
                 out_path=out_path,
             )
         except (RuntimeError, ValueError) as exc:

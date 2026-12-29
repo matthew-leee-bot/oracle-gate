@@ -444,7 +444,20 @@ def test_owner_waiver_enforces_nonzero_shas_modes_nonce_expiry_and_no_unverified
     )
     assert ok_hmac is False
 
-    # Non-mandatory skip without verified waiver MUST report owner_waiver_verified=False!
+    # Unauthenticated non-mandatory skip MUST fail closed; authenticated docs_only skip
+    # succeeds while still reporting owner_waiver_verified=False!
+    docs_skip_unauth = build_job1b_manifest(
+        task_id="T-DOCS",
+        change_type="docs_only",
+        head_sha="a" * 40,
+        tree_hash="b" * 40,
+        ac_evidences=[],
+        skip_requested=True,
+    )
+    assert docs_skip_unauth["owner_waiver_verified"] is False
+    assert docs_skip_unauth["evidence_bundle_valid"] is False
+    assert any(v["code"] == "JOB1B_UNAUTHENTICATED_SKIP_DENIED" for v in docs_skip_unauth["violations"])
+
     docs_skip = build_job1b_manifest(
         task_id="T-DOCS",
         change_type="docs_only",
@@ -452,6 +465,7 @@ def test_owner_waiver_enforces_nonzero_shas_modes_nonce_expiry_and_no_unverified
         tree_hash="b" * 40,
         ac_evidences=[],
         skip_requested=True,
+        pr_metadata_authenticated=True,
     )
     assert docs_skip["owner_waiver_verified"] is False
     assert docs_skip["evidence_bundle_valid"] is True
@@ -2885,11 +2899,11 @@ with os.fdopen(fd, "w", encoding="utf-8") as fh:
     assert e_strict_passed(res_py) is True
     assert res_py["ac_results"][0]["assertions_passed"] == 2
 
-    # 5. Container mode wires `/oracle-result/ac_results.json` channel (verified via mock OCI runtime binary)!
+    # 5. Container mode wires write-once Unix socket `/oracle-result/result.sock` channel (verified via mock OCI runtime binary)!
     fake_docker = tmp_path / "fake-docker"
     fake_docker.write_text(
         f"""#!{sys.executable}
-import json, pathlib, sys
+import json, pathlib, socket, sys
 args = sys.argv[1:]
 assert "--read-only" in args and "--network=none" in args and "--cap-drop=ALL" in args
 res_host = None
@@ -2897,10 +2911,17 @@ for idx, tok in enumerate(args):
     if tok == "-v" and idx + 1 < len(args) and ":/oracle-result:rw" in args[idx + 1]:
         res_host = pathlib.Path(args[idx + 1].split(":/oracle-result:rw")[0])
 assert res_host is not None, f"missing /oracle-result mount in {{args}}"
-(res_host / "ac_results.json").write_text(
-    json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "assertions_passed": 3, "assertions_failed": 0}}]}}),
-    encoding="utf-8",
+sock_path = res_host / "result.sock"
+assert sock_path.is_socket(), f"expected write-once result.sock in {{res_host}}"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(str(sock_path))
+assert s.recv(1) == b"K", "missing host READY ACK"
+# Host MUST have unlinked result.sock before sending READY ACK!
+assert not sock_path.exists(), "result.sock still existed after host READY ACK!"
+s.sendall(
+    json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "assertions_passed": 3, "assertions_failed": 0}}]}}).encode()
 )
+s.close()
 sys.exit(0)
 """,
         encoding="utf-8",
@@ -2996,8 +3017,10 @@ elif arg == "crash":
     )
     assert not (cli_dir / "mutated_state.txt").exists(), "first run mutated source cwd!"
     assert ev_cli_bug["failure_discovered"] is True
-    assert ev_cli_bug["clean_container_replay"]["clean_container_replayed"] is True
+    assert ev_cli_bug["clean_container_replay"]["clean_workspace_replayed"] is True
+    assert ev_cli_bug["clean_container_replay"]["clean_container_replayed"] is False
     assert ev_cli_bug["clean_container_replay"]["reproduced"] is True
+    assert ev_cli_bug["clean_container_replay"]["stdout_hash_matches"] is True
     assert ev_cli_bug["clean_container_replay"]["replayed_exit_code"] == 2
 
     # 3. Network & LLM modes isolate runs and perform deterministic clean replay on failure!

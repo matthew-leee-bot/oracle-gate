@@ -37,9 +37,13 @@ from .hardware import (
 )
 from .injection import (
     BASE64_CANDIDATE_RE,
+    CommandInjectionClassifier,
     HIDDEN_UNICODE_RE,
+    HttpInjectionClassifier,
     INJECTION_RULES,
     ModelClassifierFn,
+    build_model_classifier_from_context,
+    sanitize_untrusted_payload_for_qllm,
     sanitize_untrusted_text_for_qllm,
     scan_prompt_injection,
 )
@@ -79,6 +83,7 @@ __all__ = [
     "BASE64_CANDIDATE_RE",
     "CappedLLMRunner",
     "CommandFrameCapturer",
+    "CommandInjectionClassifier",
     "ContainerAAdapter",
     "ContainerBQLLMAdapter",
     "ContainerObservation",
@@ -91,6 +96,7 @@ __all__ = [
     "HardwareCycleProof",
     "HarnessInvariantFn",
     "HttpContainerBQLLMAdapter",
+    "HttpInjectionClassifier",
     "INJECTION_RULES",
     "LLMBudgetCap",
     "LLMProviderFn",

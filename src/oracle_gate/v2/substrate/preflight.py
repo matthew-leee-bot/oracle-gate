@@ -548,6 +548,15 @@ def scan_startup_hooks(
                     findings.append(
                         _finding(filename, display, f"untrusted startup hook {filename} detected")
                     )
+                elif filename in SHELL_STARTUP_FILENAMES and not inspect_site:
+                    check_name = ".bashrc" if filename == ".bashrc" else "BASH_ENV"
+                    findings.append(
+                        _finding(
+                            check_name,
+                            display,
+                            f"untrusted shell startup hook {filename} detected in candidate tree",
+                        )
+                    )
                 elif filename.endswith(".pth") or filename.endswith(".egg-link"):
                     findings.extend(_scan_pth_file(full, display))
                 elif filename.startswith("__editable__") and filename.endswith(".py"):

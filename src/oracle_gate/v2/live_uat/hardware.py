@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
-from ...yaml_io import canonical_sha256, sha256_bytes
+from ...yaml_io import canonical_sha256, sha256_bytes, sha256_text
 from ..substrate.env_policy import build_scrubbed_env
 from ..substrate.rungs import enforce_verified_at_rung
 from ..trust import LiveUATError, assert_zero_judge_or_vault_keys, parse_iso_utc, utc_now_iso
@@ -38,6 +38,8 @@ class HardwareCycleProof:
     actuation_ok: bool
     safety_abort_triggered: bool = False
     notes: str = ""
+    exit_code: int = 0
+    stderr_sha256: str = ""
 
 
 @runtime_checkable
@@ -170,9 +172,17 @@ class SubprocessHardwareBenchAdapter:
                     harness_frames.append(self._capture_camera_frame("post", cycle_index, capture_dir))
 
                 if proc.returncode != 0:
-                    raise LiveUATError(
-                        "BENCH_EXECUTION_FAILED",
-                        f"bench command exited with code {proc.returncode}: {proc.stderr.strip()[:300]}",
+                    return HardwareCycleProof(
+                        cycle_index=cycle_index,
+                        started_at_utc=started_harness_utc,
+                        completed_at_utc=completed_harness_utc,
+                        camera_frames=tuple(harness_frames),
+                        sensor_readings=(),
+                        actuation_ok=False,
+                        safety_abort_triggered=False,
+                        notes=f"bench_exit_code:{proc.returncode}: {proc.stderr.strip()[:300]}",
+                        exit_code=proc.returncode,
+                        stderr_sha256=sha256_text(proc.stderr),
                     )
                 try:
                     raw = json.loads(proc.stdout)
@@ -322,7 +332,11 @@ def run_hardware_bench_uat(
     all_sensor_deltas_ok = True
     any_safety_abort = False
     all_actuations_ok = True
-    first_failed_cycle: tuple[int, Mapping[str, Any], bool, bool] | None = None
+    first_failed_cycle: tuple[int, Mapping[str, Any], bool, bool, int, str, str] | None = None
+
+    def _sensor_fingerprint(readings: Sequence[Mapping[str, Any]]) -> str:
+        norm = [(str(r.get("channel") or ""), r.get("value")) for r in readings]
+        return canonical_sha256(norm)
 
     for idx, cmd in enumerate(cycle_commands, start=1):
         proof = bench.execute_cycle(idx, cmd)
@@ -418,16 +432,28 @@ def run_hardware_bench_uat(
             all_sensor_deltas_ok = False
         if proof.safety_abort_triggered:
             any_safety_abort = True
-        if not proof.actuation_ok:
+        if not proof.actuation_ok or proof.exit_code != 0:
             all_actuations_ok = False
-        if (not proof.actuation_ok or proof.safety_abort_triggered) and first_failed_cycle is None:
-            first_failed_cycle = (idx, cmd, proof.actuation_ok, proof.safety_abort_triggered)
+        sensor_fp = _sensor_fingerprint(proof.sensor_readings)
+        if (
+            not proof.actuation_ok or proof.safety_abort_triggered or proof.exit_code != 0
+        ) and first_failed_cycle is None:
+            first_failed_cycle = (
+                idx,
+                cmd,
+                proof.actuation_ok,
+                proof.safety_abort_triggered,
+                proof.exit_code,
+                proof.stderr_sha256,
+                sensor_fp,
+            )
 
         cycles.append(
             {
                 "cycle_index": proof.cycle_index,
                 "started_at_utc": proof.started_at_utc,
                 "completed_at_utc": proof.completed_at_utc,
+                "exit_code": proof.exit_code,
                 "camera_frame_count": len(sanitized_frames),
                 "distinct_camera_hashes": len(set(verified_frame_hashes)),
                 "camera_delta_observed": camera_delta,
@@ -444,19 +470,36 @@ def run_hardware_bench_uat(
     failure_discovered = first_failed_cycle is not None
     replay_report: dict[str, Any] | None = None
     if first_failed_cycle is not None:
-        fail_idx, fail_cmd, orig_act_ok, orig_abort = first_failed_cycle
+        (
+            fail_idx,
+            fail_cmd,
+            orig_act_ok,
+            orig_abort,
+            orig_rc,
+            orig_stderr_sha,
+            orig_sensor_fp,
+        ) = first_failed_cycle
         try:
             rep_proof = bench.execute_cycle(fail_idx, fail_cmd)
-            reproduced = (
-                rep_proof.actuation_ok == orig_act_ok
+            rep_sensor_fp = _sensor_fingerprint(rep_proof.sensor_readings)
+            rc_match = rep_proof.exit_code == orig_rc
+            stderr_match = (orig_rc == 0) or (rep_proof.stderr_sha256 == orig_stderr_sha)
+            sensor_match = (orig_rc != 0) or (rep_sensor_fp == orig_sensor_fp)
+            reproduced = bool(
+                rc_match
+                and rep_proof.actuation_ok == orig_act_ok
                 and rep_proof.safety_abort_triggered == orig_abort
+                and stderr_match
+                and sensor_match
             )
             rep_act_ok: bool | None = rep_proof.actuation_ok
             rep_abort: bool | None = rep_proof.safety_abort_triggered
+            rep_rc: int | None = rep_proof.exit_code
         except LiveUATError:
             reproduced = False
             rep_act_ok = None
             rep_abort = None
+            rep_rc = None
         replay_script = {
             "schema_version": "2.0",
             "mode": "physical_hardware_bench",
@@ -465,8 +508,12 @@ def run_hardware_bench_uat(
             "command": dict(fail_cmd),
         }
         replay_report = {
-            "clean_container_replayed": True,
+            "clean_workspace_replayed": True,
+            "clean_container_replayed": False,
+            "replay_isolation_mode": "host_ephemeral_workspace",
             "reproduced": reproduced,
+            "original_exit_code": orig_rc,
+            "replayed_exit_code": rep_rc,
             "original_actuation_ok": orig_act_ok,
             "original_safety_abort": orig_abort,
             "replayed_actuation_ok": rep_act_ok,

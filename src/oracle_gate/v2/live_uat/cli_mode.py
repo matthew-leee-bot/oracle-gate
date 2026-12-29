@@ -147,25 +147,32 @@ def run_scripted_live_cli_uat(
     )
     causal_ok = bool(not non_sut_rejections and shared_sut_causal)
 
-    failed_steps: list[tuple[int, int, int]] = []
+    failed_steps: list[tuple[int, int, str, str]] = []
     for idx, (step, tr) in enumerate(zip(steps, transcripts), start=1):
         exp_rc = step.get("expect_exit_code")
         if exp_rc is not None:
             if int(tr["exit_code"]) != int(exp_rc):
-                failed_steps.append((idx, int(tr["exit_code"]), int(exp_rc)))
+                failed_steps.append(
+                    (idx, int(tr["exit_code"]), str(tr["stdout_sha256"]), str(tr["stderr_sha256"]))
+                )
         elif int(tr["exit_code"]) != 0:
-            failed_steps.append((idx, int(tr["exit_code"]), 0))
+            failed_steps.append(
+                (idx, int(tr["exit_code"]), str(tr["stdout_sha256"]), str(tr["stderr_sha256"]))
+            )
 
     failure_discovered = bool(failed_steps)
     replay_report: dict[str, Any] | None = None
     if failure_discovered:
-        first_fail_idx, orig_rc, _ = failed_steps[0]
+        first_fail_idx, orig_rc, orig_out_sha, orig_err_sha = failed_steps[0]
         replay_report = replay_subprocess_steps_clean(
             mode="scripted_live_cli",
             src_cwd=src_cwd,
             steps=steps,
             first_fail_index=first_fail_idx,
             original_exit_code=orig_rc,
+            original_stdout_sha256=orig_out_sha,
+            original_stderr_sha256=orig_err_sha,
+            is_containerized=False,
             env=scrubbed,
             default_timeout=timeout_seconds,
             prefix="oracle-cli-replay-",

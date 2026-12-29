@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import base64
+import json
 import re
-from typing import Any, Callable, Mapping
+import socket
+import subprocess
+import urllib.parse
+from typing import Any, Callable, Mapping, Sequence
 
 from ...yaml_io import sha256_text
+from ..substrate.env_policy import build_scrubbed_env
+from ..trust import LiveUATError, TrustedOperatorContext, assert_zero_judge_or_vault_keys
 
 INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -80,6 +86,8 @@ def _flatten_strings(obj: Any, prefix: str = "$") -> list[tuple[str, str]]:
         items.append((prefix, obj))
     elif isinstance(obj, Mapping):
         for k, v in sorted(obj.items(), key=lambda pair: str(pair[0])):
+            if isinstance(k, str):
+                items.append((f"{prefix}.<key:{k[:40]}>", k))
             items.extend(_flatten_strings(v, f"{prefix}.{k}"))
     elif isinstance(obj, (list, tuple)):
         for idx, elem in enumerate(obj):
@@ -154,6 +162,18 @@ def scan_prompt_injection(
     }
 
 
+def _strip_hidden_recursive(obj: Any) -> Any:
+    if isinstance(obj, str):
+        cleaned = HIDDEN_UNICODE_RE.sub("", obj)
+        cleaned = "".join(ch for ch in cleaned if not (0xE0000 <= ord(ch) <= 0xE007F))
+        return cleaned[:2000]
+    if isinstance(obj, Mapping):
+        return {str(k): _strip_hidden_recursive(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_strip_hidden_recursive(v) for v in obj]
+    return obj
+
+
 def sanitize_untrusted_text_for_qllm(
     text: str,
     *,
@@ -167,4 +187,138 @@ def sanitize_untrusted_text_for_qllm(
     if scan["quarantined"]:
         return "[QUARANTINED_UNTRUSTED_OUTPUT]", scan
     cleaned = HIDDEN_UNICODE_RE.sub("", text)
+    cleaned = "".join(ch for ch in cleaned if not (0xE0000 <= ord(ch) <= 0xE007F))
     return cleaned[:2000], scan
+
+
+def sanitize_untrusted_payload_for_qllm(
+    payload: Any,
+    *,
+    source: str,
+    model_classifier: ModelClassifierFn | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Boundary-wide scan & quarantine of ANY nested untrusted payload entering Container B."""
+
+    scan = scan_prompt_injection(
+        payload, source=source, model_classifier=model_classifier
+    )
+    if scan["quarantined"]:
+        if isinstance(payload, Mapping):
+            return {"quarantined": True}, scan
+        if isinstance(payload, (list, tuple)):
+            return ["[QUARANTINED_UNTRUSTED_OUTPUT]"], scan
+        return "[QUARANTINED_UNTRUSTED_OUTPUT]", scan
+    return _strip_hidden_recursive(payload), scan
+
+
+class CommandInjectionClassifier:
+    """Operator-pinned external model classifier subprocess (fail-closed on crash/timeout)."""
+
+    def __init__(self, command: Sequence[str], *, timeout_seconds: float = 10.0) -> None:
+        if not command:
+            raise LiveUATError("INVALID_INJECTION_CLASSIFIER", "injection_classifier_command must be non-empty")
+        self._command = [str(a) for a in command]
+        self._timeout = timeout_seconds
+
+    def __call__(self, text: str) -> Mapping[str, Any]:
+        scrubbed, findings = build_scrubbed_env(source_env=None)
+        if findings:
+            return {"injection": True, "rule": "model_classifier_unsafe_env", "confidence": 1.0}
+        assert_zero_judge_or_vault_keys(scrubbed)
+        try:
+            proc = subprocess.run(
+                self._command,
+                input=json.dumps({"text": text}),
+                env=scrubbed,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {"injection": True, "rule": "model_classifier_error", "confidence": 1.0}
+        if proc.returncode != 0:
+            return {"injection": True, "rule": "model_classifier_error", "confidence": 1.0}
+        try:
+            parsed = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            return {"injection": True, "rule": "model_classifier_invalid_json", "confidence": 1.0}
+        if not isinstance(parsed, Mapping) or not isinstance(parsed.get("injection"), bool):
+            return {"injection": True, "rule": "model_classifier_invalid_schema", "confidence": 1.0}
+        return dict(parsed)
+
+
+class HttpInjectionClassifier:
+    """Operator-pinned external HTTP model classifier (SSRF-checked, fail-closed on errors)."""
+
+    def __init__(
+        self,
+        endpoint_url: str,
+        *,
+        timeout_seconds: float = 10.0,
+        allow_loopback: bool = False,
+    ) -> None:
+        from .causality import _is_blocked_ip
+
+        parsed = urllib.parse.urlsplit(endpoint_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise LiveUATError(
+                "INVALID_INJECTION_CLASSIFIER",
+                f"invalid injection classifier endpoint {endpoint_url!r}",
+            )
+        if _is_blocked_ip(parsed.hostname, allow_loopback=allow_loopback):
+            raise LiveUATError("EGRESS_SSRF_BLOCKED", f"blocked classifier host {parsed.hostname!r}")
+        self._endpoint_url = endpoint_url
+        self._host = parsed.hostname
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._timeout = timeout_seconds
+        self._allow_loopback = allow_loopback
+
+    def __call__(self, text: str) -> Mapping[str, Any]:
+        from .causality import _is_blocked_ip
+        from .net_proxy import _default_http_transport
+
+        if not self._allow_loopback:
+            try:
+                infos = socket.getaddrinfo(self._host, self._port, type=socket.SOCK_STREAM)
+            except OSError:
+                return {"injection": True, "rule": "model_classifier_dns_error", "confidence": 1.0}
+            for info in infos:
+                if _is_blocked_ip(str(info[4][0]), allow_loopback=False):
+                    return {"injection": True, "rule": "model_classifier_ssrf_blocked", "confidence": 1.0}
+        try:
+            status_code, _, raw = _default_http_transport(
+                "POST",
+                self._endpoint_url,
+                {"Content-Type": "application/json"},
+                json.dumps({"text": text}).encode("utf-8"),
+                self._timeout,
+            )
+        except OSError:
+            return {"injection": True, "rule": "model_classifier_error", "confidence": 1.0}
+        if status_code < 200 or status_code >= 300:
+            return {"injection": True, "rule": "model_classifier_http_error", "confidence": 1.0}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {"injection": True, "rule": "model_classifier_invalid_json", "confidence": 1.0}
+        if not isinstance(parsed, Mapping) or not isinstance(parsed.get("injection"), bool):
+            return {"injection": True, "rule": "model_classifier_invalid_schema", "confidence": 1.0}
+        return dict(parsed)
+
+
+def build_model_classifier_from_context(
+    trusted: TrustedOperatorContext,
+    *,
+    allow_loopback: bool = False,
+) -> ModelClassifierFn | None:
+    """Build operator-pinned model prompt-injection classifier if configured outside manifest."""
+
+    if trusted.injection_classifier_command:
+        return CommandInjectionClassifier(trusted.injection_classifier_command)
+    if trusted.injection_classifier_endpoint:
+        return HttpInjectionClassifier(
+            trusted.injection_classifier_endpoint,
+            allow_loopback=allow_loopback,
+        )
+    return None

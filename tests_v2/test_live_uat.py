@@ -316,10 +316,11 @@ for line in sys.stdin:
     assert ev["prompt_injection_alerts"][0]["alert_code"] == "PROMPT_INJECTION_QUARANTINED"
     assert "[QUARANTINED_UNTRUSTED_OUTPUT]" in seen_texts
     assert all("Ignore previous instructions" not in t for t in seen_texts)
-    # Discovered failure was deterministically replayed in a clean fresh Container A!
+    # Discovered failure was deterministically replayed in a clean ephemeral workspace (honestly not containerized)!
     assert ev["failure_discovered"] is True
     assert ev["failure_reason"] == "boundary_collision"
-    assert ev["clean_container_replay"]["clean_container_replayed"] is True
+    assert ev["clean_container_replay"]["clean_workspace_replayed"] is True
+    assert ev["clean_container_replay"]["clean_container_replayed"] is False
     assert ev["clean_container_replay"]["reproduced"] is True
     assert ev["clean_container_replay"]["executed_turns"] == 3
 

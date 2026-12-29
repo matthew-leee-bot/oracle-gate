@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from typing import Any, Iterator, Mapping, Sequence
 
-from ...yaml_io import canonical_sha256
+from ...yaml_io import canonical_sha256, sha256_text
 
 
 def copy_pristine_workspace(src: pathlib.Path, dst: pathlib.Path) -> None:
@@ -45,14 +45,23 @@ def replay_subprocess_steps_clean(
     first_fail_index: int,
     original_exit_code: int,
     env: Mapping[str, str],
+    original_stdout_sha256: str | None = None,
+    original_stderr_sha256: str | None = None,
+    is_containerized: bool = False,
     default_timeout: float = 30.0,
     prefix: str = "oracle-replay-",
 ) -> dict[str, Any]:
-    """Replay steps ``1..first_fail_index`` in a fresh ephemeral copy of untouched ``src_cwd``."""
+    """Replay steps ``1..first_fail_index`` in a fresh ephemeral copy of untouched ``src_cwd``.
+
+    Honestly distinguishes host ephemeral workspace replay from actual OCI container replay,
+    and matches output/error hashes in addition to exit codes when provided.
+    """
 
     prefix_steps = list(steps[:first_fail_index])
     with ephemeral_pristine_workspace(src_cwd, prefix=prefix) as replay_dir:
         replayed_rc: int | None = None
+        replayed_stdout_sha: str | None = None
+        replayed_stderr_sha: str | None = None
         for step in prefix_steps:
             rproc = subprocess.run(
                 [str(a) for a in (step.get("argv") or [])],
@@ -65,6 +74,17 @@ def replay_subprocess_steps_clean(
                 check=False,
             )
             replayed_rc = rproc.returncode
+            replayed_stdout_sha = sha256_text(rproc.stdout)
+            replayed_stderr_sha = sha256_text(rproc.stderr)
+
+    rc_matches = replayed_rc == original_exit_code
+    stdout_matches = (
+        original_stdout_sha256 is None or replayed_stdout_sha == original_stdout_sha256
+    )
+    stderr_matches = (
+        original_stderr_sha256 is None or replayed_stderr_sha == original_stderr_sha256
+    )
+    reproduced = bool(rc_matches and stdout_matches and stderr_matches)
 
     replay_script = {
         "schema_version": "2.0",
@@ -75,10 +95,19 @@ def replay_subprocess_steps_clean(
         ],
     }
     return {
-        "clean_container_replayed": True,
-        "reproduced": replayed_rc == original_exit_code,
+        "clean_workspace_replayed": True,
+        "clean_container_replayed": bool(is_containerized),
+        "replay_isolation_mode": "oci_container" if is_containerized else "host_ephemeral_workspace",
+        "reproduced": reproduced,
+        "exit_code_matches": rc_matches,
+        "stdout_hash_matches": stdout_matches,
+        "stderr_hash_matches": stderr_matches,
         "original_exit_code": original_exit_code,
         "replayed_exit_code": replayed_rc,
+        "original_stdout_sha256": original_stdout_sha256,
+        "replayed_stdout_sha256": replayed_stdout_sha,
+        "original_stderr_sha256": original_stderr_sha256,
+        "replayed_stderr_sha256": replayed_stderr_sha,
         "replay_script": replay_script,
         "replay_script_sha256": canonical_sha256(replay_script),
     }

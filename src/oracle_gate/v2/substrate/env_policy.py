@@ -47,6 +47,7 @@ HOOK_SCAN_CHECKS: tuple[str, ...] = (
     "sitecustomize.py",
     "usercustomize.py",
     "conftest.py",
+    ".bashrc",
     "BASH_ENV",
     "ENV",
     "PYTHONSTARTUP",

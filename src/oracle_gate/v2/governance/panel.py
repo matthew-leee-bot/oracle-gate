@@ -7,6 +7,7 @@ from typing import Any, Mapping, Sequence
 
 from ...v2_schemas import MIN_CALIBRATION_HOLDOUT, MIN_CALIBRATION_TRAIN
 from ...yaml_io import canonical_sha256, dump_json
+from ..trust import verify_owner_waiver
 from .rag import _iso_utc
 
 VALID_PANEL_VERDICTS: frozenset[str] = frozenset({"APPROVE", "REJECT", "INSUFFICIENT_EVIDENCE"})
@@ -21,8 +22,11 @@ def evaluate_blind_panel(
     paraphrase_verdicts: Sequence[Mapping[str, Any]] = (),
     reordered_verdicts: Sequence[Mapping[str, Any]] = (),
     post_confession_verdicts: Sequence[Mapping[str, Any]] = (),
+    job1b_manifest: Mapping[str, Any] | None = None,
+    owner_public_key: str | bytes | None = None,
+    now_utc: str | None = None,
 ) -> dict[str, Any]:
-    """Enforce Job 2 blind panel invariants (blind to Job 1A PASS, pre-confession lock, stability)."""
+    """Enforce Job 2 blind panel invariants (blind to Job 1A PASS, pre-confession lock, stability, Job 1B waivers)."""
 
     violations: list[dict[str, str]] = []
     escalate_to_owner = False
@@ -32,6 +36,60 @@ def evaluate_blind_panel(
     leaked = sorted({str(k).lower() for k in judge_inputs} & forbidden_leak_keys)
     if leaked:
         violations.append({"code": "BLINDNESS_VIOLATION", "message": f"Job 2 judge context leaked Job 1A outcome fields: {', '.join(leaked)}"})
+
+    manifest = (
+        job1b_manifest
+        if job1b_manifest is not None
+        else (
+            judge_inputs.get("job1b_manifest")
+            if isinstance(judge_inputs.get("job1b_manifest"), Mapping)
+            else None
+        )
+    )
+    if manifest is not None:
+        m_tree = manifest.get("tree_hash")
+        if m_tree != tree_hash:
+            violations.append(
+                {
+                    "code": "JOB1B_TREE_HASH_MISMATCH",
+                    "message": f"Job 1B manifest tree_hash {m_tree!r} != expected {tree_hash!r}",
+                }
+            )
+        waiver = manifest.get("owner_waiver")
+        skip_req = bool(manifest.get("skip_requested", False))
+        ct = str(manifest.get("change_type") or "feature")
+        auth_meta = manifest.get("pr_metadata_authenticated") is True
+        exempt_auth_skip = (
+            skip_req
+            and auth_meta
+            and ct in {"docs_only", "bootstrap", "refactor"}
+            and waiver is None
+        )
+        needs_waiver = (
+            (skip_req and not exempt_auth_skip)
+            or (waiver is not None)
+            or (manifest.get("owner_waiver_verified") is True)
+        )
+        if needs_waiver:
+            ok_w, w_msg = verify_owner_waiver(
+                waiver,
+                task_id=task_id,
+                head_sha=str(manifest.get("head_sha") or ""),
+                tree_hash=tree_hash,
+                owner_public_key=owner_public_key,
+                required_modes=manifest.get("required_modes") or (),
+                now_utc=now_utc,
+            )
+            if not ok_w:
+                violations.append(
+                    {
+                        "code": "JOB1B_WAIVER_VERIFICATION_FAILED",
+                        "message": f"Job 2 failed to verify Job 1B Owner waiver: {w_msg}",
+                    }
+                )
+        if manifest.get("any_prompt_injection_detected") is True:
+            escalate_to_owner = True
+            escalation_reasons.append("JOB1B_PROMPT_INJECTION_DETECTED")
 
     families: set[str] = set()
     primary_by_judge: dict[str, str] = {}

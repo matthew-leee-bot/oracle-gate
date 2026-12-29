@@ -346,10 +346,11 @@ def run_app_through_capped_llm(
                     if exp_rc is not None
                     else proc.returncode != 0
                 )
-                if step_failed:
-                    failed_steps.append((idx, proc.returncode))
-                app_inputs.add(canonical_sha256({"argv": argv, "stdin": stdin_text}))
                 out_sig = sha256_text(proc.stdout)
+                err_sig = sha256_text(proc.stderr)
+                if step_failed:
+                    failed_steps.append((idx, proc.returncode, out_sig, err_sig))
+                app_inputs.add(canonical_sha256({"argv": argv, "stdin": stdin_text}))
                 app_outputs.add(out_sig)
                 step_records.append(
                     {
@@ -357,14 +358,14 @@ def run_app_through_capped_llm(
                         "argv": argv,
                         "exit_code": proc.returncode,
                         "stdout_sha256": out_sig,
-                        "stderr_sha256": sha256_text(proc.stderr),
+                        "stderr_sha256": err_sig,
                     }
                 )
 
     all_ok = not failed_steps
     replay_report: dict[str, Any] | None = None
     if failed_steps:
-        first_fail_idx, orig_rc = failed_steps[0]
+        first_fail_idx, orig_rc, orig_out_sha, orig_err_sha = failed_steps[0]
         replay_runner = CappedLLMRunner(
             test_app_llm_key=llm_runner._key,
             budget=llm_runner.budget,
@@ -382,6 +383,9 @@ def run_app_through_capped_llm(
                 steps=app_steps,
                 first_fail_index=first_fail_idx,
                 original_exit_code=orig_rc,
+                original_stdout_sha256=orig_out_sha,
+                original_stderr_sha256=orig_err_sha,
+                is_containerized=False,
                 env=rep_env,
                 prefix="oracle-llm-replay-",
             )

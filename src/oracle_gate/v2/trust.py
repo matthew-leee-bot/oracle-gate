@@ -43,6 +43,8 @@ FORBIDDEN_MANIFEST_SECURITY_FIELDS: frozenset[str] = frozenset(
         "hardware_devices",
         "qllm_command",
         "qllm_endpoint_url",
+        "injection_classifier_command",
+        "injection_classifier_endpoint",
         "xvfb_display",
         "container_runtime",
         "sut_image",
@@ -262,6 +264,7 @@ def verify_authenticated_pr_metadata(
         "tree_hash": tree_hash,
         "required_modes": req_modes,
         "declared_rung": declared_rung,
+        "metadata_authenticated": bool(signature is not None),
     }
 
 
@@ -295,6 +298,8 @@ class TrustedOperatorContext:
     hardware_devices: tuple[str, ...] = ()
     qllm_endpoint_url: str | None = None
     qllm_command: tuple[str, ...] | None = None
+    injection_classifier_command: tuple[str, ...] | None = None
+    injection_classifier_endpoint: str | None = None
     container_runtime: str | None = None
     sut_image: str | None = None
     qllm_image: str | None = None
@@ -314,6 +319,8 @@ class TrustedOperatorContext:
         hardware_devices: Sequence[str] = (),
         qllm_endpoint_url: str | None = None,
         qllm_cmd_json: str | None = None,
+        injection_classifier_cmd_json: str | None = None,
+        injection_classifier_endpoint: str | None = None,
         container_runtime: str | None = None,
         sut_image: str | None = None,
         qllm_image: str | None = None,
@@ -349,6 +356,10 @@ class TrustedOperatorContext:
             hardware_devices=tuple(str(d) for d in hardware_devices),
             qllm_endpoint_url=qllm_endpoint_url,
             qllm_command=parse_trusted_json_argv(qllm_cmd_json, "--qllm-command"),
+            injection_classifier_command=parse_trusted_json_argv(
+                injection_classifier_cmd_json, "--injection-classifier-command"
+            ),
+            injection_classifier_endpoint=injection_classifier_endpoint,
             container_runtime=container_runtime,
             sut_image=sut_image,
             qllm_image=qllm_image,

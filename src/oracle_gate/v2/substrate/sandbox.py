@@ -18,6 +18,8 @@ import os
 import pathlib
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -50,6 +52,168 @@ _PY_CLOEXEC_BOOTSTRAP = (
     "runpy.run_path(_script, run_name='__main__')\n"
 )
 
+_CONTAINER_SOCKET_BOOTSTRAP = (
+    "import os, runpy, socket, sys\n"
+    "_sock_path = '/oracle-result/result.sock'\n"
+    "_mode = sys.argv[1]\n"
+    "_script = sys.argv[2]\n"
+    "_cand = sys.argv[3]\n"
+    "_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+    "_sock.connect(_sock_path)\n"
+    "_ack = _sock.recv(1)\n"
+    "if _ack != b'K':\n"
+    "    raise SystemExit(119)\n"
+    "_fd = _sock.detach()\n"
+    "os.environ['ORACLE_HARNESS_RESULT_FD'] = str(_fd)\n"
+    "if _mode == 'py':\n"
+    "    os.set_inheritable(_fd, False)\n"
+    "    sys.argv = [_script, _cand]\n"
+    "    runpy.run_path(_script, run_name='__main__')\n"
+    "else:\n"
+    "    os.set_inheritable(_fd, True)\n"
+    "    os.execvp('bash', ['bash', '--noprofile', '--norc', _script, _cand])\n"
+)
+
+
+class _WriteOnceResultSocket:
+    """Host-owned write-once Unix domain socket for container structured AC results.
+
+    Accepts at most ONE connection, unlinks ``result.sock`` and closes the listener
+    BEFORE sending the 1-byte ``b'K'`` READY ACK, then drains the stream until EOF.
+    Never reads any regular file from the shared mount directory.
+    """
+
+    def __init__(self, result_dir: pathlib.Path, *, max_bytes: int = 262_144) -> None:
+        self.result_dir = result_dir
+        self.sock_path = result_dir / "result.sock"
+        self.max_bytes = max_bytes
+        self.received_bytes = b""
+        self.connected = False
+        self._tampered_reason: str | None = None
+        self._stop = threading.Event()
+        self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._server.bind(str(self.sock_path))
+        os.chmod(self.sock_path, 0o666)
+        self._server.listen(1)
+        self._server.settimeout(0.05)
+        self._orig_stat = self.sock_path.lstat()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _safe_remove_own_socket(self) -> None:
+        try:
+            st = self.sock_path.lstat()
+        except FileNotFoundError:
+            if not self.connected:
+                self._tampered_reason = "container unlinked result.sock without connecting"
+            return
+        except OSError:
+            return
+        if not stat.S_ISSOCK(st.st_mode) or (
+            st.st_ino != self._orig_stat.st_ino or st.st_dev != self._orig_stat.st_dev
+        ):
+            self._tampered_reason = "container replaced result.sock with a non-original file or socket"
+            return
+        try:
+            self.sock_path.unlink()
+        except OSError:
+            pass
+
+    def _serve(self) -> None:
+        conn: socket.socket | None = None
+        try:
+            while not self._stop.is_set():
+                try:
+                    conn, _ = self._server.accept()
+                    break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+            try:
+                self._server.close()
+            except OSError:
+                pass
+            if conn is None:
+                self._safe_remove_own_socket()
+                return
+            self.connected = True
+            self._safe_remove_own_socket()
+            try:
+                conn.sendall(b"K")
+            except OSError:
+                return
+            chunks: list[bytes] = []
+            total = 0
+            conn.settimeout(0.2)
+            while True:
+                try:
+                    data = conn.recv(65536)
+                except socket.timeout:
+                    if self._stop.is_set():
+                        break
+                    continue
+                except OSError:
+                    break
+                if not data:
+                    break
+                if total < self.max_bytes:
+                    chunks.append(data[: self.max_bytes - total])
+                    total += len(data)
+            self.received_bytes = b"".join(chunks)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            try:
+                self._server.close()
+            except OSError:
+                pass
+
+    def close_and_collect(self, *, expect_connection: bool = True) -> tuple[bytes, list[dict[str, str]]]:
+        self._stop.set()
+        self._thread.join(timeout=5.0)
+        findings: list[dict[str, str]] = []
+        if self._tampered_reason:
+            findings.append(
+                _finding("result_channel_tampered", "/oracle-result/result.sock", self._tampered_reason)
+            )
+        elif expect_connection and not self.connected:
+            findings.append(
+                _finding(
+                    "result_channel_tampered",
+                    "/oracle-result/result.sock",
+                    "container exited cleanly without connecting to write-once result socket",
+                )
+            )
+        try:
+            stray = sorted(self.result_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            findings.append(
+                _finding(
+                    "result_channel_tampered",
+                    "/oracle-result",
+                    f"unable to inspect container result channel directory: {exc}",
+                )
+            )
+            return b"", findings
+        if stray:
+            names = ", ".join(p.name for p in stray[:10])
+            findings.append(
+                _finding(
+                    "result_channel_tampered",
+                    "/oracle-result",
+                    f"unexpected artifact(s) present in container result channel directory: {names}",
+                )
+            )
+        if findings:
+            return b"", findings
+        return self.received_bytes, findings
+
 
 class IsolationBoundary(str, enum.Enum):
     """Explicit execution boundary — never conflate same-UID host subprocess with OCI container."""
@@ -63,7 +227,7 @@ class ResultChannelMode(str, enum.Enum):
 
     NONE_UNSTRUCTURED = "none_unstructured"
     HOST_PIPE_FD_CLOEXEC = "host_pipe_fd_cloexec"
-    CONTAINER_RESULT_MOUNT = "container_result_mount"
+    CONTAINER_WRITE_ONCE_SOCKET = "container_write_once_socket"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -647,9 +811,7 @@ def run_isolated_verify_script(
     is_python_script = script_real.suffix.lower() == ".py" or (
         bool(first_line) and "python" in first_line[0].lower()
     )
-    wants_structured_channel = (
-        "ORACLE_HARNESS_RESULT_FD" in script_text or "ORACLE_RESULT_PATH" in script_text
-    )
+    wants_structured_channel = "ORACLE_HARNESS_RESULT_FD" in script_text
 
     temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-estrict-", dir="/tmp"))
     try:
@@ -726,7 +888,7 @@ def run_isolated_verify_script(
         if container_image:
             boundary = IsolationBoundary.OCI_CONTAINER
             channel = (
-                ResultChannelMode.CONTAINER_RESULT_MOUNT
+                ResultChannelMode.CONTAINER_WRITE_ONCE_SOCKET
                 if wants_structured_channel
                 else ResultChannelMode.NONE_UNSTRUCTURED
             )
@@ -736,47 +898,36 @@ def run_isolated_verify_script(
                     "CONTAINER_RUNTIME_UNAVAILABLE",
                     f"requested container_runtime {container_runtime!r} not found on PATH",
                 )
-            inner_cmd = (
-                ["python3", "-c", _PY_CLOEXEC_BOOTSTRAP, "/oracle-verify/verify.py", "/oracle-candidate"]
-                if (is_python_script and wants_structured_channel)
-                else (
-                    ["python3", "/oracle-verify/verify.py", "/oracle-candidate"]
-                    if is_python_script
-                    else ["bash", "--noprofile", "--norc", "/oracle-verify/verify.sh", "/oracle-candidate"]
-                )
-            )
             container_shim_dir = temp_root / "container-shims"
             _create_editable_block_shims(container_shim_dir, runtime_shim_dir="/oracle-shims")
             os.chmod(tmp_work, 0o1777)
 
-            container_result_dir: pathlib.Path | None = None
-            orig_result_ino: int | None = None
+            result_sock_server: _WriteOnceResultSocket | None = None
             result_mount_flags: list[str] = []
             if wants_structured_channel:
                 container_result_dir = temp_root / "oracle-result"
                 container_result_dir.mkdir(parents=True, exist_ok=True)
-                # Pre-create ac_results.json writable while keeping /oracle-result non-writable
-                # (0755) for uid 65532 so candidate child processes cannot unlink/replace the file.
-                res_target = container_result_dir / "ac_results.json"
-                res_target.write_bytes(b"")
-                os.chmod(res_target, 0o666)
                 os.chmod(container_result_dir, 0o755)
-                orig_result_ino = res_target.lstat().st_ino
+                result_sock_server = _WriteOnceResultSocket(container_result_dir)
+                result_sock_server.start()
                 result_mount_flags = [
                     "-v",
                     f"{container_result_dir}:/oracle-result:rw",
                 ]
-                if "ORACLE_RESULT_PATH" in script_text:
-                    result_mount_flags.extend(["-e", "ORACLE_RESULT_PATH=/oracle-result/ac_results.json"])
                 inner_cmd = [
-                    "bash",
-                    "--noprofile",
-                    "--norc",
+                    "python3",
                     "-c",
-                    'exec 9>/oracle-result/ac_results.json; export ORACLE_HARNESS_RESULT_FD=9; exec "$@"',
-                    "--",
-                    *inner_cmd,
+                    _CONTAINER_SOCKET_BOOTSTRAP,
+                    "py" if is_python_script else "sh",
+                    f"/oracle-verify/{'verify.py' if is_python_script else 'verify.sh'}",
+                    "/oracle-candidate",
                 ]
+            else:
+                inner_cmd = (
+                    ["python3", "/oracle-verify/verify.py", "/oracle-candidate"]
+                    if is_python_script
+                    else ["bash", "--noprofile", "--norc", "/oracle-verify/verify.sh", "/oracle-candidate"]
+                )
             container_path = "/oracle-shims:" + os.pathsep.join(SAFE_PATH_DIRS)
             exec_cmd = [
                 runtime_bin,
@@ -849,36 +1000,13 @@ def run_isolated_verify_script(
                     stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
                 )
             container_result_findings: list[dict[str, str]] = []
-            if container_result_dir is not None:
-                res_file = container_result_dir / "ac_results.json"
-                if res_file.is_symlink():
-                    container_result_findings.append(
-                        _finding(
-                            "result_channel_tampered",
-                            "/oracle-result/ac_results.json",
-                            "container result file was replaced with a symlink",
-                        )
-                    )
-                elif not res_file.is_file():
-                    container_result_findings.append(
-                        _finding(
-                            "result_channel_tampered",
-                            "/oracle-result/ac_results.json",
-                            "container result file was unlinked or removed",
-                        )
-                    )
-                elif orig_result_ino is not None and res_file.lstat().st_ino != orig_result_ino:
-                    container_result_findings.append(
-                        _finding(
-                            "result_channel_tampered",
-                            "/oracle-result/ac_results.json",
-                            "container result file inode changed (unlink/replace detected)",
-                        )
-                    )
-                else:
-                    raw_res = res_file.read_bytes()[:262_144]
-                    if raw_res:
-                        pipe_chunks.append(raw_res)
+            if result_sock_server is not None:
+                raw_res, sock_findings = result_sock_server.close_and_collect(
+                    expect_connection=(not timed_out and proc.returncode == 0)
+                )
+                container_result_findings.extend(sock_findings)
+                if raw_res:
+                    pipe_chunks.append(raw_res)
         else:
             container_result_findings = []
             boundary = IsolationBoundary.HOST_SUBPROCESS
