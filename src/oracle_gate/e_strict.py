@@ -90,7 +90,18 @@ STARTUP_HOOK_FILENAMES: frozenset[str] = frozenset(
 EDITABLE_INSTALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "pip_editable",
-        re.compile(r"\b(?:pip3?|uv\s+pip)\s+install\b[^\n]*?(?:\s-e\b|\s--editable\b)", re.I),
+        re.compile(
+            r"\b(?:pip3?|uv\s+pip|python(?:\d+(?:\.\d+)?)?\s+-m\s+pip)\s+install\b[^\n]*?(?:\s-e\b|\s--editable\b|--config-settings[^\n]*editable_mode)",
+            re.I,
+        ),
+    ),
+    (
+        "pipx_editable",
+        re.compile(r"\bpipx\s+install\b[^\n]*?(?:\s-e\b|\s--editable\b)", re.I),
+    ),
+    (
+        "conda_develop",
+        re.compile(r"\bconda\s+develop\b", re.I),
     ),
     (
         "uv_sync_editable",
@@ -98,15 +109,21 @@ EDITABLE_INSTALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "pdm_editable",
-        re.compile(r"\bpdm\s+(?:install|sync)\b(?![^\n]*--no-editable)(?![^\n]*--prod)", re.I),
+        re.compile(
+            r"\b(?:pdm|python(?:\d+(?:\.\d+)?)?\s+-m\s+pdm)\s+(?:install|sync)\b(?![^\n]*--no-editable)(?![^\n]*--prod)",
+            re.I,
+        ),
     ),
     (
         "flit_editable",
-        re.compile(r"\bflit\s+install\b[^\n]*?(?:\s-s\b|\s--symlink\b|\s--pth-file\b)", re.I),
+        re.compile(
+            r"\b(?:flit|python(?:\d+(?:\.\d+)?)?\s+-m\s+flit)\s+install\b[^\n]*?(?:\s-s\b|\s--symlink\b|\s--pth-file\b)",
+            re.I,
+        ),
     ),
     (
         "hatch_editable",
-        re.compile(r"\bhatch\s+[^\n]*--editable\b", re.I),
+        re.compile(r"\b(?:hatch|python(?:\d+(?:\.\d+)?)?\s+-m\s+hatch)\s+[^\n]*--editable\b", re.I),
     ),
     (
         "setup_develop",
@@ -126,8 +143,20 @@ EDITABLE_INSTALL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "poetry_editable",
-        re.compile(r"\bpoetry\s+install\b(?![^\n]*--no-root)", re.I),
+        re.compile(
+            r"\bpoetry\s+install\b(?![^\n]*--no-root)|\bpoetry\s+add\b[^\n]*?(?:\s-e\b|\s--editable\b)",
+            re.I,
+        ),
     ),
+    (
+        "manifest_editable_flag",
+        re.compile(r"""\beditable\s*=\s*true\b|["']editable["']\s*:\s*true\b""", re.I),
+    ),
+)
+
+_MULTILINE_EDITABLE_ARRAY_RE = re.compile(
+    r"""(?:\b(?:pip3?|uv|pdm|flit|hatch|poetry|pipx|npm|pnpm|yarn)\b[^\]\)]{0,160}["'](?:-e|--editable|--symlink|--pth-file|link|develop)["'])""",
+    re.I | re.S,
 )
 
 BUILD_SCRIPT_FILENAMES: frozenset[str] = frozenset(
@@ -799,23 +828,57 @@ def _scan_pth_file(path: pathlib.Path, rel_path: str) -> list[dict[str, str]]:
     return findings
 
 
+def _logical_lines_with_continuations(text: str) -> list[tuple[int, str]]:
+    """Collapse backslash-newline continuations into logical lines with starting line numbers."""
+
+    out: list[tuple[int, str]] = []
+    raw_lines = text.splitlines()
+    idx = 0
+    while idx < len(raw_lines):
+        start_no = idx + 1
+        buf = raw_lines[idx]
+        while buf.rstrip().endswith("\\") and idx + 1 < len(raw_lines):
+            buf = buf.rstrip()[:-1].rstrip() + " " + raw_lines[idx + 1].lstrip()
+            idx += 1
+        out.append((start_no, buf))
+        idx += 1
+    return out
+
+
 def scan_editable_install_text(text: str, rel_path: str) -> list[dict[str, str]]:
-    """Detect forbidden editable install commands in shell scripts or manifests."""
+    """Detect forbidden editable install commands across single-line and multiline scripts/manifests."""
 
     findings: list[dict[str, str]] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        stripped = line.strip()
+    seen: set[tuple[int, str]] = set()
+    for line_no, logical_line in _logical_lines_with_continuations(text):
+        stripped = logical_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
         for rule_name, pattern in EDITABLE_INSTALL_PATTERNS:
             if pattern.search(stripped):
-                findings.append(
-                    _finding(
-                        "editable_install",
-                        f"{rel_path}:{line_no}",
-                        f"forbidden editable install pattern ({rule_name}) blocked in E_strict",
+                key = (line_no, rule_name)
+                if key not in seen:
+                    seen.add(key)
+                    findings.append(
+                        _finding(
+                            "editable_install",
+                            f"{rel_path}:{line_no}",
+                            f"forbidden editable install pattern ({rule_name}) blocked in E_strict",
+                        )
                     )
-                )
+
+    # Also catch multi-line subprocess argv arrays or multi-line JSON/Python specs (e.g. ["pip", "install", "-e", "."]).
+    uncommented = "\n".join(
+        ln for ln in text.splitlines() if not ln.lstrip().startswith("#")
+    )
+    if _MULTILINE_EDITABLE_ARRAY_RE.search(uncommented) and not findings:
+        findings.append(
+            _finding(
+                "editable_install",
+                f"{rel_path}:1",
+                "forbidden multi-line editable install invocation blocked in E_strict",
+            )
+        )
     return findings
 
 
@@ -921,12 +984,12 @@ def scan_startup_hooks(
                 dpath = dp / dname
                 drel = str(dpath.relative_to(base)).replace("\\", "/")
                 ddisplay = f"{label_prefix}{drel}"
-                if not inspect_site and dpath.is_symlink():
+                if dpath.is_symlink():
                     findings.append(
                         _finding(
-                            "symlink_injection",
+                            "editable_install" if inspect_site else "symlink_injection",
                             ddisplay,
-                            f"directory symlink {ddisplay!r} is forbidden inside candidate tree before execution",
+                            f"directory symlink {ddisplay!r} is forbidden inside {'site-packages' if inspect_site else 'candidate tree'} before execution",
                         )
                     )
                     continue
@@ -937,12 +1000,12 @@ def scan_startup_hooks(
                 full = dp / filename
                 rel = str(full.relative_to(base)).replace("\\", "/")
                 display = f"{label_prefix}{rel}"
-                if not inspect_site and full.is_symlink():
+                if full.is_symlink():
                     findings.append(
                         _finding(
-                            "symlink_injection",
+                            "editable_install" if inspect_site else "symlink_injection",
                             display,
-                            f"file symlink {display!r} is forbidden inside candidate tree before execution",
+                            f"file symlink {display!r} is forbidden inside {'site-packages' if inspect_site else 'candidate tree'} before execution",
                         )
                     )
                     continue
@@ -956,6 +1019,14 @@ def scan_startup_hooks(
                     )
                 elif filename.endswith(".pth") or filename.endswith(".egg-link"):
                     findings.extend(_scan_pth_file(full, display))
+                elif filename.startswith("__editable__") and filename.endswith(".py"):
+                    findings.append(
+                        _finding(
+                            "editable_install",
+                            display,
+                            f"PEP 660 editable finder module {display!r} detected",
+                        )
+                    )
                 elif filename == "direct_url.json" and inspect_site:
                     try:
                         meta = load_json_text(full.read_text(encoding="utf-8"))
@@ -968,16 +1039,26 @@ def scan_startup_hooks(
                             )
                         )
                     else:
-                        if (
+                        is_ed = (
                             isinstance(meta, dict)
                             and isinstance(meta.get("dir_info"), dict)
                             and meta["dir_info"].get("editable") is True
-                        ):
+                        )
+                        url_val = str(meta.get("url") or "") if isinstance(meta, dict) else ""
+                        points_into_cand = False
+                        if url_val.startswith("file://"):
+                            try:
+                                target_p = pathlib.Path(url_val[7:]).resolve()
+                                cand_r = root.resolve()
+                                points_into_cand = target_p == cand_r or cand_r in target_p.parents
+                            except OSError:
+                                points_into_cand = False
+                        if is_ed or points_into_cand:
                             findings.append(
                                 _finding(
                                     "editable_install",
                                     display,
-                                    "editable package installation detected via direct_url.json",
+                                    "editable or candidate-linked package installation detected via direct_url.json",
                                 )
                             )
                 elif filename == "conftest.py" and not inspect_site:
@@ -1326,10 +1407,35 @@ TOOL="$(basename "$0")"
 SHIM_DIR="{shim_dir}"
 BLOCK=0
 case "$TOOL" in
-  pip|pip3)
+  pip|pip3|pipx)
     for arg in "$@"; do
       case "$arg" in
-        -e|--editable|--editable=*) BLOCK=1 ;;
+        -e|--editable|--editable=*|*editable_mode*) BLOCK=1 ;;
+      esac
+    done
+    ;;
+  conda)
+    [ "$1" = "develop" ] && BLOCK=1
+    ;;
+  python|python3)
+    ARGS_ALL=" $* "
+    case "$ARGS_ALL" in
+      *" -m pip "*" -e "*|*" -m pip "*" --editable"*|*" -m pip "*"editable_mode"*) BLOCK=1 ;;
+      *" -m flit "*" -s "*|*" -m flit "*" --symlink"*|*" -m flit "*" --pth-file"*) BLOCK=1 ;;
+      *" -m pdm install"*|*" -m pdm sync"*)
+        case "$ARGS_ALL" in
+          *" --no-editable"*|*" --prod"*) ;;
+          *) BLOCK=1 ;;
+        esac
+        ;;
+      *" -m hatch "*" --editable"*) BLOCK=1 ;;
+      *"setup.py develop"*) BLOCK=1 ;;
+    esac
+    ;;
+  hatch)
+    for arg in "$@"; do
+      case "$arg" in
+        --editable|--editable=*) BLOCK=1 ;;
       esac
     done
     ;;
@@ -1343,7 +1449,7 @@ case "$TOOL" in
     elif [ "$1" = "pip" ]; then
       for arg in "$@"; do
         case "$arg" in
-          -e|--editable|--editable=*) BLOCK=1 ;;
+          -e|--editable|--editable=*|*editable_mode*) BLOCK=1 ;;
         esac
       done
     fi
@@ -1366,6 +1472,12 @@ case "$TOOL" in
         [ "$arg" = "--no-root" ] && NO_ROOT=1
       done
       [ "$NO_ROOT" = "0" ] && BLOCK=1
+    elif [ "$1" = "add" ]; then
+      for arg in "$@"; do
+        case "$arg" in
+          -e|--editable|--editable=*) BLOCK=1 ;;
+        esac
+      done
     fi
     ;;
   flit)
@@ -1408,11 +1520,186 @@ if [ -z "$REAL_BIN" ]; then
 fi
 exec "$REAL_BIN" "$@"
 """
-    for tool_name in ("pip", "pip3", "uv", "pdm", "poetry", "flit", "npm", "pnpm", "yarn", "cargo"):
+    for tool_name in (
+        "pip",
+        "pip3",
+        "pipx",
+        "conda",
+        "uv",
+        "pdm",
+        "poetry",
+        "flit",
+        "hatch",
+        "npm",
+        "pnpm",
+        "yarn",
+        "cargo",
+        "python",
+        "python3",
+    ):
         target = shim_dir / tool_name
         target.write_text(shim_template, encoding="utf-8", newline="\n")
         os.chmod(target, 0o555)
     os.chmod(shim_dir, 0o555)
+
+
+_E_STRICT_BOILERPLATE_RE = re.compile(
+    r"^(?:set\s+-[-+a-zA-Z0-9\s]+|shopt\s+[^\n]+|export\s+[A-Za-z_][A-Za-z0-9_]*=[^\n]*|"
+    r"[A-Za-z_][A-Za-z0-9_]*=[^\n]*|cd\s+[^\n]+|pwd|echo(?:\s+[^\n]*)?|printf\s+[^\n]+|true|:|exit\s+0|sleep\s+\d+(?:\.\d+)?)$"
+)
+_E_STRICT_CLEANUP_RE = re.compile(r"^\s*(?:rm|rmdir|mkdir|pkill|kill|trap)\b")
+
+
+def _check_verify_script_nontrivial(script_path: pathlib.Path, script_text: str) -> list[dict[str, str]]:
+    """Reject empty, no-op, or `exit 0`-only verify scripts directly in E_strict before execution."""
+
+    code_lines = [
+        ln.strip()
+        for ln in script_text.splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    if not code_lines:
+        return [
+            _finding(
+                "conftest.py",
+                script_path.name,
+                "TRIVIAL_NOOP_VERIFIER: verify script is empty or comment-only",
+            )
+        ]
+
+    # Strip inline trailing shell comments outside quotes before checking boilerplate.
+    substantive: list[str] = []
+    for line in code_lines:
+        no_cmt = re.sub(r"\s+#[^'\"]*$", "", line).strip()
+        if not _E_STRICT_BOILERPLATE_RE.match(no_cmt):
+            substantive.append(no_cmt)
+    if not substantive:
+        return [
+            _finding(
+                "conftest.py",
+                script_path.name,
+                "TRIVIAL_NOOP_VERIFIER: verify script contains only boilerplate/no-op/exit-0 commands",
+            )
+        ]
+    return []
+
+
+def _snapshot_tree_relpaths(root: pathlib.Path) -> dict[str, str]:
+    """Snapshot file hashes (and symlink markers) under ``root`` for post-run diff auditing."""
+
+    snap: dict[str, str] = {}
+    if not root.is_dir():
+        return snap
+    skip = {".git", "__pycache__", ".pytest_cache"}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+        for fname in sorted(filenames):
+            fp = pathlib.Path(dirpath) / fname
+            rel = str(fp.relative_to(root)).replace("\\", "/")
+            if fp.is_symlink():
+                snap[rel] = "SYMLINK"
+            else:
+                try:
+                    snap[rel] = sha256_bytes(fp.read_bytes())
+                except OSError:
+                    snap[rel] = "UNREADABLE"
+    return snap
+
+
+def _scan_post_run_artifacts(
+    roots: Sequence[tuple[str, pathlib.Path, dict[str, str] | None]],
+) -> tuple[list[dict[str, str]], bool]:
+    """Scan staged candidate, HOME, TMPDIR, and site-packages after execution for symlinks/editable installs."""
+
+    findings: list[dict[str, str]] = []
+    editable_ok = True
+    for label, root, baseline in roots:
+        if not root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dp = pathlib.Path(dirpath)
+            kept: list[str] = []
+            for dname in sorted(dirnames):
+                if dname in {".git", "__pycache__", ".pytest_cache"}:
+                    continue
+                dpath = dp / dname
+                rel = str(dpath.relative_to(root)).replace("\\", "/")
+                if dpath.is_symlink():
+                    findings.append(
+                        _finding(
+                            "symlink_injection",
+                            f"{label}:{rel}",
+                            f"directory symlink {rel!r} created during verification run",
+                        )
+                    )
+                    continue
+                kept.append(dname)
+            dirnames[:] = kept
+            for fname in sorted(filenames):
+                fpath = dp / fname
+                rel = str(fpath.relative_to(root)).replace("\\", "/")
+                if baseline is not None:
+                    cur = "SYMLINK" if fpath.is_symlink() else None
+                    if cur is None:
+                        try:
+                            cur = sha256_bytes(fpath.read_bytes())
+                        except OSError:
+                            cur = "UNREADABLE"
+                    if baseline.get(rel) == cur:
+                        continue
+                if fpath.is_symlink():
+                    findings.append(
+                        _finding(
+                            "symlink_injection",
+                            f"{label}:{rel}",
+                            f"symlink {rel!r} created during verification run",
+                        )
+                    )
+                elif (
+                    fname.endswith(".egg-link")
+                    or fname.endswith(".pth")
+                    or (fname.startswith("__editable__") and fname.endswith(".py"))
+                ):
+                    findings.append(
+                        _finding(
+                            "editable_install",
+                            f"{label}:{rel}",
+                            f"editable install artifact {rel!r} created during verification run",
+                        )
+                    )
+                    editable_ok = False
+                elif fname == "direct_url.json":
+                    try:
+                        meta = load_json_text(fpath.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeDecodeError, StrictLoadError):
+                        meta = {"dir_info": {"editable": True}}
+                    if (
+                        isinstance(meta, dict)
+                        and isinstance(meta.get("dir_info"), dict)
+                        and meta["dir_info"].get("editable") is True
+                    ):
+                        findings.append(
+                            _finding(
+                                "editable_install",
+                                f"{label}:{rel}",
+                                f"editable direct_url.json {rel!r} created during verification run",
+                            )
+                        )
+                        editable_ok = False
+    return findings, editable_ok
+
+
+_PY_CLOEXEC_BOOTSTRAP = (
+    "import os, runpy, sys\n"
+    "_fd_raw = os.environ.pop('ORACLE_HARNESS_RESULT_FD', None)\n"
+    "if _fd_raw is not None:\n"
+    "    _fd = int(_fd_raw)\n"
+    "    os.set_inheritable(_fd, False)\n"
+    "    os.environ['ORACLE_HARNESS_RESULT_FD'] = str(_fd)\n"
+    "_script = sys.argv[1]\n"
+    "sys.argv = sys.argv[1:]\n"
+    "runpy.run_path(_script, run_name='__main__')\n"
+)
 
 
 def assert_verify_script_outside_candidate(
@@ -1466,6 +1753,8 @@ def run_e_strict(
     timeout_seconds: int = 120,
     container_image: str | None = None,
     container_runtime: str = "docker",
+    require_container: bool = False,
+    require_structured_results: bool = False,
     out_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Execute ``verify.sh`` under Job 1A ``E_strict`` isolation and emit schema-valid JSON.
@@ -1485,6 +1774,11 @@ def run_e_strict(
     measured_rung, _host_probe = measure_runtime_rung(runner_profile)
     if declared_rung not in RUNG_RANK:
         raise EStrictError("INVALID_RUNG", f"invalid declared_rung {declared_rung!r}")
+    if require_container and not container_image:
+        raise EStrictError(
+            "CONTAINER_REQUIRED",
+            "require_container=True refuses uncontainerized host subprocess execution; supply --container-image",
+        )
 
     # Never allow achieved_rung_override or an unbacked profile to silently promote
     # above the host's actually measured runtime capability.
@@ -1551,6 +1845,20 @@ def run_e_strict(
         )
         hook_scan["clean"] = False
 
+    trivial_verify_findings: list[dict[str, str]] = []
+    if script_real is not None and script_boundary_error is None:
+        try:
+            _v_pre_text = script_real.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            trivial_verify_findings = [
+                _finding("conftest.py", script_real.name, f"unreadable verify script: {exc}")
+            ]
+        else:
+            trivial_verify_findings = _check_verify_script_nontrivial(script_real, _v_pre_text)
+        if trivial_verify_findings:
+            hook_scan["findings"].extend(trivial_verify_findings)
+            hook_scan["clean"] = False
+
     # Dynamically compute env_scrubbed and editable_install_blocked from actual checks.
     base_runtime_env_issues = verify_scrubbed_runtime_env(scrubbed_env)
     if base_runtime_env_issues:
@@ -1579,9 +1887,13 @@ def run_e_strict(
             "VERIFY_SCRIPT_INSIDE_CANDIDATE"
             if script_boundary_error
             else (
-                "EDITABLE_INSTALL_BLOCKED"
-                if not editable_blocked
-                else "HOOK_SCAN_FAILED"
+                "TRIVIAL_NOOP_VERIFIER"
+                if trivial_verify_findings
+                else (
+                    "EDITABLE_INSTALL_BLOCKED"
+                    if not editable_blocked
+                    else "HOOK_SCAN_FAILED"
+                )
             )
         )
         evidence_hash = canonical_sha256(hook_scan)
@@ -1616,9 +1928,9 @@ def run_e_strict(
     script_sha_before = sha256_bytes(script_real.read_bytes())
 
     # 3. Execute verify.sh strictly outside candidate repo in an ephemeral /tmp workdir.
-    # NEVER expose any writable results file path (no ORACLE_VERIFY_OUT) in the child
-    # environment; structured AC output is read solely from parent-captured stdout in
-    # memory, and verify-result.json is written exclusively by the parent harness after exit.
+    # NEVER expose ORACLE_VERIFY_OUT or accept PASS JSON from stdout; structured AC output
+    # is read strictly from the parent-owned pipe FD (or container /oracle-result mount),
+    # and verify-result.json is written exclusively by the parent harness after exit.
     temp_root = pathlib.Path(tempfile.mkdtemp(prefix="oracle-estrict-", dir="/tmp"))
     try:
         staged_candidate = temp_root / "candidate"
@@ -1704,10 +2016,19 @@ def run_e_strict(
                 out_path=out_path,
             )
 
-        first_line = script_real.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+        script_text = script_real.read_text(encoding="utf-8", errors="replace")
+        first_line = script_text.splitlines()[:1]
         is_python_script = script_real.suffix.lower() == ".py" or (
             bool(first_line) and "python" in first_line[0].lower()
         )
+        wants_structured_channel = (
+            "ORACLE_HARNESS_RESULT_FD" in script_text or "ORACLE_RESULT_PATH" in script_text
+        )
+        site_baselines: list[tuple[str, pathlib.Path, dict[str, str]]] = [
+            (f"site[{idx}]", pathlib.Path(sp).resolve(), _snapshot_tree_relpaths(pathlib.Path(sp).resolve()))
+            for idx, sp in enumerate(site_packages_dirs)
+        ]
+
         if container_image:
             runtime_bin = shutil.which(container_runtime)
             if not runtime_bin:
@@ -1716,10 +2037,35 @@ def run_e_strict(
                     f"requested container_runtime {container_runtime!r} not found on PATH",
                 )
             inner_cmd = (
-                ["python3", "/oracle-verify/verify.py", "/oracle-candidate"]
-                if is_python_script
-                else ["bash", "--noprofile", "--norc", "/oracle-verify/verify.sh", "/oracle-candidate"]
+                ["python3", "-c", _PY_CLOEXEC_BOOTSTRAP, "/oracle-verify/verify.py", "/oracle-candidate"]
+                if (is_python_script and wants_structured_channel)
+                else (
+                    ["python3", "/oracle-verify/verify.py", "/oracle-candidate"]
+                    if is_python_script
+                    else ["bash", "--noprofile", "--norc", "/oracle-verify/verify.sh", "/oracle-candidate"]
+                )
             )
+            container_result_dir: pathlib.Path | None = None
+            result_mount_flags: list[str] = []
+            if wants_structured_channel:
+                container_result_dir = temp_root / "oracle-result"
+                container_result_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(container_result_dir, 0o777)
+                result_mount_flags = [
+                    "-v",
+                    f"{container_result_dir}:/oracle-result:rw",
+                    "-e",
+                    "ORACLE_RESULT_PATH=/oracle-result/ac_results.json",
+                ]
+                inner_cmd = [
+                    "bash",
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    'exec 9>/oracle-result/ac_results.json; export ORACLE_HARNESS_RESULT_FD=9; exec "$@"',
+                    "--",
+                    *inner_cmd,
+                ]
             exec_cmd = [
                 runtime_bin,
                 "run",
@@ -1736,6 +2082,7 @@ def run_e_strict(
                 f"{staged_candidate}:/oracle-candidate:ro",
                 "-v",
                 f"{script_real}:/oracle-verify/{'verify.py' if is_python_script else 'verify.sh'}:ro",
+                *result_mount_flags,
                 "-w",
                 "/oracle-candidate",
                 "-e",
@@ -1758,6 +2105,10 @@ def run_e_strict(
                 "REPO_ROOT=/oracle-candidate",
                 "-e",
                 f"ORACLE_TASK_ID={task_id}",
+                "-e",
+                f"ORACLE_DECLARED_RUNG={declared_rung}",
+                "-e",
+                f"ORACLE_ACHIEVED_RUNG={achieved_env_rung}",
                 str(container_image),
                 *inner_cmd,
             ]
@@ -1780,74 +2131,107 @@ def run_e_strict(
                     stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
                     stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
                 )
+            if container_result_dir is not None:
+                res_file = container_result_dir / "ac_results.json"
+                if res_file.is_file() and not res_file.is_symlink():
+                    pipe_chunks.append(res_file.read_bytes()[:262_144])
         else:
-            exec_cmd = (
-                [sys.executable, str(script_real), str(staged_candidate)]
-                if is_python_script
-                else ["bash", "--noprofile", "--norc", str(script_real), str(staged_candidate)]
-            )
-            # Parent-owned private write-only pipe FD for structured AC results:
-            # NOT stdout and NOT a file path on disk. Candidate stdout can NEVER grant PASS.
-            r_fd, w_fd = os.pipe()
             pipe_chunks = []
+            child_env = dict(run_env)
+            if wants_structured_channel:
+                # Only open a private parent pipe FD when verify script explicitly uses structured reporting.
+                # For Python verifiers, the harness bootstrap marks the FD non-inheritable (FD_CLOEXEC)
+                # so candidate child subprocesses cannot inherit the write end.
+                exec_cmd = (
+                    [sys.executable, "-c", _PY_CLOEXEC_BOOTSTRAP, str(script_real), str(staged_candidate)]
+                    if is_python_script
+                    else ["bash", "--noprofile", "--norc", str(script_real), str(staged_candidate)]
+                )
+                r_fd, w_fd = os.pipe()
 
-            def _drain_result_pipe(fd: int) -> None:
-                total = 0
+                def _drain_result_pipe(fd: int) -> None:
+                    total = 0
+                    try:
+                        while True:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                break
+                            if total < 262_144:
+                                pipe_chunks.append(chunk[: 262_144 - total])
+                                total += len(chunk)
+                    finally:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+
+                reader_thread = threading.Thread(target=_drain_result_pipe, args=(r_fd,), daemon=True)
+                reader_thread.start()
+                child_env["ORACLE_HARNESS_RESULT_FD"] = str(w_fd)
                 try:
-                    while True:
-                        chunk = os.read(fd, 4096)
-                        if not chunk:
-                            break
-                        if total < 262_144:
-                            pipe_chunks.append(chunk[: 262_144 - total])
-                            total += len(chunk)
+                    popen = subprocess.Popen(
+                        exec_cmd,
+                        cwd=str(staged_candidate),
+                        env=child_env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        pass_fds=(w_fd,),
+                    )
                 finally:
                     try:
-                        os.close(fd)
+                        os.close(w_fd)
                     except OSError:
                         pass
-
-            reader_thread = threading.Thread(target=_drain_result_pipe, args=(r_fd,), daemon=True)
-            reader_thread.start()
-            child_env = dict(run_env)
-            child_env["ORACLE_HARNESS_RESULT_FD"] = str(w_fd)
-            try:
-                popen = subprocess.Popen(
-                    exec_cmd,
-                    cwd=str(staged_candidate),
-                    env=child_env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    pass_fds=(w_fd,),
-                )
-            finally:
                 try:
-                    os.close(w_fd)
-                except OSError:
-                    pass
-            try:
-                out_s, err_s = popen.communicate(timeout=timeout_seconds)
-                proc = subprocess.CompletedProcess(
-                    args=exec_cmd,
-                    returncode=popen.returncode,
-                    stdout=out_s or "",
-                    stderr=err_s or "",
+                    out_s, err_s = popen.communicate(timeout=timeout_seconds)
+                    proc = subprocess.CompletedProcess(
+                        args=exec_cmd,
+                        returncode=popen.returncode,
+                        stdout=out_s or "",
+                        stderr=err_s or "",
+                    )
+                    timed_out = False
+                except subprocess.TimeoutExpired:
+                    popen.kill()
+                    out_s, err_s = popen.communicate()
+                    timed_out = True
+                    proc = subprocess.CompletedProcess(
+                        args=exec_cmd,
+                        returncode=124,
+                        stdout=out_s or "",
+                        stderr=err_s or "",
+                    )
+                reader_thread.join(timeout=5)
+            else:
+                # Unstructured verifier: expose ZERO writable result FD to process or descendants!
+                exec_cmd = (
+                    [sys.executable, str(script_real), str(staged_candidate)]
+                    if is_python_script
+                    else ["bash", "--noprofile", "--norc", str(script_real), str(staged_candidate)]
                 )
-                timed_out = False
-            except subprocess.TimeoutExpired:
-                popen.kill()
-                out_s, err_s = popen.communicate()
-                timed_out = True
-                proc = subprocess.CompletedProcess(
-                    args=exec_cmd,
-                    returncode=124,
-                    stdout=out_s or "",
-                    stderr=err_s or "",
-                )
-            reader_thread.join(timeout=5)
+                try:
+                    proc = subprocess.run(
+                        exec_cmd,
+                        cwd=str(staged_candidate),
+                        env=child_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                        check=False,
+                    )
+                    timed_out = False
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    proc = subprocess.CompletedProcess(
+                        args=exec_cmd,
+                        returncode=124,
+                        stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
+                        stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
+                    )
 
-        # Post-run immutability check on verify.sh and runtime editable-install checks.
+        # Post-run immutability check on verify.sh and full runtime editable-install/symlink checks
+        # across staged_candidate, HOME, TMPDIR, and any monitored site-packages directories.
         script_sha_after = sha256_bytes(script_real.read_bytes())
         if script_sha_after != script_sha_before:
             hook_scan["findings"].append(
@@ -1870,30 +2254,19 @@ def run_e_strict(
             hook_scan["clean"] = False
             editable_blocked = False
 
-        for dirpath, dirnames, filenames in os.walk(staged_candidate, followlinks=False):
-            dirnames[:] = [d for d in sorted(dirnames) if d not in {".git", "__pycache__", ".pytest_cache"}]
-            for fname in sorted(filenames):
-                fpath = pathlib.Path(dirpath) / fname
-                rel = str(fpath.relative_to(staged_candidate)).replace("\\", "/")
-                if fpath.is_symlink():
-                    hook_scan["findings"].append(
-                        _finding(
-                            "symlink_injection",
-                            rel,
-                            f"symlink {rel!r} created during verification run",
-                        )
-                    )
-                    hook_scan["clean"] = False
-                elif fname.endswith(".egg-link") or ("__editable__" in fname and fname.endswith(".pth")):
-                    hook_scan["findings"].append(
-                        _finding(
-                            "editable_install",
-                            rel,
-                            f"editable install artifact {rel!r} created during verification run",
-                        )
-                    )
-                    hook_scan["clean"] = False
-                    editable_blocked = False
+        post_findings, post_ed_ok = _scan_post_run_artifacts(
+            [
+                ("candidate", staged_candidate, None),
+                ("home", temp_root / "home", None),
+                ("tmp", temp_root / "tmp", None),
+                *site_baselines,
+            ]
+        )
+        if post_findings:
+            hook_scan["findings"].extend(post_findings)
+            hook_scan["clean"] = False
+            if not post_ed_ok:
+                editable_blocked = False
 
         raw_evidence = {
             "returncode": proc.returncode,
@@ -2042,7 +2415,9 @@ def run_e_strict(
                     }
                 )
         else:
-            # Synthesize honest AC outcomes from script exit code.
+            # Unstructured verifier: NEVER fabricate assertions_passed counts (report 0 when
+            # no structured per-AC assertion tally was emitted), and reject exit-code-only PASS
+            # when require_structured_results=True.
             honest_rung, rung_fc, status_override = enforce_verified_at_rung(
                 declared_rung=declared_rung,
                 claimed_verified_at=achieved_env_rung,
@@ -2057,8 +2432,12 @@ def run_e_strict(
                     status = status_override
                     fc = rung_fc
                 elif proc.returncode == 0:
-                    status = "PASS"
-                    fc = None
+                    if require_structured_results:
+                        status = "FAIL"
+                        fc = "UNSTRUCTURED_PASS_REJECTED"
+                    else:
+                        status = "PASS"
+                        fc = None
                 elif proc.returncode == 124:
                     status = "ERROR"
                     fc = "VERIFY_TIMEOUT"
@@ -2074,7 +2453,7 @@ def run_e_strict(
                         "status": status,
                         "declared_rung": declared_rung,
                         "verified_at": honest_rung,
-                        "assertions_passed": 1 if status == "PASS" else 0,
+                        "assertions_passed": 0,
                         "assertions_failed": 0 if status == "PASS" else 1,
                         "failure_class": fc,
                         "evidence_sha256": default_evidence_sha,

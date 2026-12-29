@@ -485,10 +485,15 @@ def test_stage4_physical_hardware_bench_captures_camera_and_sensor_proof():
 
 
 def test_scripted_live_cli_mode_verifies_causal_output_deltas(tmp_path: pathlib.Path):
+    sut_cli = tmp_path / "sut_cli.py"
+    sut_cli.write_text(
+        "import sys\nprint('sut-out:' + ' '.join(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
     ev = run_scripted_live_cli_uat(
         steps=[
-            {"argv": [sys.executable, "-c", "print('out-1')"]},
-            {"argv": [sys.executable, "-c", "print('out-2')"]},
+            {"argv": [sys.executable, str(sut_cli), "alpha"]},
+            {"argv": [sys.executable, str(sut_cli), "beta"]},
         ],
         cwd=tmp_path,
     )

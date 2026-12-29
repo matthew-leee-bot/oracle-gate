@@ -515,6 +515,8 @@ PY
         ),
         encoding="utf-8",
     )
+    sut_live_cli = tmp_path / "sut_live_cli.py"
+    sut_live_cli.write_text("import sys\nprint('cli:' + sys.argv[1])\n", encoding="utf-8")
     uat_spec = tmp_path / "uat_cli.json"
     uat_spec.write_text(
         dump_json(
@@ -529,8 +531,8 @@ PY
                         "declared_rung": "mocked_local",
                         "cwd": str(tmp_path),
                         "steps": [
-                            {"argv": [sys.executable, "-c", "print('step1')"]},
-                            {"argv": [sys.executable, "-c", "print('step2')"]},
+                            {"argv": [sys.executable, str(sut_live_cli), "step1"]},
+                            {"argv": [sys.executable, str(sut_live_cli), "step2"]},
                         ],
                     }
                 ],

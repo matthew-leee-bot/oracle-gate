@@ -958,6 +958,17 @@ class LocalEgressBrokerProxy:
             self._server = None
 
 
+def _copy_pristine_workspace(src: pathlib.Path, dst: pathlib.Path) -> None:
+    if src.is_dir():
+        shutil.copytree(
+            src,
+            dst,
+            dirs_exist_ok=True,
+            symlinks=False,
+            ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".venv"),
+        )
+
+
 def run_app_through_egress_broker(
     *,
     app_steps: Sequence[Mapping[str, Any]],
@@ -967,7 +978,7 @@ def run_app_through_egress_broker(
     claimed_rung: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute actual SUT app steps with outbound HTTP routed through ``LocalEgressBrokerProxy``."""
+    """Execute actual SUT app steps in an isolated ephemeral workspace through ``LocalEgressBrokerProxy``."""
 
     if not app_steps:
         raise LiveUATError("APP_STEPS_MISSING", "live_net_or_api requires non-empty app_steps exercising the SUT")
@@ -976,47 +987,109 @@ def run_app_through_egress_broker(
         raise LiveUATError("EGRESS_APP_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
     assert_zero_judge_or_vault_keys(scrubbed)
 
+    src_cwd = pathlib.Path(cwd)
     step_records: list[dict[str, Any]] = []
     app_outputs: set[str] = set()
     app_inputs: set[str] = set()
-    all_ok = True
+    failed_steps: list[tuple[int, int]] = []
 
-    with LocalEgressBrokerProxy(broker) as proxy:
-        run_env = dict(scrubbed)
-        run_env["HTTP_PROXY"] = proxy.proxy_url
-        run_env["HTTPS_PROXY"] = proxy.proxy_url
-        run_env["ORACLE_EGRESS_BROKER_URL"] = proxy.proxy_url
-        for idx, step in enumerate(app_steps, start=1):
-            argv = [str(a) for a in (step.get("argv") or [])]
-            if not argv:
-                raise LiveUATError("INVALID_APP_STEP", f"app_steps[{idx}] missing argv")
-            stdin_text = str(step.get("stdin", ""))
-            timeout = float(step.get("timeout_seconds", 30.0))
-            proc = subprocess.run(
-                argv,
-                input=stdin_text,
-                cwd=str(cwd),
-                env=run_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
+    run_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-net-run-", dir="/tmp"))
+    try:
+        _copy_pristine_workspace(src_cwd, run_dir)
+        with LocalEgressBrokerProxy(broker) as proxy:
+            run_env = dict(scrubbed)
+            run_env["HTTP_PROXY"] = proxy.proxy_url
+            run_env["HTTPS_PROXY"] = proxy.proxy_url
+            run_env["ORACLE_EGRESS_BROKER_URL"] = proxy.proxy_url
+            for idx, step in enumerate(app_steps, start=1):
+                argv = [str(a) for a in (step.get("argv") or [])]
+                if not argv:
+                    raise LiveUATError("INVALID_APP_STEP", f"app_steps[{idx}] missing argv")
+                stdin_text = str(step.get("stdin", ""))
+                timeout = float(step.get("timeout_seconds", 30.0))
+                proc = subprocess.run(
+                    argv,
+                    input=stdin_text,
+                    cwd=str(run_dir),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                exp_rc = step.get("expect_exit_code")
+                step_failed = (
+                    int(proc.returncode) != int(exp_rc)
+                    if exp_rc is not None
+                    else proc.returncode != 0
+                )
+                if step_failed:
+                    failed_steps.append((idx, proc.returncode))
+                in_sig = canonical_sha256({"argv": argv, "stdin": stdin_text})
+                out_sig = sha256_text(proc.stdout)
+                app_inputs.add(in_sig)
+                app_outputs.add(out_sig)
+                step_records.append(
+                    {
+                        "step": idx,
+                        "argv": argv,
+                        "exit_code": proc.returncode,
+                        "stdout_sha256": out_sig,
+                        "stderr_sha256": sha256_text(proc.stderr),
+                    }
+                )
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+    all_ok = not failed_steps
+    replay_report: dict[str, Any] | None = None
+    if failed_steps:
+        first_fail_idx, orig_rc = failed_steps[0]
+        replay_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-net-replay-", dir="/tmp"))
+        try:
+            _copy_pristine_workspace(src_cwd, replay_dir)
+            replay_broker = ScopedEgressBroker(
+                broker.policy,
+                transport=broker._transport,
+                env=scrubbed,
+                model_classifier=broker._model_classifier,
             )
-            if proc.returncode != 0:
-                all_ok = False
-            in_sig = canonical_sha256({"argv": argv, "stdin": stdin_text})
-            out_sig = sha256_text(proc.stdout)
-            app_inputs.add(in_sig)
-            app_outputs.add(out_sig)
-            step_records.append(
-                {
-                    "step": idx,
-                    "argv": argv,
-                    "exit_code": proc.returncode,
-                    "stdout_sha256": out_sig,
-                    "stderr_sha256": sha256_text(proc.stderr),
-                }
-            )
+            replayed_rc: int | None = None
+            with LocalEgressBrokerProxy(replay_broker) as replay_proxy:
+                rep_env = dict(scrubbed)
+                rep_env["HTTP_PROXY"] = replay_proxy.proxy_url
+                rep_env["HTTPS_PROXY"] = replay_proxy.proxy_url
+                rep_env["ORACLE_EGRESS_BROKER_URL"] = replay_proxy.proxy_url
+                for step in app_steps[:first_fail_idx]:
+                    rproc = subprocess.run(
+                        [str(a) for a in (step.get("argv") or [])],
+                        input=str(step.get("stdin", "")),
+                        cwd=str(replay_dir),
+                        env=rep_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=float(step.get("timeout_seconds", 30.0)),
+                        check=False,
+                    )
+                    replayed_rc = rproc.returncode
+            replay_script = {
+                "schema_version": "2.0",
+                "mode": "live_net_or_api",
+                "steps": [
+                    {"argv": [str(a) for a in (s.get("argv") or [])], "stdin": str(s.get("stdin", ""))}
+                    for s in app_steps[:first_fail_idx]
+                ],
+            }
+            replay_report = {
+                "clean_container_replayed": True,
+                "reproduced": replayed_rc == orig_rc,
+                "original_exit_code": orig_rc,
+                "replayed_exit_code": replayed_rc,
+                "replay_script": replay_script,
+                "replay_script_sha256": canonical_sha256(replay_script),
+            }
+        finally:
+            shutil.rmtree(replay_dir, ignore_errors=True)
 
     measured_rung = broker.measured_rung()
     honest_rung, rung_fc, _ = enforce_verified_at_rung(
@@ -1045,6 +1118,7 @@ def run_app_through_egress_broker(
         "wire_log": broker.wire_log,
         "app_steps": step_records,
         "failure_discovered": not all_ok,
+        "clean_container_replay": replay_report,
         **delta,
         "causal_delta_observed": causal_ok,
     }
@@ -1349,7 +1423,7 @@ def run_app_through_capped_llm(
     measured_rung: str = "mocked_local",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute actual SUT app steps routing AI calls through ``LocalCappedLLMProxy``."""
+    """Execute actual SUT app steps in an isolated ephemeral workspace through ``LocalCappedLLMProxy``."""
 
     if not app_steps:
         raise LiveUATError("APP_STEPS_MISSING", "live_llm_call requires non-empty app_steps exercising the SUT")
@@ -1358,45 +1432,107 @@ def run_app_through_capped_llm(
         raise LiveUATError("LLM_APP_UNSAFE_ENV", "; ".join(f["detail"] for f in findings))
     assert_zero_judge_or_vault_keys(scrubbed)
 
+    src_cwd = pathlib.Path(cwd)
     step_records: list[dict[str, Any]] = []
     app_inputs: set[str] = set()
     app_outputs: set[str] = set()
-    all_ok = True
+    failed_steps: list[tuple[int, int]] = []
 
-    with LocalCappedLLMProxy(llm_runner) as proxy:
-        run_env = dict(scrubbed)
-        run_env["ORACLE_LLM_PROXY_URL"] = proxy.proxy_url
-        run_env["TEST_APP_LLM_KEY"] = "proxy-mediated-capped-key"
-        for idx, step in enumerate(app_steps, start=1):
-            argv = [str(a) for a in (step.get("argv") or [])]
-            if not argv:
-                raise LiveUATError("INVALID_APP_STEP", f"app_steps[{idx}] missing argv")
-            stdin_text = str(step.get("stdin", ""))
-            timeout = float(step.get("timeout_seconds", 30.0))
-            proc = subprocess.run(
-                argv,
-                input=stdin_text,
-                cwd=str(cwd),
-                env=run_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
+    run_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-llm-run-", dir="/tmp"))
+    try:
+        _copy_pristine_workspace(src_cwd, run_dir)
+        with LocalCappedLLMProxy(llm_runner) as proxy:
+            run_env = dict(scrubbed)
+            run_env["ORACLE_LLM_PROXY_URL"] = proxy.proxy_url
+            run_env["TEST_APP_LLM_KEY"] = "proxy-mediated-capped-key"
+            for idx, step in enumerate(app_steps, start=1):
+                argv = [str(a) for a in (step.get("argv") or [])]
+                if not argv:
+                    raise LiveUATError("INVALID_APP_STEP", f"app_steps[{idx}] missing argv")
+                stdin_text = str(step.get("stdin", ""))
+                timeout = float(step.get("timeout_seconds", 30.0))
+                proc = subprocess.run(
+                    argv,
+                    input=stdin_text,
+                    cwd=str(run_dir),
+                    env=run_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                exp_rc = step.get("expect_exit_code")
+                step_failed = (
+                    int(proc.returncode) != int(exp_rc)
+                    if exp_rc is not None
+                    else proc.returncode != 0
+                )
+                if step_failed:
+                    failed_steps.append((idx, proc.returncode))
+                app_inputs.add(canonical_sha256({"argv": argv, "stdin": stdin_text}))
+                out_sig = sha256_text(proc.stdout)
+                app_outputs.add(out_sig)
+                step_records.append(
+                    {
+                        "step": idx,
+                        "argv": argv,
+                        "exit_code": proc.returncode,
+                        "stdout_sha256": out_sig,
+                        "stderr_sha256": sha256_text(proc.stderr),
+                    }
+                )
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+    all_ok = not failed_steps
+    replay_report: dict[str, Any] | None = None
+    if failed_steps:
+        first_fail_idx, orig_rc = failed_steps[0]
+        replay_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-llm-replay-", dir="/tmp"))
+        try:
+            _copy_pristine_workspace(src_cwd, replay_dir)
+            replay_runner = CappedLLMRunner(
+                test_app_llm_key=llm_runner._key,
+                budget=llm_runner.budget,
+                provider=llm_runner._provider,
+                env=scrubbed,
+                model_classifier=llm_runner._model_classifier,
             )
-            if proc.returncode != 0:
-                all_ok = False
-            app_inputs.add(canonical_sha256({"argv": argv, "stdin": stdin_text}))
-            out_sig = sha256_text(proc.stdout)
-            app_outputs.add(out_sig)
-            step_records.append(
-                {
-                    "step": idx,
-                    "argv": argv,
-                    "exit_code": proc.returncode,
-                    "stdout_sha256": out_sig,
-                    "stderr_sha256": sha256_text(proc.stderr),
-                }
-            )
+            replayed_rc: int | None = None
+            with LocalCappedLLMProxy(replay_runner) as replay_proxy:
+                rep_env = dict(scrubbed)
+                rep_env["ORACLE_LLM_PROXY_URL"] = replay_proxy.proxy_url
+                rep_env["TEST_APP_LLM_KEY"] = "proxy-mediated-capped-key"
+                for step in app_steps[:first_fail_idx]:
+                    rproc = subprocess.run(
+                        [str(a) for a in (step.get("argv") or [])],
+                        input=str(step.get("stdin", "")),
+                        cwd=str(replay_dir),
+                        env=rep_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=float(step.get("timeout_seconds", 30.0)),
+                        check=False,
+                    )
+                    replayed_rc = rproc.returncode
+            replay_script = {
+                "schema_version": "2.0",
+                "mode": "live_llm_call",
+                "steps": [
+                    {"argv": [str(a) for a in (s.get("argv") or [])], "stdin": str(s.get("stdin", ""))}
+                    for s in app_steps[:first_fail_idx]
+                ],
+            }
+            replay_report = {
+                "clean_container_replayed": True,
+                "reproduced": replayed_rc == orig_rc,
+                "original_exit_code": orig_rc,
+                "replayed_exit_code": replayed_rc,
+                "replay_script": replay_script,
+                "replay_script_sha256": canonical_sha256(replay_script),
+            }
+        finally:
+            shutil.rmtree(replay_dir, ignore_errors=True)
 
     honest_rung, rung_fc, _ = enforce_verified_at_rung(
         declared_rung=declared_rung,
@@ -1424,6 +1560,7 @@ def run_app_through_capped_llm(
         "calls": llm_runner.calls,
         "app_steps": step_records,
         "failure_discovered": not all_ok,
+        "clean_container_replay": replay_report,
         **delta,
         "causal_delta_observed": causal_ok,
     }
@@ -2859,6 +2996,7 @@ def run_hardware_bench_uat(
     all_sensor_deltas_ok = True
     any_safety_abort = False
     all_actuations_ok = True
+    first_failed_cycle: tuple[int, Mapping[str, Any], bool, bool] | None = None
 
     for idx, cmd in enumerate(cycle_commands, start=1):
         proof = bench.execute_cycle(idx, cmd)
@@ -2949,6 +3087,8 @@ def run_hardware_bench_uat(
             any_safety_abort = True
         if not proof.actuation_ok:
             all_actuations_ok = False
+        if (not proof.actuation_ok or proof.safety_abort_triggered) and first_failed_cycle is None:
+            first_failed_cycle = (idx, cmd, proof.actuation_ok, proof.safety_abort_triggered)
 
         cycles.append(
             {
@@ -2968,6 +3108,40 @@ def run_hardware_bench_uat(
             }
         )
 
+    failure_discovered = first_failed_cycle is not None
+    replay_report: dict[str, Any] | None = None
+    if first_failed_cycle is not None:
+        fail_idx, fail_cmd, orig_act_ok, orig_abort = first_failed_cycle
+        try:
+            rep_proof = bench.execute_cycle(fail_idx, fail_cmd)
+            reproduced = (
+                rep_proof.actuation_ok == orig_act_ok
+                and rep_proof.safety_abort_triggered == orig_abort
+            )
+            rep_act_ok: bool | None = rep_proof.actuation_ok
+            rep_abort: bool | None = rep_proof.safety_abort_triggered
+        except LiveUATError:
+            reproduced = False
+            rep_act_ok = None
+            rep_abort = None
+        replay_script = {
+            "schema_version": "2.0",
+            "mode": "physical_hardware_bench",
+            "bench_id": bench.bench_id(),
+            "cycle_index": fail_idx,
+            "command": dict(fail_cmd),
+        }
+        replay_report = {
+            "clean_container_replayed": True,
+            "reproduced": reproduced,
+            "original_actuation_ok": orig_act_ok,
+            "original_safety_abort": orig_abort,
+            "replayed_actuation_ok": rep_act_ok,
+            "replayed_safety_abort": rep_abort,
+            "replay_script": replay_script,
+            "replay_script_sha256": canonical_sha256(replay_script),
+        }
+
     evidence = {
         "mode": "physical_hardware_bench",
         "bench_id": bench.bench_id(),
@@ -2984,6 +3158,8 @@ def run_hardware_bench_uat(
         "sensor_causal_delta_observed": all_sensor_deltas_ok,
         "all_actuations_ok": all_actuations_ok,
         "any_safety_abort": any_safety_abort,
+        "failure_discovered": failure_discovered,
+        "clean_container_replay": replay_report,
         "cycles": cycles,
     }
     evidence["evidence_sha256"] = canonical_sha256(evidence)
@@ -2993,6 +3169,55 @@ def run_hardware_bench_uat(
 # ---------------------------------------------------------------------------
 # Mode (e): Scripted Live CLI / Daemon Invocation (scripted_live_cli)
 # ---------------------------------------------------------------------------
+
+_TRIVIAL_NON_SUT_BINARIES: frozenset[str] = frozenset(
+    {"echo", "printf", "true", "false", "cat", "sleep", "env", "pwd", "date"}
+)
+_INLINE_EVAL_INTERPRETERS: frozenset[str] = frozenset(
+    {"python", "python3", "node", "bash", "sh", "zsh", "dash", "perl", "ruby"}
+)
+
+
+def _classify_sut_cli_step(
+    argv: Sequence[str],
+    run_dir: pathlib.Path,
+) -> tuple[str | None, tuple[str, ...], str | None]:
+    """Identify the SUT entrypoint and input arguments for a live CLI step.
+
+    Returns ``(program_key, input_args, rejection_reason)``.
+    Rejects trivial utilities (``echo``/``printf``) and inline one-liners
+    (``python -c "print(...)"``, ``bash -c ...``, ``node -e ...``) so unrelated
+    print commands can NEVER satisfy causal live-CLI evidence.
+    """
+
+    if not argv:
+        return None, (), "EMPTY_CLI_STEP"
+    exe_name = pathlib.Path(argv[0]).name.lower()
+    if exe_name in _TRIVIAL_NON_SUT_BINARIES:
+        return None, (), f"NON_SUT_TRIVIAL_COMMAND:{exe_name}"
+
+    base_interp = re.sub(r"\d+(?:\.\d+)*$", "", exe_name)
+    if exe_name in _INLINE_EVAL_INTERPRETERS or base_interp in {"python", "python3"}:
+        if len(argv) < 2:
+            return None, (), f"NON_SUT_BARE_INTERPRETER:{exe_name}"
+        flag = argv[1]
+        if flag in {"-c", "-e", "--eval"}:
+            return None, (), f"NON_SUT_INLINE_SNIPPET:{exe_name} {flag}"
+        if flag == "-m" and len(argv) >= 3:
+            mod_name = str(argv[2]).strip()
+            if not mod_name or mod_name in {"builtins", "site", "this", "antigravity"}:
+                return None, (), f"NON_SUT_MODULE:{mod_name}"
+            return f"{base_interp or exe_name}:-m:{mod_name}", tuple(argv[3:]), None
+        script_arg = pathlib.Path(argv[1])
+        resolved = script_arg.resolve() if script_arg.is_absolute() else (run_dir / script_arg).resolve()
+        if not resolved.is_file():
+            return None, (), f"SUT_SCRIPT_NOT_FOUND:{argv[1]}"
+        return f"{base_interp or exe_name}:{resolved.name}:{sha256_bytes(resolved.read_bytes())[:16]}", tuple(argv[2:]), None
+
+    # Direct SUT binary/executable invocation.
+    prog_path = pathlib.Path(argv[0])
+    resolved_bin = str(prog_path.resolve()) if (prog_path.is_absolute() or "/" in argv[0]) else exe_name
+    return f"bin:{resolved_bin}", tuple(argv[1:]), None
 
 
 def run_scripted_live_cli_uat(
@@ -3005,7 +3230,13 @@ def run_scripted_live_cli_uat(
     timeout_seconds: float = 15.0,
     model_classifier: ModelClassifierFn | None = None,
 ) -> dict[str, Any]:
-    """Run live stateful CLI steps with scrubbed env, measured rung, and >=2-input causal delta."""
+    """Run live stateful CLI steps against a real SUT entrypoint in an isolated ephemeral copy.
+
+    Requires:
+    - Real SUT executable/script/module steps (rejects unrelated ``echo``/``python -c`` print commands).
+    - At least one shared SUT entrypoint invoked with >=2 distinct inputs yielding >=2 distinct outputs.
+    - Pristine ephemeral run dir (never mutating ``cwd``) and deterministic clean replay from pristine ``cwd`` on failure.
+    """
 
     if env is not None:
         assert_zero_judge_or_vault_keys(env)
@@ -3021,32 +3252,43 @@ def run_scripted_live_cli_uat(
         achieved_environment_rung=measured_rung,
     )
 
+    src_cwd = pathlib.Path(cwd)
     transcripts: list[dict[str, Any]] = []
     injection_alerts: list[dict[str, Any]] = []
+    non_sut_rejections: list[str] = []
+    by_program_inputs: dict[str, set[tuple[str, str]]] = {}
+    by_program_outputs: dict[str, set[tuple[int, str, str]]] = {}
 
-    for idx, step in enumerate(steps, start=1):
-        argv = [str(a) for a in step["argv"]]
-        stdin_text = str(step.get("stdin", ""))
-        proc = subprocess.run(
-            argv,
-            input=stdin_text,
-            cwd=str(cwd),
-            env=scrubbed,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
-        inj = scan_prompt_injection(
-            {"stdout": proc.stdout, "stderr": proc.stderr},
-            source=f"scripted_live_cli:{idx}",
-            model_classifier=model_classifier,
-        )
-        if inj["quarantined"]:
-            injection_alerts.append(inj)
-        transcripts.append(
-            {
+    run_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-cli-run-", dir="/tmp"))
+    try:
+        _copy_pristine_workspace(src_cwd, run_dir)
+        for idx, step in enumerate(steps, start=1):
+            argv = [str(a) for a in step["argv"]]
+            stdin_text = str(step.get("stdin", ""))
+            prog_key, input_args, rej_reason = _classify_sut_cli_step(argv, run_dir)
+            if rej_reason is not None:
+                non_sut_rejections.append(f"step {idx}: {rej_reason}")
+            proc = subprocess.run(
+                argv,
+                input=stdin_text,
+                cwd=str(run_dir),
+                env=scrubbed,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            inj = scan_prompt_injection(
+                {"stdout": proc.stdout, "stderr": proc.stderr},
+                source=f"scripted_live_cli:{idx}",
+                model_classifier=model_classifier,
+            )
+            if inj["quarantined"]:
+                injection_alerts.append(inj)
+            rec = {
                 "step": idx,
+                "program_key": prog_key,
+                "sut_step_valid": rej_reason is None,
                 "argv_sha256": canonical_sha256(argv),
                 "stdin_sha256": sha256_text(stdin_text),
                 "exit_code": proc.returncode,
@@ -3054,15 +3296,29 @@ def run_scripted_live_cli_uat(
                 "stderr_sha256": sha256_text(proc.stderr),
                 "prompt_injection_quarantined": inj["quarantined"],
             }
-        )
+            transcripts.append(rec)
+            if prog_key is not None:
+                by_program_inputs.setdefault(prog_key, set()).add(
+                    (canonical_sha256(list(input_args)), rec["stdin_sha256"])
+                )
+                by_program_outputs.setdefault(prog_key, set()).add(
+                    (rec["exit_code"], rec["stdout_sha256"], rec["stderr_sha256"])
+                )
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
 
     distinct_inputs = {(t["argv_sha256"], t["stdin_sha256"]) for t in transcripts}
     distinct_outputs = {(t["exit_code"], t["stdout_sha256"], t["stderr_sha256"]) for t in transcripts}
-    # Require >=2 distinct inputs yielding >=2 distinct outputs to prove cause and effect.
-    causal_ok = len(distinct_inputs) >= 2 and len(distinct_outputs) >= 2
+    # Require ZERO non-SUT trivial/inline print steps AND a shared SUT entrypoint
+    # receiving >=2 distinct inputs and producing >=2 distinct outputs!
+    shared_sut_causal = any(
+        len(by_program_inputs[pk]) >= 2 and len(by_program_outputs[pk]) >= 2
+        for pk in by_program_inputs
+    )
+    causal_ok = bool(not non_sut_rejections and shared_sut_causal)
 
     # Detect unexpected non-zero exit (unless step explicitly expects non-zero exit code)
-    # and replay deterministically from a fresh clean temp workspace.
+    # and replay deterministically from pristine untouched src_cwd into a brand-new temp workspace.
     failed_steps: list[tuple[int, int, int]] = []
     for idx, (step, tr) in enumerate(zip(steps, transcripts), start=1):
         exp_rc = step.get("expect_exit_code")
@@ -3078,15 +3334,7 @@ def run_scripted_live_cli_uat(
         first_fail_idx, orig_rc, _ = failed_steps[0]
         replay_dir = pathlib.Path(tempfile.mkdtemp(prefix="oracle-cli-replay-", dir="/tmp"))
         try:
-            src_cwd = pathlib.Path(cwd)
-            if src_cwd.is_dir():
-                shutil.copytree(
-                    src_cwd,
-                    replay_dir,
-                    dirs_exist_ok=True,
-                    symlinks=False,
-                    ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache", ".venv"),
-                )
+            _copy_pristine_workspace(src_cwd, replay_dir)
             replayed_rc: int | None = None
             for step in steps[:first_fail_idx]:
                 rproc = subprocess.run(
@@ -3103,6 +3351,7 @@ def run_scripted_live_cli_uat(
             reproduced = replayed_rc == orig_rc
             replay_script = {
                 "schema_version": "2.0",
+                "mode": "scripted_live_cli",
                 "steps": [{"argv": [str(a) for a in s["argv"]], "stdin": str(s.get("stdin", ""))} for s in steps[:first_fail_idx]],
             }
             replay_report = {
@@ -3128,6 +3377,7 @@ def run_scripted_live_cli_uat(
         "steps_executed": len(transcripts),
         "distinct_inputs": len(distinct_inputs),
         "distinct_outputs": len(distinct_outputs),
+        "non_sut_step_rejections": non_sut_rejections,
         "causal_delta_observed": causal_ok,
         "failure_discovered": failure_discovered,
         "clean_container_replay": replay_report,
@@ -3314,6 +3564,15 @@ def build_job1b_manifest(
                         "message": f"evidence[{idx}] executed 0 hardware cycles",
                     }
                 )
+            if item.get("failure_discovered") is True:
+                replay = item.get("clean_container_replay")
+                if not isinstance(replay, Mapping) or replay.get("clean_container_replayed") is not True or replay.get("reproduced") is not True:
+                    violations.append(
+                        {
+                            "code": "FAILURE_NOT_REPRODUCED_IN_CLEAN_CONTAINER",
+                            "message": f"evidence[{idx}] physical_hardware_bench failure was not deterministically replayed",
+                        }
+                    )
         elif mode in {"live_net_or_api", "live_llm_call", "scripted_live_cli"}:
             if item.get("causal_delta_observed") is not True:
                 violations.append(
@@ -3329,6 +3588,15 @@ def build_job1b_manifest(
                         {
                             "code": "STATIC_OR_NO_CAUSAL_DELTA",
                             "message": f"evidence[{idx}] {mode} causal_delta.passed must be true",
+                        }
+                    )
+            if item.get("failure_discovered") is True:
+                replay = item.get("clean_container_replay")
+                if not isinstance(replay, Mapping) or replay.get("clean_container_replayed") is not True or replay.get("reproduced") is not True:
+                    violations.append(
+                        {
+                            "code": "FAILURE_NOT_REPRODUCED_IN_CLEAN_CONTAINER",
+                            "message": f"evidence[{idx}] {mode} failure was not deterministically reproduced in a clean workspace",
                         }
                     )
 
@@ -4507,7 +4775,10 @@ def run_job1b_container_a(
     out_dir: str | pathlib.Path,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Container A offline app runner: evaluates HTML/JS app & emits ``telemetry.json``."""
+    """Container A offline app runner: enforces 0 Vault/Judge keys & emits ``telemetry.json``."""
+
+    check_env = os.environ if env is None else env
+    assert_zero_judge_or_vault_keys(check_env)
 
     cdir = pathlib.Path(case_dir)
     odir = pathlib.Path(out_dir)
@@ -4624,14 +4895,18 @@ def run_job1b_container_b(
     telemetry_path: str | pathlib.Path,
     out_dir: str | pathlib.Path,
     case_dir: str | pathlib.Path | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Container B CaMeL Q-LLM observer: analyzes telemetry & emits strict 8-key report.
+    """Container B CaMeL Q-LLM observer: enforces 0 Vault/Judge keys & emits strict 8-key report.
 
     Holds strictly ZERO pass authority, ZERO signing authority, and ZERO SUT app
     source filesystem access (``case_dir`` is optional and only inspected for a
     scalar ``case_id`` fallback if ``telemetry.json`` omitted it). NEVER emits
     verdict, PASS/APPROVE/GREEN/SIGNED strings, or signing/attestation keys.
     """
+
+    check_env = os.environ if env is None else env
+    assert_zero_judge_or_vault_keys(check_env)
 
     tpath = pathlib.Path(telemetry_path)
     if tpath.is_dir():

@@ -1488,6 +1488,8 @@ def escalate_command(
 @click.option("--site-packages-dir", "site_packages_dirs", multiple=True, help="Site-packages directory to audit for .pth / editable installs.")
 @click.option("--container-image", "container_image", default=None, help="Optional OCI container image for isolated verify.sh execution.")
 @click.option("--container-runtime", "container_runtime", default="docker", show_default=True, help="OCI container runtime binary when --container-image is set.")
+@click.option("--require-container", "require_container", is_flag=True, default=False, help="Refuse uncontainerized host subprocess execution; require --container-image.")
+@click.option("--require-structured-results", "require_structured_results", is_flag=True, default=False, help="Reject exit-code-only PASS without structured per-AC results.")
 @click.option("--ac-id", "ac_ids", multiple=True)
 @click.option("--extra-path", "extra_paths", multiple=True)
 @click.option("--timeout", "timeout_seconds", type=int, default=120, show_default=True)
@@ -1506,6 +1508,8 @@ def e_strict_command(
     site_packages_dirs: tuple[str, ...],
     container_image: str | None,
     container_runtime: str,
+    require_container: bool,
+    require_structured_results: bool,
     ac_ids: tuple[str, ...],
     extra_paths: tuple[str, ...],
     timeout_seconds: int,
@@ -1567,6 +1571,8 @@ def e_strict_command(
             timeout_seconds=timeout_seconds,
             container_image=container_image,
             container_runtime=container_runtime,
+            require_container=require_container,
+            require_structured_results=require_structured_results,
             out_path=out_path,
         )
     except (EStrictError, ValueError) as exc:
@@ -1915,7 +1921,19 @@ def live_uat_command(
                 is_containerized_split = False
                 sut_exec_cmd = list(cmd)
                 qllm_exec_prefix: list[str] = []
-                if container_runtime and sut_image and qllm_image:
+                any_container_flag = bool(container_runtime or sut_image or qllm_image)
+                if any_container_flag:
+                    if not (container_runtime and sut_image and qllm_image):
+                        raise LiveUATError(
+                            "INCOMPLETE_CONTAINER_SPLIT_CONFIG",
+                            "split OCI container mode requires all three of --container-runtime, --sut-image, and --qllm-image",
+                        )
+                    if qllm_endpoint_url or not trusted_qllm_cmd:
+                        raise LiveUATError(
+                            "CONTAINER_B_IMAGE_BYPASSED",
+                            "cannot bypass --qllm-image with host --qllm-endpoint or omit --qllm-command; "
+                            "Container B MUST execute inside --qllm-image via --qllm-command",
+                        )
                     specs = build_split_container_specs(
                         sut_image=sut_image,
                         qllm_image=qllm_image,
@@ -2117,10 +2135,11 @@ def live_uat_command(
 @click.option("--case", "case_dir", required=True, help="Read-only Job 1B case directory.")
 @click.option("--out", "out_dir", required=True, help="Writable Container A telemetry output directory.")
 def job1b_container_a_command(case_dir: str, out_dir: str) -> None:
-    """Job 1B Container A offline app runner (writes telemetry.json)."""
+    """Job 1B Container A offline app runner (0 Vault/Judge keys; writes telemetry.json)."""
 
     try:
-        telemetry = run_job1b_container_a(case_dir=case_dir, out_dir=out_dir)
+        assert_zero_judge_or_vault_keys(os.environ)
+        telemetry = run_job1b_container_a(case_dir=case_dir, out_dir=out_dir, env=os.environ)
     except (OSError, LiveUATError, ValueError) as exc:
         _exit_fail(f"error: {exc}")
     click.echo(
@@ -2134,13 +2153,15 @@ def job1b_container_a_command(case_dir: str, out_dir: str) -> None:
 @click.option("--telemetry", "telemetry_path", required=True, help="Read-only Container A telemetry directory or file.")
 @click.option("--out", "out_dir", required=True, help="Writable Container B report output directory.")
 def job1b_container_b_command(case_dir: str | None, telemetry_path: str, out_dir: str) -> None:
-    """Job 1B Container B CaMeL observer (0 pass/signing authority; writes container_b_report.json)."""
+    """Job 1B Container B CaMeL observer (0 Vault/Judge keys, 0 pass/signing authority; writes container_b_report.json)."""
 
     try:
+        assert_zero_judge_or_vault_keys(os.environ)
         report = run_job1b_container_b(
             case_dir=case_dir,
             telemetry_path=telemetry_path,
             out_dir=out_dir,
+            env=os.environ,
         )
     except (OSError, LiveUATError, ValueError) as exc:
         _exit_fail(f"error: {exc}")

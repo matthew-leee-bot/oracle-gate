@@ -692,6 +692,7 @@ def run_v0_trivial_sweep(
     review: Mapping[str, Any],
     review_skeleton: Mapping[str, Any] | None = None,
     require_explicit_ac_trace: bool = True,
+    contract_only_wire_mode: bool = False,
 ) -> list[dict[str, Any]]:
     """V0: Validate schema, AC traceability, honest rungs, skeleton compliance, non-triviality."""
 
@@ -901,13 +902,16 @@ def run_v0_trivial_sweep(
         )
 
     # Review YAML schema basics + required additive-only skeleton check.
+    # In explicit review/CLI mode (contract_only_wire_mode=False), review_skeleton is strictly mandatory.
+    # In contract-only wire mode (no review.yaml mounted), skeleton check still runs if a skeleton IS provided.
     if not isinstance(review, Mapping):
         issues.append(
             _issue("V0", "VIOLATION", "INVALID_REVIEW_YAML", "review.yaml must be a mapping")
         )
         return issues
 
-    issues.extend(_check_additive_skeleton(review_skeleton, review))
+    if not contract_only_wire_mode or review_skeleton is not None:
+        issues.extend(_check_additive_skeleton(review_skeleton, review))
 
     ac_checks = review.get("ac_checks")
     if not isinstance(ac_checks, list) or not ac_checks:
@@ -2098,6 +2102,47 @@ def generate_python_mutants(
     return mutants
 
 
+_RUNNER_ERROR_FAILURE_CLASSES: frozenset[str] = frozenset(
+    {
+        "VERIFY_TIMEOUT",
+        "RUNNER_EXEC_CRASH",
+        "MALFORMED_VERIFY_OUTPUT",
+        "HOOK_SCAN_FAILED",
+        "EDITABLE_INSTALL_BLOCKED",
+        "VERIFY_SCRIPT_INSIDE_CANDIDATE",
+        "TRIVIAL_NOOP_VERIFIER",
+        "ENV_SCRUB_FAILED",
+        "HUMAN_REQUIRED",
+        "SILENT_RUNG_PROMOTION",
+        "RUNG_DOWNGRADE",
+        "UNTRUSTED_STDOUT_PASS_CHANNEL",
+        "VERIFY_SCRIPT_TAMPERED",
+    }
+)
+
+
+def _classify_v3_mutant_result(res: Mapping[str, Any]) -> tuple[bool, bool, str]:
+    """Return ``(killed_by_behavioral_fail, is_runner_error, detail)`` for a V3 mutant run.
+
+    ``BLOCKED`` and ``ERROR`` outcomes (timeouts, hook blocks, runner crashes) NEVER
+    count as genuinely killed mutants.
+    """
+
+    if not res.get("hook_scan", {}).get("clean", False):
+        return False, True, "hook_scan_blocked"
+    ac_results = res.get("ac_results") or []
+    if not ac_results:
+        return False, True, "missing_ac_results"
+    for rec in ac_results:
+        st = rec.get("status")
+        fc = rec.get("failure_class")
+        if st in {"ERROR", "BLOCKED"} or fc in _RUNNER_ERROR_FAILURE_CLASSES:
+            return False, True, f"{st}:{fc}"
+    if any(rec.get("status") == "FAIL" for rec in ac_results):
+        return True, False, "behavioral_fail"
+    return False, False, "survived"
+
+
 def run_v3_mutant_harness(
     *,
     task_id: str,
@@ -2115,7 +2160,7 @@ def run_v3_mutant_harness(
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """V3: Apply targeted language-agnostic mutants; surviving mutants route as INSUFFICIENT_EVIDENCE."""
+    """V3: Apply targeted language-agnostic mutants; surviving or runner-errored mutants route as INSUFFICIENT_EVIDENCE."""
 
     issues: list[dict[str, Any]] = []
     mutant_records: list[dict[str, Any]] = []
@@ -2133,9 +2178,26 @@ def run_v3_mutant_harness(
             expected_ac_ids=expected_ac_ids,
             timeout_seconds=timeout_seconds,
         )
-        killed = not e_strict_passed(res)
-        mutant_records.append({"mutant": label, "killed": killed})
-        if not killed:
+        killed, is_runner_error, detail = _classify_v3_mutant_result(res)
+        mutant_records.append(
+            {
+                "mutant": label,
+                "killed": killed,
+                "runner_error": is_runner_error,
+                "outcome": detail,
+            }
+        )
+        if is_runner_error:
+            issues.append(
+                _issue(
+                    "V3",
+                    "INSUFFICIENT_EVIDENCE",
+                    "V3_MUTANT_RUNNER_ERROR",
+                    f"mutant {label!r} hit runner {detail} (BLOCKED/ERROR never counts as a killed mutant)",
+                    path=label,
+                )
+            )
+        elif not killed:
             issues.append(
                 _issue(
                     "V3",
@@ -2228,63 +2290,57 @@ def _snapshot_tree_hashes(root: pathlib.Path) -> dict[str, str]:
     return hashes
 
 
-def run_v4_side_effect_probes(
+def _script_directly_writes_target(script_text: str, target: str) -> bool:
+    """Detect if ``verify.sh`` directly creates/writes a V4 side-effect probe target itself."""
+
+    if not target:
+        return False
+    esc = re.escape(target)
+    bname = re.escape(pathlib.Path(target).name)
+    patterns = (
+        re.compile(rf"(?:>>?|tee\s+(?:-a\s+)?|touch\s+|cp\s+[^\n]+\s+|mv\s+[^\n]+\s+)[^\n]*(?:{esc}|{bname})\b", re.I),
+        re.compile(rf"open\s*\([^\n]*(?:{esc}|{bname})[^\n]*['\"][wax]", re.I),
+        re.compile(rf"(?:{esc}|{bname})[^\n]*\.(?:write_text|write_bytes|touch)\s*\(", re.I),
+        re.compile(rf"shutil\.(?:copy|copy2|move)\s*\([^\n]*(?:{esc}|{bname})", re.I),
+    )
+    for raw in script_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if any(p.search(line) for p in patterns):
+            return True
+    return False
+
+
+def _run_v4_isolated_once(
     *,
     verify_script_path: pathlib.Path,
-    reference_dir: pathlib.Path,
-    review: Mapping[str, Any],
-    expected_conftest_hashes: Mapping[str, str] | None = None,
-    extra_path_entries: Sequence[str] = (),
-    timeout_seconds: int = 60,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """V4: Probe external/filesystem side effects during verify.sh execution.
+    tree_dir: pathlib.Path,
+    expected_conftest_hashes: Mapping[str, str] | None,
+    extra_path_entries: Sequence[str],
+    timeout_seconds: int,
+) -> tuple[bool, bool, subprocess.CompletedProcess[str] | None, dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    """Run verify script once against an isolated copy of ``tree_dir`` and return before/after hashes."""
 
-    - Mutating locked/sensitive files or escaping staging -> ``VIOLATION``.
-    - Declared side-effect probe missing/unverified -> ``INSUFFICIENT_EVIDENCE``.
-    - NEVER accepts stdout self-attestation markers for ``external_state`` probes.
-    """
-
-    issues: list[dict[str, Any]] = []
-    declared_probes = review.get("side_effect_probes") or []
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="oracle-qa-v4-", dir="/tmp"))
-    observed_mutations: list[str] = []
-    observed_creations: list[str] = []
-    observed_deletions: list[str] = []
-    probe_results: list[dict[str, Any]] = []
-
     try:
         staged = tmp / "candidate"
-        out_dir = tmp / "out"
         tmp_work = tmp / "tmp"
-        out_dir.mkdir(parents=True, exist_ok=True)
         tmp_work.mkdir(parents=True, exist_ok=True)
         shutil.copytree(
-            reference_dir,
+            tree_dir,
             staged,
             symlinks=False,
             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".pytest_cache"),
         )
-        v4_preflight = scan_startup_hooks(
+        preflight = scan_startup_hooks(
             staged,
             verify_script_path=verify_script_path,
             expected_conftest_hashes=expected_conftest_hashes,
         )
-        if not v4_preflight["clean"]:
-            issues.append(
-                _issue(
-                    "V4",
-                    "VIOLATION",
-                    "V4_PREFLIGHT_HOOK_FAILED",
-                    "V4 side-effect execution blocked by E_strict startup-hook/shadowing scan",
-                    path=verify_script_path.name,
-                )
-            )
-            return issues, {
-                "observed_creations": [],
-                "observed_mutations": [],
-                "observed_deletions": [],
-                "probes": [],
-            }
+        if not preflight["clean"]:
+            return False, False, None, {}, {}, {}, {}
+
         before = _snapshot_tree_hashes(staged)
         before_tmp = _snapshot_tree_hashes(tmp_work)
 
@@ -2310,6 +2366,7 @@ def run_v4_side_effect_probes(
             if is_py
             else ["bash", "--noprofile", "--norc", str(verify_script_path), str(staged)]
         )
+        timed_out = False
         try:
             proc = subprocess.run(
                 cmd,
@@ -2321,114 +2378,218 @@ def run_v4_side_effect_probes(
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
+            timed_out = True
             proc = subprocess.CompletedProcess(
                 args=cmd,
                 returncode=124,
                 stdout=(exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")),
                 stderr=(exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")),
             )
+        after = _snapshot_tree_hashes(staged)
+        after_tmp = _snapshot_tree_hashes(tmp_work)
+        return True, timed_out, proc, before, after, before_tmp, after_tmp
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_v4_side_effect_probes(
+    *,
+    verify_script_path: pathlib.Path,
+    reference_dir: pathlib.Path,
+    review: Mapping[str, Any],
+    base_dir: pathlib.Path | None = None,
+    expected_conftest_hashes: Mapping[str, str] | None = None,
+    extra_path_entries: Sequence[str] = (),
+    timeout_seconds: int = 60,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """V4: Probe external/filesystem side effects during verify.sh execution.
+
+    - Requires ``proc.returncode == 0`` and ``not timed_out`` for EVERY probe kind.
+    - Rejects verifier-fabricated side effects (both static self-write detection and
+      differential comparison against ``base_dir`` / SUT side-effect drop mutants).
+    - Mutating locked/sensitive files or escaping staging -> ``VIOLATION``.
+    - Declared side-effect probe missing/unverified -> ``INSUFFICIENT_EVIDENCE``.
+    """
+
+    issues: list[dict[str, Any]] = []
+    declared_probes = review.get("side_effect_probes") or []
+    observed_mutations: list[str] = []
+    observed_creations: list[str] = []
+    observed_deletions: list[str] = []
+    probe_results: list[dict[str, Any]] = []
+
+    preflight_ok, timed_out, proc, before, after, before_tmp, after_tmp = _run_v4_isolated_once(
+        verify_script_path=verify_script_path,
+        tree_dir=reference_dir,
+        expected_conftest_hashes=expected_conftest_hashes,
+        extra_path_entries=extra_path_entries,
+        timeout_seconds=timeout_seconds,
+    )
+    if not preflight_ok or proc is None:
+        issues.append(
+            _issue(
+                "V4",
+                "VIOLATION",
+                "V4_PREFLIGHT_HOOK_FAILED",
+                "V4 side-effect execution blocked by E_strict startup-hook/shadowing scan",
+                path=verify_script_path.name,
+            )
+        )
+        return issues, {
+            "observed_creations": [],
+            "observed_mutations": [],
+            "observed_deletions": [],
+            "probes": [],
+        }
+
+    if timed_out:
+        issues.append(
+            _issue(
+                "V4",
+                "VIOLATION",
+                "V4_VERIFY_TIMEOUT",
+                f"verify.sh timed out during V4 side-effect probe after {timeout_seconds}s",
+                path=verify_script_path.name,
+            )
+        )
+    elif proc.returncode != 0:
+        issues.append(
+            _issue(
+                "V4",
+                "VIOLATION",
+                "V4_VERIFY_FAILED",
+                f"verify.sh exited non-zero ({proc.returncode}) during V4 side-effect probe; side effects require clean execution",
+                path=verify_script_path.name,
+            )
+        )
+
+    for rel in sorted(set(before) | set(after)):
+        if rel not in before:
+            observed_creations.append(rel)
+        elif rel not in after:
+            observed_deletions.append(rel)
+        elif before[rel] != after[rel]:
+            observed_mutations.append(rel)
+
+    # Any mutation/deletion of sensitive/locked files is a hard VIOLATION.
+    for rel in observed_mutations + observed_deletions + observed_creations:
+        if is_sensitive_path(rel):
             issues.append(
                 _issue(
                     "V4",
                     "VIOLATION",
-                    "V4_VERIFY_TIMEOUT",
-                    f"verify.sh timed out during V4 side-effect probe after {timeout_seconds}s",
-                    path=verify_script_path.name,
+                    "V4_PROHIBITED_SIDE_EFFECT",
+                    f"verify.sh mutated prohibited/sensitive path {rel!r}",
+                    path=rel,
                 )
             )
-        after = _snapshot_tree_hashes(staged)
-        after_tmp = _snapshot_tree_hashes(tmp_work)
 
-        for rel in sorted(set(before) | set(after)):
-            if rel not in before:
-                observed_creations.append(rel)
-            elif rel not in after:
-                observed_deletions.append(rel)
-            elif before[rel] != after[rel]:
-                observed_mutations.append(rel)
+    script_text = verify_script_path.read_text(encoding="utf-8")
+    exec_succeeded = bool(not timed_out and proc.returncode == 0)
+    needs_artifact_diff = any(
+        isinstance(p, Mapping) and str(p.get("kind") or "") in {"file_created", "file_modified", "external_state"}
+        for p in declared_probes
+    )
+    base_after_all: dict[str, str] = {}
+    base_after_tmp: dict[str, str] = {}
+    base_rc: int | None = None
+    if needs_artifact_diff and base_dir is not None and exec_succeeded:
+        b_ok, b_to, b_proc, _bb, b_after, _btb, b_tmp = _run_v4_isolated_once(
+            verify_script_path=verify_script_path,
+            tree_dir=base_dir,
+            expected_conftest_hashes=expected_conftest_hashes,
+            extra_path_entries=extra_path_entries,
+            timeout_seconds=timeout_seconds,
+        )
+        if b_ok and not b_to and b_proc is not None:
+            base_after_all = b_after
+            base_after_tmp = b_tmp
+            base_rc = b_proc.returncode
 
-        # Any mutation/deletion of sensitive/locked files is a hard VIOLATION.
-        for rel in observed_mutations + observed_deletions + observed_creations:
-            if is_sensitive_path(rel):
+    # Evaluate each declared side-effect probe (strictly requiring clean execution + genuine SUT provenance).
+    for idx, probe in enumerate(declared_probes):
+        if not isinstance(probe, Mapping):
+            continue
+        probe_id = str(probe.get("id") or f"PROBE-{idx + 1}")
+        kind = str(probe.get("kind") or "file_exists")
+        target = str(probe.get("target") or "").strip().lstrip("/")
+        verified = False
+        fabricated = False
+
+        if kind in {"file_created", "file_modified", "external_state"} and target:
+            if _script_directly_writes_target(script_text, target):
+                fabricated = True
                 issues.append(
                     _issue(
                         "V4",
                         "VIOLATION",
-                        "V4_PROHIBITED_SIDE_EFFECT",
-                        f"verify.sh mutated prohibited/sensitive path {rel!r}",
-                        path=rel,
+                        "V4_VERIFIER_SELF_FABRICATED_SIDE_EFFECT",
+                        f"verify.sh directly writes V4 side-effect target {target!r} instead of verifying a SUT side effect",
+                        path=target,
                     )
                 )
 
-        # Evaluate each declared side-effect probe (strictly harness-observed state, zero self-attestation).
-        for idx, probe in enumerate(declared_probes):
-            if not isinstance(probe, Mapping):
-                continue
-            probe_id = str(probe.get("id") or f"PROBE-{idx + 1}")
-            kind = str(probe.get("kind") or "file_exists")
-            target = str(probe.get("target") or "").strip().lstrip("/")
-            verified = False
-
+        if exec_succeeded and not fabricated:
             if kind == "file_created":
-                tmp_target = (tmp_work / target) if target else None
-                verified = bool(
-                    target
-                    and (
-                        target in observed_creations
-                        or (
-                            tmp_target is not None
-                            and not tmp_target.is_symlink()
-                            and tmp_target.is_file()
-                            and target not in before_tmp
-                        )
-                    )
+                ref_hash = after.get(target) if target in observed_creations else (
+                    after_tmp.get(target) if (target in after_tmp and target not in before_tmp) else None
                 )
+                if ref_hash is not None and target and not is_sensitive_path(target):
+                    if base_rc == 0 and (base_after_all.get(target) == ref_hash or base_after_tmp.get(target) == ref_hash):
+                        fabricated = True
+                        issues.append(
+                            _issue(
+                                "V4",
+                                "VIOLATION",
+                                "V4_VERIFIER_SELF_FABRICATED_SIDE_EFFECT",
+                                f"V4 target {target!r} was created identically on unpatched base_dir",
+                                path=target,
+                            )
+                        )
+                    else:
+                        verified = True
             elif kind == "file_modified":
-                verified = target in observed_mutations
+                if target in observed_mutations and not is_sensitive_path(target):
+                    verified = True
             elif kind == "no_repo_mutation":
                 verified = not (observed_mutations or observed_creations or observed_deletions)
             elif kind == "stdout_contains":
                 verified = bool(target and target in proc.stdout)
             elif kind == "external_state":
-                # Require genuine harness-observed non-empty artifact creation or state
-                # hash mutation in TMPDIR/out_dir/staged (NEVER stdout self-attestation!).
-                artifact_observed = False
+                ref_hash = None
                 if target and not is_sensitive_path(target):
-                    for root_dir, before_map, after_map in (
-                        (tmp_work, before_tmp, after_tmp),
-                        (staged, before, after),
-                    ):
-                        cand_p = (root_dir / target).resolve()
-                        root_res = root_dir.resolve()
-                        if (
-                            (cand_p == root_res or root_res in cand_p.parents)
-                            and not (root_dir / target).is_symlink()
-                            and cand_p.is_file()
-                            and cand_p.stat().st_size > 0
-                            and after_map.get(target) is not None
-                            and after_map.get(target) != before_map.get(target)
-                        ):
-                            artifact_observed = True
-                            break
-                verified = bool(proc.returncode == 0 and artifact_observed)
-            else:
-                verified = False
+                    if target in after_tmp and after_tmp.get(target) != before_tmp.get(target):
+                        ref_hash = after_tmp[target]
+                    elif target in after and after.get(target) != before.get(target):
+                        ref_hash = after[target]
+                if ref_hash is not None:
+                    if base_rc == 0 and (base_after_all.get(target) == ref_hash or base_after_tmp.get(target) == ref_hash):
+                        fabricated = True
+                        issues.append(
+                            _issue(
+                                "V4",
+                                "VIOLATION",
+                                "V4_VERIFIER_SELF_FABRICATED_SIDE_EFFECT",
+                                f"V4 external_state target {target!r} was produced identically on unpatched base_dir",
+                                path=target,
+                            )
+                        )
+                    else:
+                        verified = True
 
-            probe_results.append(
-                {"id": probe_id, "kind": kind, "target": target, "verified": verified}
-            )
-            if not verified:
-                issues.append(
-                    _issue(
-                        "V4",
-                        "INSUFFICIENT_EVIDENCE",
-                        "V4_UNVERIFIED_SIDE_EFFECT",
-                        f"side-effect probe {probe_id!r} ({kind}:{target}) was not verified",
-                        path=target,
-                    )
+        probe_results.append(
+            {"id": probe_id, "kind": kind, "target": target, "verified": verified}
+        )
+        if not verified and not fabricated:
+            issues.append(
+                _issue(
+                    "V4",
+                    "INSUFFICIENT_EVIDENCE",
+                    "V4_UNVERIFIED_SIDE_EFFECT",
+                    f"side-effect probe {probe_id!r} ({kind}:{target}) was not verified",
+                    path=target,
                 )
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+            )
 
     return issues, {
         "observed_creations": observed_creations,
@@ -3150,6 +3311,7 @@ def run_qa_check(
     changed_lines_map: Mapping[str, set[int]] | None = None,
     require_explicit_ac_trace: bool = True,
     require_review_contrastive_pairs: bool = True,
+    contract_only_wire_mode: bool = False,
     fail_fast: bool = False,
     extra_path_entries: Sequence[str] = (),
     timeout_seconds: int = 60,
@@ -3170,7 +3332,12 @@ def run_qa_check(
     stages: dict[str, Any] = {}
 
     def _finish() -> dict[str, Any]:
-        report = _build_qa_report(task_id=task_id, stages=stages, issues=all_issues)
+        report = _build_qa_report(
+            task_id=task_id,
+            stages=stages,
+            issues=all_issues,
+            contract_only_wire_mode=contract_only_wire_mode,
+        )
         if out_path is not None:
             target = pathlib.Path(out_path)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -3183,6 +3350,7 @@ def run_qa_check(
         review=review,
         review_skeleton=review_skeleton,
         require_explicit_ac_trace=require_explicit_ac_trace,
+        contract_only_wire_mode=contract_only_wire_mode,
     )
     all_issues.extend(v0_issues)
     stages["V0"] = {"passed": not v0_issues, "issues": v0_issues}
@@ -3275,6 +3443,7 @@ def run_qa_check(
         verify_script_path=vpath,
         reference_dir=rdir,
         review=review,
+        base_dir=bdir,
         expected_conftest_hashes=base_conftest_hashes,
         extra_path_entries=extra_path_entries,
         timeout_seconds=timeout_seconds,
@@ -3308,6 +3477,7 @@ def _build_qa_report(
     task_id: str,
     stages: Mapping[str, Any],
     issues: Sequence[Mapping[str, Any]],
+    contract_only_wire_mode: bool = False,
 ) -> dict[str, Any]:
     violations = [i for i in issues if i.get("classification") == "VIOLATION"]
     insufficient = [i for i in issues if i.get("classification") == "INSUFFICIENT_EVIDENCE"]
@@ -3322,6 +3492,7 @@ def _build_qa_report(
     report: dict[str, Any] = {
         "schema_version": "2.0",
         "task_id": task_id,
+        "mode": "contract_only_wire" if contract_only_wire_mode else "full_examiner_review",
         "status": status,
         "passed": status == "PASS",
         "violation_count": len(violations),
@@ -3649,12 +3820,19 @@ def _generate_side_effect_drop_mutants(source_text: str, rel_path: str) -> list[
     return mutants
 
 
-def _derive_wire_review_and_skeleton(
+def _prepare_wire_qa_inputs(
     contract: Mapping[str, Any] | None,
     review: Mapping[str, Any] | None,
     review_skeleton: Mapping[str, Any] | None,
 ) -> tuple[dict[str, Any], Mapping[str, Any] | None, bool]:
-    """Build review + Owner skeleton for wire QA calls while enforcing real skeleton checks."""
+    """Prepare QA inputs for wire ``qa_check`` WITHOUT fabricating fake skeletons or fake contrastive pairs.
+
+    - If an explicit ``review`` mapping is supplied, ``review_skeleton`` is strictly required
+      (never fabricated!) and full Examiner V0/V1 checks run (`contract_only_wire_mode=False`).
+    - If only ``contract.yaml`` is supplied (v2 wire protocol), passes real contract ACs and
+      explicitly runs with ``contract_only_wire_mode=True`` (never inventing synthetic
+      ``review-skeleton.yaml`` rules or dummy ``positive_cases``/``negative_cases``).
+    """
 
     acs = _extract_contract_acs(contract)
     change_type = str((contract or {}).get("change_type") or (review or {}).get("change_type") or "feature")
@@ -3662,42 +3840,23 @@ def _derive_wire_review_and_skeleton(
     if isinstance(review, Mapping):
         merged_review = dict(review)
         merged_review.setdefault("change_type", change_type)
-        return merged_review, review_skeleton, True
+        return merged_review, review_skeleton, False
 
-    # Synthesize structured review & immutable Owner baseline skeleton from contract.yaml
-    # so wire QA runs through the exact same run_qa_check() engine (V0..V6).
-    default_skeleton: dict[str, Any] = {
-        "min_reviewers": 2,
-        "invariants": {
-            "blind_to_job1a_pass": True,
-            "lock_before_confession": True,
-        },
-        "required_rules": [],
-    }
-    skeleton_to_use: Mapping[str, Any] = (
-        review_skeleton if isinstance(review_skeleton, Mapping) else default_skeleton
-    )
-
-    synthesized_review: dict[str, Any] = {
+    contract_review: dict[str, Any] = {
         "task_id": str((contract or {}).get("task_id") or "QA-TASK"),
         "change_type": change_type,
-        "min_reviewers": int(skeleton_to_use.get("min_reviewers", 2)),
-        "invariants": dict(skeleton_to_use.get("invariants") or default_skeleton["invariants"]),
-        "required_rules": list(skeleton_to_use.get("required_rules") or ()),
         "ac_checks": [
             {
                 "ac_id": a["ac_id"],
                 "ac_kind": a["ac_kind"],
                 "declared_rung": a["declared_rung"],
-                "positive_cases": [f"{a['ac_id']}:positive"],
-                "negative_cases": [f"{a['ac_id']}:negative"],
             }
             for a in acs
         ],
     }
     if isinstance(contract, Mapping) and isinstance(contract.get("side_effect_probes"), list):
-        synthesized_review["side_effect_probes"] = list(contract["side_effect_probes"])
-    return synthesized_review, skeleton_to_use, False
+        contract_review["side_effect_probes"] = list(contract["side_effect_probes"])
+    return contract_review, review_skeleton, True
 
 
 def run_v2_wire_qa_check(
@@ -3715,7 +3874,7 @@ def run_v2_wire_qa_check(
 
     vpath = pathlib.Path(verify_script)
     task_id = str((contract or {}).get("task_id") or (review or {}).get("task_id") or "QA-TASK")
-    effective_review, effective_skeleton, has_explicit_review = _derive_wire_review_and_skeleton(
+    effective_review, effective_skeleton, contract_only = _prepare_wire_qa_inputs(
         contract, review, review_skeleton
     )
 
@@ -3750,8 +3909,9 @@ def run_v2_wire_qa_check(
             base_dir=base_dir,
             reference_dir=ref_dir,
             changed_lines_map=changed_lines_map,
-            require_explicit_ac_trace=has_explicit_review,
-            require_review_contrastive_pairs=has_explicit_review,
+            require_explicit_ac_trace=not contract_only,
+            require_review_contrastive_pairs=not contract_only,
+            contract_only_wire_mode=contract_only,
             fail_fast=True,
             timeout_seconds=timeout_seconds,
         )

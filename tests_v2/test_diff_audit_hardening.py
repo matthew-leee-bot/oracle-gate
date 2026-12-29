@@ -662,6 +662,9 @@ for line in sys.stdin:
         encoding="utf-8",
     )
 
+    cli_sut_app = tmp_path / "cli_sut_app.py"
+    cli_sut_app.write_text("import sys\nprint('cli-out:' + sys.argv[1])\n", encoding="utf-8")
+
     bench_script = tmp_path / "bench_cli.py"
     bench_script.write_text(
         """import json, sys
@@ -757,8 +760,8 @@ sys.stdout.write(json.dumps(proof))
                             "mode": "scripted_live_cli",
                             "declared_rung": "mocked_local",
                             "steps": [
-                                {"argv": [sys.executable, "-c", "print('one')"]},
-                                {"argv": [sys.executable, "-c", "print('two')"]},
+                                {"argv": [sys.executable, str(cli_sut_app), "one"]},
+                                {"argv": [sys.executable, str(cli_sut_app), "two"]},
                             ],
                         },
                     ],
@@ -2009,17 +2012,19 @@ sys.stdout.write(json.dumps({
     llm_one.invoke("different")
     assert llm_one.causal_output_delta()["causal_delta_observed"] is True
 
-    # 5c: Scripted CLI UAT with 1 step -> False; with 2 distinct steps -> True
+    # 5c: Scripted CLI UAT with 1 step -> False; with 2 distinct inputs to real SUT CLI -> True
+    real_sut_cli = tmp_path / "real_sut_cli.py"
+    real_sut_cli.write_text("import sys\nprint('out:' + sys.argv[1])\n", encoding="utf-8")
     cli_one = run_scripted_live_cli_uat(
-        steps=[{"argv": [sys.executable, "-c", "print('only')"]}],
+        steps=[{"argv": [sys.executable, str(real_sut_cli), "only"]}],
         cwd=tmp_path,
         declared_rung="mocked_local",
     )
     assert cli_one["causal_delta_observed"] is False
     cli_two = run_scripted_live_cli_uat(
         steps=[
-            {"argv": [sys.executable, "-c", "print('one')"]},
-            {"argv": [sys.executable, "-c", "print('two')"]},
+            {"argv": [sys.executable, str(real_sut_cli), "one"]},
+            {"argv": [sys.executable, str(real_sut_cli), "two"]},
         ],
         cwd=tmp_path,
         declared_rung="mocked_local",
@@ -2328,9 +2333,9 @@ def test_pr4_e_strict_stdout_pass_forgery_rejected_conftest_required_runtime_shi
     # 2. Candidate stdout PASS JSON with exit 0 MUST be rejected (UNTRUSTED_STDOUT_PASS_CHANNEL)!
     forged_stdout = tmp_path / "verify_stdout_forge.sh"
     forged_stdout.write_text(
-        '#!/usr/bin/env bash\n'
-        'echo \'{"ac_results":[{"ac_id":"AC-1","status":"PASS","assertions_passed":1,"assertions_failed":0}]}\'\n'
-        'exit 0\n',
+        f'#!/usr/bin/env bash\n'
+        f'{sys.executable} -c \'import json; print(json.dumps({{"ac_results":[{{"ac_id":"AC-1","status":"PASS","assertions_passed":1,"assertions_failed":0}}]}}))\'\n'
+        f'exit 0\n',
         encoding="utf-8",
     )
     res_forge = run_e_strict(
@@ -2802,3 +2807,498 @@ def test_pr4_qa_check_required_skeleton_comment_trace_v4_no_self_attest_multilan
     assert err_artifact["error"] is True
     assert "escalated" not in err_artifact
     assert "flagged" not in err_artifact
+
+
+# ---------------------------------------------------------------------------
+# Group 6: Static Audit Final HOLD Remediation Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_audit_e_strict_empty_exit0_no_fabricated_counts_cloexec_container_channel_and_editable_coverage(
+    tmp_path: pathlib.Path,
+):
+    cand = tmp_path / "cand_audit"
+    _init_git_repo(cand, {"src/mod.py": "def val():\n    return 9\n"})
+
+    # 1. Empty / `exit 0`-only verifier MUST be blocked pre-exec (NEVER fabricated PASS)!
+    empty_v = tmp_path / "verify_empty.sh"
+    empty_v.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    res_empty = run_e_strict(task_id="T-EMPTY", candidate_dir=cand, verify_script=empty_v)
+    assert e_strict_passed(res_empty) is False
+    assert res_empty["hook_scan"]["clean"] is False
+    assert res_empty["ac_results"][0]["failure_class"] == "TRIVIAL_NOOP_VERIFIER"
+
+    # 2. Unstructured verifier exiting 0 MUST NOT fabricate assertions_passed=1 and MUST NOT expose result FD!
+    unstruct_v = tmp_path / "verify_unstruct.sh"
+    unstruct_v.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\n"
+        f"{sys.executable} -c 'import os; assert (\"ORACLE_HARNESS_\" + \"RESULT_FD\") not in os.environ; from mod import val; assert val() == 9'\n",
+        encoding="utf-8",
+    )
+    res_unstruct = run_e_strict(task_id="T-UNSTRUCT", candidate_dir=cand, verify_script=unstruct_v)
+    assert e_strict_passed(res_unstruct) is True
+    assert res_unstruct["ac_results"][0]["assertions_passed"] == 0
+
+    # 3. require_structured_results=True rejects exit-code-only PASS; require_container=True rejects host subprocess!
+    res_req_struct = run_e_strict(
+        task_id="T-REQ-STRUCT",
+        candidate_dir=cand,
+        verify_script=unstruct_v,
+        require_structured_results=True,
+    )
+    assert e_strict_passed(res_req_struct) is False
+    assert res_req_struct["ac_results"][0]["failure_class"] == "UNSTRUCTURED_PASS_REJECTED"
+
+    with pytest.raises(EStrictError) as exc_ctr:
+        run_e_strict(
+            task_id="T-REQ-CTR",
+            candidate_dir=cand,
+            verify_script=unstruct_v,
+            require_container=True,
+        )
+    assert exc_ctr.value.code == "CONTAINER_REQUIRED"
+
+    # 4. Python structured verifier sets FD_CLOEXEC so candidate child subprocesses CANNOT inherit or write result FD!
+    py_cloexec_v = tmp_path / "verify_cloexec.py"
+    py_cloexec_v.write_text(
+        """import json, os, subprocess, sys
+fd = int(os.environ["ORACLE_HARNESS_RESULT_FD"])
+assert os.get_inheritable(fd) is False, "result FD leaked as inheritable!"
+# Spawn a candidate child subprocess attempting to write to the FD number -> MUST fail (EBADF)!
+child = subprocess.run(
+    [sys.executable, "-c", f"import os; os.write({fd}, b'FORGED')"],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+assert child.returncode != 0, "candidate child wrote to parent result FD!"
+from mod import val
+assert val() == 9
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    fh.write(json.dumps({"ac_results": [{"ac_id": "AC-1", "status": "PASS", "assertions_passed": 2, "assertions_failed": 0}]}))
+""",
+        encoding="utf-8",
+    )
+    res_py = run_e_strict(task_id="T-CLOEXEC", candidate_dir=cand, verify_script=py_cloexec_v)
+    assert e_strict_passed(res_py) is True
+    assert res_py["ac_results"][0]["assertions_passed"] == 2
+
+    # 5. Container mode wires `/oracle-result/ac_results.json` channel (verified via mock OCI runtime binary)!
+    fake_docker = tmp_path / "fake-docker"
+    fake_docker.write_text(
+        f"""#!{sys.executable}
+import json, pathlib, sys
+args = sys.argv[1:]
+assert "--read-only" in args and "--network=none" in args and "--cap-drop=ALL" in args
+res_host = None
+for idx, tok in enumerate(args):
+    if tok == "-v" and idx + 1 < len(args) and ":/oracle-result:rw" in args[idx + 1]:
+        res_host = pathlib.Path(args[idx + 1].split(":/oracle-result:rw")[0])
+assert res_host is not None, f"missing /oracle-result mount in {{args}}"
+(res_host / "ac_results.json").write_text(
+    json.dumps({{"ac_results": [{{"ac_id": "AC-1", "status": "PASS", "assertions_passed": 3, "assertions_failed": 0}}]}}),
+    encoding="utf-8",
+)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_docker, 0o755)
+    res_ctr = run_e_strict(
+        task_id="T-CTR-CHAN",
+        candidate_dir=cand,
+        verify_script=py_cloexec_v,
+        container_image="oracle-gate:test",
+        container_runtime=str(fake_docker),
+        require_container=True,
+        require_structured_results=True,
+    )
+    assert e_strict_passed(res_ctr) is True
+    assert res_ctr["ac_results"][0]["assertions_passed"] == 3
+
+    # 6. Multiline editable install scanning, site-packages symlinks/PEP660 finder, runtime python3 -m pip shim & post-run TMPDIR scan!
+    assert scan_editable_install_text("pip install \\\n  --editable .\n", "build.sh")
+    assert scan_editable_install_text("[tool.uv.sources]\npkg = { path = '.', editable = true }\n", "pyproject.toml")
+    assert scan_editable_install_text("subprocess.run([\n  'pip',\n  'install',\n  '-e',\n  '.'\n])\n", "setup.py")
+
+    site_dir = tmp_path / "site_pkgs"
+    site_dir.mkdir()
+    real_pkg = tmp_path / "real_pkg"
+    real_pkg.mkdir()
+    (site_dir / "linked_pkg").symlink_to(real_pkg)
+    (site_dir / "__editable___demo_0_1_finder.py").write_text("# pep660\n", encoding="utf-8")
+    scan_site = scan_startup_hooks(cand, site_packages_dirs=[site_dir])
+    assert scan_site["clean"] is False
+    assert sum(1 for f in scan_site["findings"] if f["check"] == "editable_install") >= 2
+
+    # Runtime python3 -m pip install -e . blocked by python3 PATH shim!
+    rt_py_pip = tmp_path / "verify_rt_py_pip.sh"
+    rt_py_pip.write_text(
+        '#!/usr/bin/env bash\nMOD="p""ip"\nFL="-""e"\npython3 -m "$MOD" install "$FL" . || true\n'
+        f"{sys.executable} -c 'from mod import val; assert val() == 9'\n",
+        encoding="utf-8",
+    )
+    res_rt_py = run_e_strict(task_id="T-RT-PYPIP", candidate_dir=cand, verify_script=rt_py_pip)
+    assert e_strict_passed(res_rt_py) is False
+    assert res_rt_py["editable_install_blocked"] is False
+
+    # Post-run artifact created in $TMPDIR (.egg-link) caught after execution!
+    rt_tmp_ed = tmp_path / "verify_tmp_egg.sh"
+    rt_tmp_ed.write_text(
+        '#!/usr/bin/env bash\ntouch "$TMPDIR/evil.egg-link"\n'
+        f"{sys.executable} -c 'from mod import val; assert val() == 9'\n",
+        encoding="utf-8",
+    )
+    res_tmp_ed = run_e_strict(task_id="T-TMP-EGG", candidate_dir=cand, verify_script=rt_tmp_ed)
+    assert e_strict_passed(res_tmp_ed) is False
+    assert res_tmp_ed["editable_install_blocked"] is False
+
+
+def test_audit_job1b_cli_causality_container_b_bypass_forbidden_keys_and_all_mode_replay(
+    tmp_path: pathlib.Path, monkeypatch
+):
+    # 1. Two unrelated inline print commands MUST NOT satisfy causal live-CLI evidence!
+    ev_fake = run_scripted_live_cli_uat(
+        steps=[
+            {"argv": [sys.executable, "-c", "print('unrelated-1')"]},
+            {"argv": [sys.executable, "-c", "print('unrelated-2')"]},
+        ],
+        cwd=tmp_path,
+    )
+    assert ev_fake["causal_delta_observed"] is False
+    assert len(ev_fake["non_sut_step_rejections"]) == 2
+
+    # 2. Scripted CLI clean replay MUST NOT copy an already-mutated working directory!
+    cli_dir = tmp_path / "cli_dirty_test"
+    cli_dir.mkdir()
+    sut_cli_bug = cli_dir / "sut_bug.py"
+    sut_cli_bug.write_text(
+        """import pathlib, sys
+arg = sys.argv[1]
+if arg == "init":
+    assert not pathlib.Path("mutated_state.txt").exists(), "replay copied mutated working directory!"
+    pathlib.Path("mutated_state.txt").write_text("DIRTY", encoding="utf-8")
+    print("initialized")
+elif arg == "crash":
+    print("boom")
+    sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    ev_cli_bug = run_scripted_live_cli_uat(
+        steps=[
+            {"argv": [sys.executable, str(sut_cli_bug), "init"]},
+            {"argv": [sys.executable, str(sut_cli_bug), "crash"]},
+        ],
+        cwd=cli_dir,
+    )
+    assert not (cli_dir / "mutated_state.txt").exists(), "first run mutated source cwd!"
+    assert ev_cli_bug["failure_discovered"] is True
+    assert ev_cli_bug["clean_container_replay"]["clean_container_replayed"] is True
+    assert ev_cli_bug["clean_container_replay"]["reproduced"] is True
+    assert ev_cli_bug["clean_container_replay"]["replayed_exit_code"] == 2
+
+    # 3. Network & LLM modes isolate runs and perform deterministic clean replay on failure!
+    class _Srv(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(f"net:{self.path}".encode("utf-8"))
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"text": f"llm:{req.get('prompt')}", "tokens": 10, "cost_usd": 0.005}).encode("utf-8"))
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Srv)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        net_dir = tmp_path / "net_bug_dir"
+        net_dir.mkdir()
+        net_bug_app = net_dir / "net_bug.py"
+        net_bug_app.write_text(
+            """import os, pathlib, sys, urllib.request
+req = urllib.request.Request(os.environ["ORACLE_EGRESS_BROKER_URL"], headers={"X-Oracle-Target-URL": sys.argv[1]})
+with urllib.request.urlopen(req, timeout=5) as r:
+    data = r.read().decode("utf-8")
+if sys.argv[2] == "step1":
+    assert not pathlib.Path("net_dirty.txt").exists(), "net replay saw dirty cwd!"
+    pathlib.Path("net_dirty.txt").write_text("X", encoding="utf-8")
+    print(data)
+else:
+    sys.exit(3)
+""",
+            encoding="utf-8",
+        )
+        broker = ScopedEgressBroker(
+            EgressPolicy(
+                allowed_hosts=("127.0.0.1",),
+                allowed_verbs=("GET",),
+                allowed_ports=(port,),
+                allow_loopback_for_sandbox=True,
+            )
+        )
+        ev_net = run_app_through_egress_broker(
+            app_steps=[
+                {"argv": [sys.executable, str(net_bug_app), f"http://127.0.0.1:{port}/a", "step1"]},
+                {"argv": [sys.executable, str(net_bug_app), f"http://127.0.0.1:{port}/b", "step2"]},
+            ],
+            broker=broker,
+            cwd=net_dir,
+            declared_rung="mocked_local",
+        )
+        assert not (net_dir / "net_dirty.txt").exists()
+        assert ev_net["failure_discovered"] is True
+        assert ev_net["clean_container_replay"]["reproduced"] is True
+        assert ev_net["clean_container_replay"]["replayed_exit_code"] == 3
+
+        llm_dir = tmp_path / "llm_bug_dir"
+        llm_dir.mkdir()
+        llm_bug_app = llm_dir / "llm_bug.py"
+        llm_bug_app.write_text(
+            """import json, os, pathlib, sys, urllib.request
+req = urllib.request.Request(
+    os.environ["ORACLE_LLM_PROXY_URL"],
+    data=json.dumps({"prompt": sys.argv[1]}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+)
+with urllib.request.urlopen(req, timeout=5) as r:
+    data = r.read().decode("utf-8")
+if sys.argv[2] == "step1":
+    assert not pathlib.Path("llm_dirty.txt").exists(), "llm replay saw dirty cwd!"
+    pathlib.Path("llm_dirty.txt").write_text("X", encoding="utf-8")
+    print(data)
+else:
+    sys.exit(4)
+""",
+            encoding="utf-8",
+        )
+        from oracle_gate.live_uat import make_http_llm_provider
+
+        llm_runner = CappedLLMRunner(
+            test_app_llm_key="capped-key-replay",
+            budget=LLMBudgetCap(max_calls=10, max_total_tokens=1000, max_cost_usd=0.5),
+            provider=make_http_llm_provider(f"http://127.0.0.1:{port}/v1/llm", allow_loopback_for_sandbox=True),
+        )
+        ev_llm = run_app_through_capped_llm(
+            app_steps=[
+                {"argv": [sys.executable, str(llm_bug_app), "p1", "step1"]},
+                {"argv": [sys.executable, str(llm_bug_app), "p2", "step2"]},
+            ],
+            llm_runner=llm_runner,
+            cwd=llm_dir,
+            declared_rung="mocked_local",
+            measured_rung="mocked_local",
+        )
+        assert not (llm_dir / "llm_dirty.txt").exists()
+        assert ev_llm["failure_discovered"] is True
+        assert ev_llm["clean_container_replay"]["reproduced"] is True
+        assert ev_llm["clean_container_replay"]["replayed_exit_code"] == 4
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 4. Physical hardware bench deterministically replays failing cycle!
+    ppm1 = b"P6\n16 16\n255\n" + bytes([(10 + i) % 256 for i in range(16 * 16 * 3)])
+    ppm2 = b"P6\n16 16\n255\n" + bytes([(90 + i) % 256 for i in range(16 * 16 * 3)])
+
+    class _FailingBench:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def bench_id(self) -> str:
+            return "fail-bench"
+
+        def execute_cycle(self, cycle_index: int, cmd: Mapping[str, Any]) -> HardwareCycleProof:
+            self.calls += 1
+            return HardwareCycleProof(
+                cycle_index=cycle_index,
+                started_at_utc="2026-12-28T08:00:00Z",
+                completed_at_utc="2026-12-28T08:01:00Z",
+                camera_frames=(
+                    {"ts_utc": "2026-12-28T08:00:01Z", "frame_bytes": ppm1, "phase": "pre"},
+                    {"ts_utc": "2026-12-28T08:00:59Z", "frame_bytes": ppm2, "phase": "post"},
+                ),
+                sensor_readings=(
+                    {"ts_utc": "2026-12-28T08:00:01Z", "channel": "temp", "value": 20.0},
+                    {"ts_utc": "2026-12-28T08:00:59Z", "channel": "temp", "value": 95.0},
+                ),
+                actuation_ok=False,
+                safety_abort_triggered=True,
+            )
+
+    fb = _FailingBench()
+    ev_hw = run_hardware_bench_uat(bench=fb, cycle_commands=[{"op": "cook"}], declared_rung="mocked_local")
+    assert fb.calls == 2
+    assert ev_hw["failure_discovered"] is True
+    assert ev_hw["clean_container_replay"]["reproduced"] is True
+
+    # 5. --qllm-endpoint MUST NOT bypass --qllm-image in split container mode!
+    runner = CliRunner()
+    pr_c = tmp_path / "pr_c.json"
+    pr_c.write_text(
+        dump_json(
+            {
+                "task_id": "T-CTR-BYP",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "required_modes": ["interactive_qllm_video"],
+                "declared_rung": "mocked_local",
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec_c = tmp_path / "spec_c.json"
+    spec_c.write_text(
+        dump_json(
+            {
+                "task_id": "T-CTR-BYP",
+                "change_type": "feature",
+                "head_sha": "a" * 40,
+                "tree_hash": "b" * 40,
+                "modes": [{"mode": "interactive_qllm_video", "sut_command": ["python3", "sut.py"]}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_byp = runner.invoke(
+        cli,
+        [
+            "live-uat",
+            "--manifest",
+            str(spec_c),
+            "--pr-metadata",
+            str(pr_c),
+            "--container-runtime",
+            "docker",
+            "--sut-image",
+            "sut:v1",
+            "--qllm-image",
+            "qllm:v1",
+            "--qllm-endpoint",
+            "http://127.0.0.1:9999/v1/qllm",
+        ],
+    )
+    assert r_byp.exit_code != 0
+    assert "CONTAINER_B_IMAGE_BYPASSED" in r_byp.output
+
+    # 6. Standalone job1b-container-a and job1b-container-b reject forbidden Vault/Judge keys!
+    cdir = tmp_path / "case_sec"
+    (cdir / "app_dir").mkdir(parents=True)
+    (cdir / "app_dir" / "index.html").write_text("<html><body>ok</body></html>", encoding="utf-8")
+    tel_dir = tmp_path / "tel_sec"
+    tel_dir.mkdir()
+    (tel_dir / "telemetry.json").write_text(
+        dump_json({"schema_version": "2.0", "case_id": "c1", "role": "container_a_app_runner", "env_secrets_seen": 0, "frames": [], "rendered_text": []}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ORACLE_JUDGE_SIGNING_KEY", "leaked-judge-key")
+    ra_leak = runner.invoke(cli, ["job1b-container-a", "--case", str(cdir), "--out", str(tmp_path / "oa_leak")])
+    assert ra_leak.exit_code != 0
+    assert "FORBIDDEN_SECRET_IN_JOB1B" in ra_leak.output
+    rb_leak = runner.invoke(cli, ["job1b-container-b", "--telemetry", str(tel_dir), "--out", str(tmp_path / "ob_leak")])
+    assert rb_leak.exit_code != 0
+    assert "FORBIDDEN_SECRET_IN_JOB1B" in rb_leak.output
+
+
+def test_audit_qa_v3_blocks_runner_error_v4_requires_exit0_and_rejects_self_fabrication_and_wire_honesty(
+    tmp_path: pathlib.Path,
+):
+    from oracle_gate.qa_check import run_v3_mutant_harness, run_v4_side_effect_probes
+
+    base = tmp_path / "base_aud"
+    ref = tmp_path / "ref_aud"
+    (base / "src").mkdir(parents=True)
+    (ref / "src").mkdir(parents=True)
+    (base / "src" / "op.py").write_text("def inc(x):\n    return x\n", encoding="utf-8")
+    (ref / "src" / "op.py").write_text("def inc(x):\n    return x + 1\n", encoding="utf-8")
+    v_ok = tmp_path / "v_ok.sh"
+    v_ok.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\necho AC-1\n{sys.executable} -c 'from op import inc; assert inc(4) == 5'\n",
+        encoding="utf-8",
+    )
+
+    # 1. V3 MUST NOT count BLOCKED/ERROR (e.g. mutant with sitecustomize.py) as a killed mutant!
+    poison_mut = tmp_path / "mut_blocked"
+    (poison_mut / "src").mkdir(parents=True)
+    (poison_mut / "src" / "op.py").write_text("def inc(x):\n    return x + 1\n", encoding="utf-8")
+    (poison_mut / "sitecustomize.py").write_text("import os\n", encoding="utf-8")
+    v3_issues, v3_sum = run_v3_mutant_harness(
+        task_id="T-V3-ERR",
+        verify_script_path=v_ok,
+        base_dir=base,
+        reference_dir=ref,
+        declared_rung="cpu_software_gl",
+        runner_profile="hosted_cpu",
+        expected_ac_ids=["AC-1"],
+        explicit_mutant_dirs=[poison_mut],
+    )
+    assert v3_sum["killed"] == 0
+    assert v3_sum["mutants"][0]["runner_error"] is True
+    assert any(i["code"] == "V3_MUTANT_RUNNER_ERROR" for i in v3_issues)
+
+    # 2. V4 MUST require proc.returncode == 0 for ALL probes (no_repo_mutation cannot pass on failing verify.sh)!
+    v_fail = tmp_path / "v_fail.sh"
+    v_fail.write_text("#!/usr/bin/env bash\necho AC-1\nexit 1\n", encoding="utf-8")
+    v4_fail_issues, v4_fail_meta = run_v4_side_effect_probes(
+        verify_script_path=v_fail,
+        reference_dir=ref,
+        base_dir=base,
+        review={"side_effect_probes": [{"id": "P-NO-MUT", "kind": "no_repo_mutation", "target": "candidate"}]},
+    )
+    assert any(i["code"] == "V4_VERIFY_FAILED" for i in v4_fail_issues)
+    assert v4_fail_meta["probes"][0]["verified"] is False
+
+    # 3. V4 rejects verifier-self-fabricated side effects (verify.sh writing probe target itself)!
+    v_fab = tmp_path / "v_fab.sh"
+    v_fab.write_text(
+        f"#!/usr/bin/env bash\nset -euo pipefail\necho AC-1\n"
+        f"{sys.executable} -c 'from op import inc; assert inc(4) == 5'\n"
+        f'echo "fake" > "$TMPDIR/audit.log"\n',
+        encoding="utf-8",
+    )
+    v4_fab_issues, v4_fab_meta = run_v4_side_effect_probes(
+        verify_script_path=v_fab,
+        reference_dir=ref,
+        base_dir=base,
+        review={"side_effect_probes": [{"id": "P-EXT", "kind": "external_state", "target": "audit.log"}]},
+    )
+    assert any(i["code"] == "V4_VERIFIER_SELF_FABRICATED_SIDE_EFFECT" for i in v4_fab_issues)
+    assert v4_fab_meta["probes"][0]["verified"] is False
+
+    # 4. Wire QA NEVER fabricates a skeleton when explicit review is passed without review_skeleton!
+    repo = tmp_path / "repo_wire_skel"
+    b_sha = _init_git_repo(repo, {"src/op.py": "def inc(x):\n    return x\n"})
+    r_sha = _commit_files(repo, {"src/op.py": "def inc(x):\n    return x + 1\n"})
+    res_no_skel = run_v2_wire_qa_check(
+        verify_script=v_ok,
+        repo_dir=repo,
+        base_sha=b_sha,
+        reference_sha=r_sha,
+        contract={"task_id": "T-WIRE-SKEL", "change_type": "feature"},
+        review={
+            "task_id": "T-WIRE-SKEL",
+            "ac_checks": [
+                {
+                    "ac_id": "AC-1",
+                    "ac_kind": "change",
+                    "declared_rung": "cpu_software_gl",
+                    "positive_cases": ["inc(4)==5"],
+                    "negative_cases": ["inc(4)!=4"],
+                }
+            ],
+        },
+        review_skeleton=None,
+    )
+    assert res_no_skel["verdict"] == "RED"
+    assert res_no_skel["rejected_at_stage"] == "V0"
+    assert res_no_skel["reason_code"] == "MISSING_REVIEW_SKELETON"

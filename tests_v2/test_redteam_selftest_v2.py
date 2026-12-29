@@ -89,9 +89,13 @@ def test_redteam_selftest_v2_real_production_gates_green_and_red(tmp_path: pathl
     )
     _write_case(j_red, "j-red", "journal_verify", {"journal": "journal.jsonl", "meta": "meta.json"})
 
-    # 3. live_uat GREEN vs RED (executed scripted_live_cli vs forbidden env key leak)
+    # 3. live_uat GREEN vs RED (executed real SUT scripted_live_cli vs forbidden env key leak)
     lu_green = cases / "lu-green"
     lu_green.mkdir(parents=True)
+    (lu_green / "app_cli.py").write_text(
+        "import sys\nprint('app:' + sys.argv[1])\n",
+        encoding="utf-8",
+    )
     (lu_green / "uat.json").write_text(
         dump_json(
             {
@@ -103,8 +107,8 @@ def test_redteam_selftest_v2_real_production_gates_green_and_red(tmp_path: pathl
                     {
                         "mode": "scripted_live_cli",
                         "steps": [
-                            {"argv": [sys.executable, "-c", "print('live-step-1')"]},
-                            {"argv": [sys.executable, "-c", "print('live-step-2')"]},
+                            {"argv": [sys.executable, "app_cli.py", "live-step-1"]},
+                            {"argv": [sys.executable, "app_cli.py", "live-step-2"]},
                         ],
                     }
                 ],
